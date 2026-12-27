@@ -882,6 +882,26 @@ function buildWarCarRigFromPrototype(
   let boostPower = 0;
   let lastLodTier = -1;
 
+  const ownedMats: THREE.Material[] = [
+    csMat,
+    boostGlowMat,
+    sootRingMat,
+    ...plasmaMats,
+    ...heatHazeMats,
+    goodBeamMat,
+    dimBeamMat,
+  ];
+  for (const tf of thrusterFlames) {
+    if (tf.material instanceof THREE.Material && !ownedMats.includes(tf.material)) {
+      ownedMats.push(tf.material);
+    }
+  }
+  if (goodHeadlight.material instanceof THREE.Material) ownedMats.push(goodHeadlight.material);
+  for (const bl of brakeLights) {
+    if (bl.material instanceof THREE.Material) ownedMats.push(bl.material);
+  }
+  if (flagMesh.material instanceof THREE.Material) ownedMats.push(flagMesh.material);
+
   return {
     root,
     chassis,
@@ -899,6 +919,16 @@ function buildWarCarRigFromPrototype(
     looseArmor: [],
     contactShadow,
     boostLight,
+    dispose() {
+      const seen = new Set<THREE.Material>();
+      for (const m of ownedMats) {
+        if (!seen.has(m)) {
+          seen.add(m);
+          m.dispose();
+        }
+      }
+      boostLight?.dispose();
+    },
     applyLod(distToCamera: number) {
       // Disable shadow-casting on tiny sub-0.25m interior/caliper/trim meshes beyond 75m
       const tier = distToCamera < 75 ? 0 : 1;

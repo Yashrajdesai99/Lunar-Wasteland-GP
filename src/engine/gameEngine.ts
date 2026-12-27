@@ -1338,6 +1338,7 @@ export class LunarGameEngine {
       next.root.quaternion.copy(this.playerCar.root.quaternion);
       next.root.scale.copy(this.playerCar.root.scale);
       this.scene.remove(this.playerCar.root);
+      this.playerCar.dispose?.();
     }
     this.playerCar = next;
     this.playerCarIsGlb = isGlb;
@@ -3950,6 +3951,11 @@ export class LunarGameEngine {
     this.envTarget?.dispose();
     this.envTarget = null;
     this.world?.dispose();
+    this.playerCar?.dispose?.();
+    for (const rig of this.opponentCars.values()) {
+      rig.dispose?.();
+    }
+    this.opponentCars.clear();
     this.particles?.dispose();
     this.tireTracks?.dispose();
     disposeCachedMdxTextures();

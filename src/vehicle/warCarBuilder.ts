@@ -20,6 +20,7 @@ export interface WarCarRig {
   looseArmor: THREE.Object3D[]; // rattled / tilted on damage stage >= 1
   contactShadow: THREE.Mesh;
   boostLight: THREE.PointLight | null;
+  dispose?: () => void;
   applyLod?: (distToCamera: number) => void;
   applyVisualState: (params: {
     dt: number;
@@ -139,6 +140,22 @@ quantizeCarGeometry(sharedDringGeo);
 const sharedSpringGeoCache = new Map<string, THREE.TubeGeometry>();
 const sharedTireLatheCache = new Map<string, THREE.LatheGeometry>();
 const sharedLugGeoCache = new Map<string, THREE.BoxGeometry>();
+
+function isSharedCarGeometry(geo: THREE.BufferGeometry): boolean {
+  if (
+    geo === sharedHexBoltGeo ||
+    geo === sharedLugBoltGeo ||
+    geo === sharedChainLinkGeo ||
+    geo === sharedUnitTubeGeo ||
+    geo === sharedDringGeo
+  ) {
+    return true;
+  }
+  for (const g of sharedSpringGeoCache.values()) if (g === geo) return true;
+  for (const g of sharedTireLatheCache.values()) if (g === geo) return true;
+  for (const g of sharedLugGeoCache.values()) if (g === geo) return true;
+  return false;
+}
 
 let cachedCrackedLensTex: THREE.CanvasTexture | null = null;
 let cachedWindshieldTex: THREE.CanvasTexture | null = null;
@@ -488,7 +505,9 @@ function mergeStaticSubtreeByMaterial(
     for (let i = 0; i < meshes.length; i++) {
       if (meshes[i].castShadow) anyCast = true;
       if (meshes[i].receiveShadow) anyRecv = true;
+      const oldGeo = meshes[i].geometry;
       meshes[i].parent?.remove(meshes[i]);
+      if (oldGeo && !isSharedCarGeometry(oldGeo)) oldGeo.dispose();
     }
     quantizeCarGeometry(merged);
     const batch = new THREE.Mesh(merged, mat);
@@ -557,7 +576,9 @@ function mergeStaticGroupByMaterial(
     for (let i = 0; i < meshes.length; i++) {
       if (meshes[i].castShadow) anyCast = true;
       if (meshes[i].receiveShadow) anyRecv = true;
+      const oldGeo = meshes[i].geometry;
       group.remove(meshes[i]);
+      if (oldGeo && !isSharedCarGeometry(oldGeo)) oldGeo.dispose();
     }
     quantizeCarGeometry(merged);
     const batch = new THREE.Mesh(merged, mat);
@@ -3164,6 +3185,28 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     looseArmor,
     contactShadow,
     boostLight,
+    dispose() {
+      const disposedGeos = new Set<THREE.BufferGeometry>();
+      const disposedMats = new Set<THREE.Material>();
+      root.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh || (obj as THREE.Points).isPoints || (obj as THREE.LineSegments).isLineSegments) {
+          const geo = mesh.geometry;
+          if (geo && !disposedGeos.has(geo) && !isSharedCarGeometry(geo)) {
+            disposedGeos.add(geo);
+            geo.dispose();
+          }
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const m of mats) {
+            if (m && !disposedMats.has(m)) {
+              disposedMats.add(m);
+              m.dispose();
+            }
+          }
+        }
+      });
+      boostLight?.dispose();
+    },
     applyLod(distToCamera: number) {
       // Zero-GC 3-tier distance LOD: <48m hero, 48-105m strip micro rivets/springs/chains/motes, >105m silhouette
       const tier = distToCamera < 48 ? 0 : distToCamera < 105 ? 1 : 2;
