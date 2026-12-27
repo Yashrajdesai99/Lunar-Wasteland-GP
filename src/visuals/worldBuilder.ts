@@ -3030,6 +3030,7 @@ export function buildLunarWorld(
     beaconPositions.push({ x: tmpWorldAnchor.x, y: tmpWorldAnchor.y, z: tmpWorldAnchor.z, phase, size });
   };
 
+  const flagTimeUniform = { value: 0 };
   const addTatteredBanner = (
     parent: THREE.Object3D,
     x: number,
@@ -3042,32 +3043,50 @@ export function buildLunarWorld(
     customTex?: THREE.Texture
   ) => {
     const geo = trackGeom(new THREE.PlaneGeometry(w, h, 6, 3));
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const baseX = new Float32Array(pos.count);
-    const baseY = new Float32Array(pos.count);
-    for (let i = 0; i < pos.count; i++) {
-      baseX[i] = pos.getX(i);
-      baseY[i] = pos.getY(i);
-    }
+    const phase = x * 0.4 + z * 0.19;
     const mat = trackMat(
-      new THREE.MeshBasicMaterial({
-        map: customTex ?? textures.warFlagMap(accentHex),
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uMap: { value: customTex ?? textures.warFlagMap(accentHex) },
+          uTime: flagTimeUniform,
+          uPhase: { value: phase },
+        },
+        vertexShader: `
+          uniform float uTime;
+          uniform float uPhase;
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            vec3 pos = position;
+            float edge = max(0.0, 0.5 - pos.y * 0.25) + abs(pos.x) * 0.18;
+            pos.z += sin(uTime * 5.2 + uPhase + pos.y * 1.8 + pos.x * 2.1) * 0.22 * edge;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uMap;
+          varying vec2 vUv;
+          void main() {
+            vec4 tex = texture2D(uMap, vUv);
+            if (tex.a < 0.12) discard;
+            gl_FragColor = tex;
+          }
+        `,
         side: THREE.DoubleSide,
         transparent: true,
-        alphaTest: 0.12,
       })
     );
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(x, y, z);
     mesh.rotation.y = rotY;
     parent.add(mesh);
-    parent.updateMatrixWorld(true);
+    if (parent !== worldRoot) parent.updateMatrixWorld(true);
     cullWorldTmp.set(x, y, z).applyMatrix4(parent.matrixWorld);
     wavingFlags.push({
       mesh,
-      baseX,
-      baseY,
-      phase: x * 0.4 + z * 0.19,
+      baseX: new Float32Array(0),
+      baseY: new Float32Array(0),
+      phase,
       wx: cullWorldTmp.x,
       wy: cullWorldTmp.y,
       wz: cullWorldTmp.z,
@@ -5867,20 +5886,9 @@ export function buildLunarWorld(
         }
       }
 
-      // Fluttering tattered colony & checkered banners (skip vertex upload when culled or in SMOOTH!)
-      if (!isUltraSmooth) {
-        for (let i = 0; i < wavingFlags.length; i++) {
-          const wf = wavingFlags[i];
-          if (!inView(wf.wx, wf.wy, wf.wz, 14, detailAnimDist, false)) continue;
-          const attr = wf.mesh.geometry.attributes.position as THREE.BufferAttribute;
-          for (let v = 0; v < attr.count; v++) {
-            const bx = wf.baseX[v];
-            const by = wf.baseY[v];
-            const edge = Math.max(0, 0.5 - by * 0.25) + Math.abs(bx) * 0.18;
-            attr.setZ(v, Math.sin(time * 5.2 + wf.phase + by * 1.8 + bx * 2.1) * 0.22 * edge);
-          }
-          attr.needsUpdate = true;
-        }
+      // Fluttering tattered colony & checkered banners animated 100% on GPU (zero CPU vertex uploads!)
+      if (!isUltraSmooth && wavingFlags.length > 0) {
+        flagTimeUniform.value = time;
       }
 
       // Giant sunlit dust devils drifting slowly across wasteland plains (hidden in SMOOTH!)
