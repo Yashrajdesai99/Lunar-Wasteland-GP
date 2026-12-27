@@ -1,0 +1,3604 @@
+import * as THREE from 'three';
+import { CSM } from 'three/addons/csm/CSM.js';
+import {
+  createCinematicPostPipeline,
+  type CinematicPostPipeline,
+} from '../visuals/postProcessing';
+import { HelmetAudioEngine } from '../audio/helmetAudio';
+import {
+  buildResultsSnapshot,
+  createInitialRacerProgress,
+  getRacerPosition,
+  updateRacerProgress,
+  type RacerProgress,
+} from '../game/raceState';
+import {
+  BOT_PROFILES,
+  DIFFICULTIES,
+  GRAPHICS_PRESETS,
+  PHYSICS_CONSTANTS,
+  PLAYER_PAINTS,
+  PLAYER_VEHICLES,
+  type BootProgress,
+  type CameraMode,
+  type DifficultyId,
+  type GamePhase,
+  type GraphicsPresetMode,
+  type GraphicsSettings,
+  type HudSnapshot,
+  type InputState,
+  type MapId,
+  type PlayerPaintId,
+  type PlayerVehicleId,
+  type QualityTier,
+  type RaceResultsSnapshot,
+} from '../game/types';
+import { BotController } from '../opponents/BotController';
+import type { OpponentController } from '../opponents/OpponentController';
+import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
+import { PlayerVehiclePhysics, RapierCollisionWorld } from '../vehicle/playerPhysics';
+import { buildWarCar, type WarCarRig } from '../vehicle/warCarBuilder';
+import { disposeGlbCarCache, loadGlbWarCar } from '../vehicle/glbCarAdapter';
+import { TireTrackPool, WastelandParticlePool } from '../visuals/particles';
+import { createProceduralTextures, type ProceduralTexturePack } from '../visuals/textures';
+import {
+  computeAdaptiveQualityTier,
+  createCompressedAssetPipeline,
+  getCappedPixelRatio,
+  getDrawDistanceScale,
+  getDustEmitInterval,
+  getParticleDensityScale,
+  isAndroidDevice,
+  type AdaptiveQualityState,
+  type CompressedAssetPipeline,
+} from '../visuals/assetPipeline';
+import { buildLunarWorld, type WorldHandles } from '../visuals/worldBuilder';
+import { createAdaptiveRenderer, type RendererHandle } from './rendererFactory';
+
+export interface GameEngineCallbacks {
+  onPhaseChange: (phase: GamePhase) => void;
+  onHudUpdate: (snapshot: HudSnapshot) => void;
+  onResults: (results: RaceResultsSnapshot) => void;
+  onBestRecord: (raceTime: number | null, lapTime: number | null, mapId: MapId) => void;
+  onVehicleStatus?: (status: { loading: boolean; progress: number; error: string | null }) => void;
+  onBootProgress?: (p: BootProgress) => void;
+}
+
+type WorldUpdateWithCamera = (
+  time: number,
+  cameraPos?: THREE.Vector3,
+  lodScale?: number,
+  camera?: THREE.Camera
+) => void;
+
+type ParticleUpdateWithCamera = (dt: number, camera?: THREE.Camera) => void;
+
+interface ExtendedPostUpdateParams {
+  time: number;
+  blurStrength: number;
+  boostFactor: number;
+  impactFlash: number;
+  aoStrength?: number;
+  heatStrength?: number;
+  heatSources?: Float32Array;
+  heatSourceCount?: number;
+  horizonY?: number;
+  bloomEnabled?: boolean;
+  bloomStrength?: number;
+  anamorphicEnabled?: boolean;
+  chromaticAberrationEnabled?: boolean;
+  filmGrainEnabled?: boolean;
+  vignetteEnabled?: boolean;
+  colorGradingEnabled?: boolean;
+  contrast?: number;
+}
+
+interface WakeAdvectCapable {
+  advectWake?: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    radius: number,
+    strength: number,
+    dt: number
+  ) => void;
+  emitDebris?: (
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    count?: number
+  ) => void;
+}
+
+interface WorldExtHandles {
+  isPointOccluded?: (camPos: THREE.Vector3, targetPos: THREE.Vector3, radius: number) => boolean;
+  isOccluded?: (camPos: THREE.Vector3, x: number, y: number, z: number, radius: number) => boolean;
+  getStats?: () => {
+    culledFrustum: number;
+    culledOcclusion: number;
+    impostorCount: number;
+    quantBytesSaved: number;
+    batchedCount: number;
+  };
+}
+
+interface LodCapableRig {
+  applyLod?: (distToCamera: number) => void;
+}
+
+interface ExtendedAudioInput {
+  dt: number;
+  active: boolean;
+  racing: boolean;
+  paused: boolean;
+  speedKmh: number;
+  throttle: number;
+  boosting: boolean;
+  airborne: boolean;
+  offTrack: boolean;
+  closestRivalDist: number;
+  revengeNearby: boolean;
+  damageStage: number;
+  gearNum: number;
+  finalLap: boolean;
+  engineProfile?: 'v8' | 'rotary';
+}
+
+interface LunarPerfSnapshot {
+  drawCalls: number;
+  triangles: number;
+  geometries: number;
+  textures: number;
+  fps: number;
+  culledRivals: number;
+  culledFrustum: number;
+  culledOcclusion: number;
+  impostorCount: number;
+  quantBytesSaved: number;
+  batchedCount: number;
+  engineProfile: 'v8' | 'rotary';
+  vehicleId: PlayerVehicleId;
+}
+
+const CAMERA_MODES: readonly CameraMode[] = ['chase_close', 'chase_wide', 'hood'];
+
+export class LunarGameEngine {
+  private readonly container: HTMLElement;
+  private readonly callbacks: GameEngineCallbacks;
+
+  private mapId: MapId = 'crater_circuit';
+  private circuit: CraterCircuit = new CraterCircuit(480, 'crater_circuit');
+  private readonly playerPhysics = new PlayerVehiclePhysics(this.circuit);
+  private readonly rapier = new RapierCollisionWorld();
+  private readonly audio = new HelmetAudioEngine();
+  private readonly opponents: OpponentController[] = [];
+
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private handle!: RendererHandle;
+  private textures!: ProceduralTexturePack;
+  private world!: WorldHandles;
+  private particles!: WastelandParticlePool;
+  private tireTracks!: TireTrackPool;
+  private sunLight!: THREE.DirectionalLight;
+  private hemiLight: THREE.HemisphereLight | null = null;
+  private earthRimLight: THREE.DirectionalLight | null = null;
+  private envTarget: THREE.WebGLCubeRenderTarget | null = null;
+  private showroomKey: THREE.SpotLight | null = null;
+  private showroomRim: THREE.PointLight | null = null;
+  private showroomCoolFill: THREE.PointLight | null = null;
+  private showroomAccent: THREE.PointLight | null = null;
+  private showroomFade = 0;
+  private paintSwapPulse = 0;
+  private readonly paintPulseColor = new THREE.Color(0xf2c200);
+  private csm: CSM | null = null;
+  private readonly csmPatchedMats = new WeakSet<THREE.Material>();
+  private readonly sunOffset = new THREE.Vector3(210, 50, -145);
+
+  private playerCar!: WarCarRig;
+  private opponentCars = new Map<string, WarCarRig>();
+
+  private racersProgress: RacerProgress[] = [];
+  private phase: GamePhase = 'title';
+  private difficultyId: DifficultyId = 'pro';
+  private paintId: PlayerPaintId = 'rust';
+  private vehicleId: PlayerVehicleId = 'war_rig';
+  private vehicleSwapSeq = 0;
+  private playerCarIsGlb = false;
+  private qualityMode: GraphicsPresetMode = 'auto';
+  private activeQuality: QualityTier = 'high';
+  private graphicsSettings: GraphicsSettings = { ...GRAPHICS_PRESETS.high };
+  private cameraMode: CameraMode = 'chase_close';
+
+  private rafId = 0;
+  private initialized = false;
+  private pendingStart: boolean | null = null;
+  private destroyed = false;
+  private lastTimeMs = 0;
+  private accumulator = 0;
+  private simTime = 0;
+  private raceTime = 0;
+  private countdownTimer = 0;
+  private lastCountdownShown = 4;
+  private hitstopTimer = 0;
+  private cameraTrauma = 0;
+  private shakeDirX = 0;
+  private shakeDirY = 1;
+  private shakeDirZ = 0;
+  private cameraDip = 0;
+  private cameraDipVel = 0;
+  private landingFovSnap = 0;
+  private blurStrength = 0;
+  private boostVisual = 0;
+  private boostKick = 0;
+  private prevBoosting = false;
+  private camRoll = 0;
+  private camDriftYawLag = 0;
+  private camBlendDist = 8.2;
+  private camBlendHeight = 2.58;
+  private camBlendFov = 63;
+  private camBlendLookAhead = 16.5;
+  private camBlendLookHeight = 1.62;
+  private camBlendHood = 0;
+  private reducedMotion = false;
+  private motionMediaQuery: MediaQueryList | null = null;
+  private onMotionPrefChangeBound: ((e: MediaQueryListEvent) => void) | null = null;
+
+  // Interactive 360° Select Screen turntable orbit state
+  private selectAzimuth = -Math.PI * 0.72;
+  private selectElevation = 0.23;
+  private selectDistance = 9.6;
+  private selectTargetAz = -Math.PI * 0.72;
+  private selectTargetEl = 0.23;
+  private selectTargetDist = 9.6;
+  private orbitVelAz = 0;
+  private orbitVelEl = 0;
+  private orbitDragging = false;
+  private orbitPointerId = -1;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private orbitIdleTimer = 1.6;
+  private ambientDustTimer = 0;
+
+  private postPipeline: CinematicPostPipeline | null = null;
+  private impactFlash = 0;
+  private launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL' = '';
+  private launchToastTimer = 0;
+  private toastText = '';
+  private toastTimer = 0;
+  private shunts = 0;
+  private overtakeCooldown = new Map<string, number>();
+
+  // Rolling FPS monitor & adaptive quality tier hysteresis (120 FPS desktop / 60 FPS Android)
+  private readonly isAndroid = typeof navigator !== 'undefined' && isAndroidDevice(navigator.userAgent);
+  private assetPipeline: CompressedAssetPipeline | null = null;
+  private adaptiveQualityState: AdaptiveQualityState = { tier: 'high', lastSwitchMs: 0 };
+  private frameSamples: number[] = [];
+  private currentFps = 60;
+  private hudEmitTimer = 0;
+  private dustEmitTimer = 0;
+
+  // Input state (keyboard + mobile touch)
+  private keys = new Set<string>();
+  private lastSteerDir: -1 | 0 | 1 = 0;
+  private padPrevPause = false;
+  private padPrevCam = false;
+  private padPrevReset = false;
+  private touchInput: Partial<InputState> = {};
+
+  // Reusable scratch objects (zero GC inside tick!)
+  private readonly camTargetPos = new THREE.Vector3();
+  private readonly camLookAt = new THREE.Vector3();
+  private readonly camDesiredPos = new THREE.Vector3();
+  private readonly camCurrentLook = new THREE.Vector3();
+  private readonly camFwdVec = new THREE.Vector3();
+  private readonly camRightVec = new THREE.Vector3();
+  private readonly camUpVec = new THREE.Vector3();
+  private readonly worldUp = new THREE.Vector3(0, 1, 0);
+  private readonly tmpVec = new THREE.Vector3();
+  private readonly heatSources = new Float32Array(16); // up to 4 screen-space emitters: (u, v, radius, intensity)
+  private readonly heatProjVec = new THREE.Vector3();
+  private readonly postUpdatePayload: ExtendedPostUpdateParams = {
+    time: 0,
+    blurStrength: 0,
+    boostFactor: 0,
+    impactFlash: 0,
+    aoStrength: 0,
+    heatStrength: 0,
+    heatSources: this.heatSources,
+    heatSourceCount: 0,
+    horizonY: 0.5,
+  };
+  private readonly topHeatIdx = new Int32Array(3);
+  private readonly topHeatScore = new Float32Array(3);
+  private readonly frameFrustum = new THREE.Frustum();
+  private readonly frameProjMat = new THREE.Matrix4();
+  private readonly cullSphere = new THREE.Sphere();
+  private readonly rivalInView: boolean[] = [];
+  private culledRivals = 0;
+  private perfEmitTimer = 0;
+  private readonly audioPayload: ExtendedAudioInput = {
+    dt: 0,
+    active: true,
+    racing: false,
+    paused: false,
+    speedKmh: 0,
+    throttle: 0,
+    boosting: false,
+    airborne: false,
+    offTrack: false,
+    closestRivalDist: 999,
+    revengeNearby: false,
+    damageStage: 0,
+    gearNum: 1,
+    finalLap: false,
+    engineProfile: 'v8',
+  };
+  private readonly perfSnapshot: LunarPerfSnapshot = {
+    drawCalls: 0,
+    triangles: 0,
+    geometries: 0,
+    textures: 0,
+    fps: 60,
+    culledRivals: 0,
+    culledFrustum: 0,
+    culledOcclusion: 0,
+    impostorCount: 0,
+    quantBytesSaved: 0,
+    batchedCount: 0,
+    engineProfile: 'v8',
+    vehicleId: 'war_rig',
+  };
+
+  private onKeyDownBound: (e: KeyboardEvent) => void;
+  private onKeyUpBound: (e: KeyboardEvent) => void;
+  private onBlurBound: () => void;
+  private onResizeBound: () => void;
+  private onPointerDownBound: (e: PointerEvent) => void;
+  private onPointerMoveBound: (e: PointerEvent) => void;
+  private onPointerUpBound: (e: PointerEvent) => void;
+  private onWheelBound: (e: WheelEvent) => void;
+
+  constructor(container: HTMLElement, callbacks: GameEngineCallbacks) {
+    this.container = container;
+    this.callbacks = callbacks;
+
+    this.onKeyDownBound = this.handleKeyDown.bind(this);
+    this.onKeyUpBound = this.handleKeyUp.bind(this);
+    this.onBlurBound = this.handleBlur.bind(this);
+    this.onResizeBound = this.handleResize.bind(this);
+    this.onPointerDownBound = this.handlePointerDown.bind(this);
+    this.onPointerMoveBound = this.handlePointerMove.bind(this);
+    this.onPointerUpBound = this.handlePointerUp.bind(this);
+    this.onWheelBound = this.handleWheel.bind(this);
+  }
+
+  private yieldBootFrame(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      requestAnimationFrame(done);
+      window.setTimeout(done, 40);
+    });
+  }
+
+  private emitBoot(stage: string, pct: number, done = false): void {
+    if (this.destroyed) return;
+    this.callbacks.onBootProgress?.({ stage, pct: Math.max(0, Math.min(100, pct)), done });
+  }
+
+  public async init(opts: {
+    mapId?: MapId;
+    difficulty: DifficultyId;
+    paint: PlayerPaintId;
+    vehicle?: PlayerVehicleId;
+    quality: GraphicsPresetMode;
+    graphics?: GraphicsSettings;
+    muted: boolean;
+    autostart: boolean;
+  }): Promise<void> {
+    this.mapId = opts.mapId ?? 'crater_circuit';
+    this.circuit = new CraterCircuit(480, this.mapId);
+    this.playerPhysics.setCircuit(this.circuit);
+    const sunCfg = this.circuit.config.sunOffset;
+    this.sunOffset.set(sunCfg.x, sunCfg.y, sunCfg.z);
+    this.difficultyId = opts.difficulty;
+    this.paintId = opts.paint;
+    this.vehicleId = opts.vehicle ?? 'war_rig';
+    this.qualityMode = opts.quality;
+    if (opts.graphics) {
+      this.graphicsSettings = { ...opts.graphics };
+    } else if (opts.quality !== 'auto' && opts.quality !== 'custom') {
+      this.graphicsSettings = { ...GRAPHICS_PRESETS[opts.quality] };
+    }
+    this.audio.setMuted(opts.muted);
+
+    this.emitBoot('INIT WEBGL2 & ACES PIPELINE', 8);
+    await this.yieldBootFrame();
+    if (this.destroyed) return;
+
+    this.handle = await createAdaptiveRenderer(this.container);
+    if (this.destroyed) {
+      this.handle.renderer.dispose();
+      return;
+    }
+
+    document.body.dataset.renderer = this.handle.backend;
+    document.body.dataset.gpuTier = this.handle.isSoftwareGl
+      ? 'software'
+      : this.handle.isIntegratedGpu
+        ? 'integrated'
+        : 'discrete';
+    const autoTier = this.getAutoStartTier();
+    this.activeQuality =
+      this.qualityMode === 'auto'
+        ? autoTier
+        : this.qualityMode === 'custom'
+          ? autoTier
+          : this.qualityMode;
+    if (this.qualityMode === 'auto') {
+      this.graphicsSettings = {
+        ...GRAPHICS_PRESETS[autoTier],
+        showFps: this.graphicsSettings.showFps,
+        fpsCap: this.graphicsSettings.fpsCap,
+      };
+    }
+
+    this.scene = new THREE.Scene();
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.35, 3800);
+
+    // Authentic Lunar Space PMREM Environment: pitch-black zenith space, blazing small Apollo
+    // sun disc, luminous sapphire-blue Earthshine fill, and dim warm-ash regolith ground bounce
+    if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
+      this.buildLunarEnvironment(this.handle.renderer);
+    }
+
+    // Physically based environment lighting rig tuned per world (Lunar | Mars | Europa)
+    const mapCfg = this.circuit.config;
+    const hemi = new THREE.HemisphereLight(
+      mapCfg.hemiSkyHex ?? 0x6496d8,
+      mapCfg.hemiGroundHex ?? 0x16110e,
+      mapCfg.hemiIntensity ?? 0.24
+    );
+    this.hemiLight = hemi;
+    this.scene.add(hemi);
+
+    const mapPal = mapCfg.palette;
+    this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity);
+    this.sunLight.position.copy(this.sunOffset);
+    this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
+    this.sunLight.shadow.mapSize.width = 2048;
+    this.sunLight.shadow.mapSize.height = 2048;
+    const d = 96;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.camera.near = 10;
+    this.sunLight.shadow.camera.far = 480;
+    this.sunLight.shadow.bias = -0.0003;
+    this.sunLight.shadow.normalBias = 0.032;
+    this.sunLight.shadow.radius = 0.28;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    // Cool sapphire Earthshine terminator rim light opposite the low sun for crisp shadow-side separation
+    const earthRim = new THREE.DirectionalLight(mapPal.earthRimHex, mapPal.earthRimIntensity);
+    earthRim.position.set(-155, 76, 150);
+    this.earthRimLight = earthRim;
+    this.scene.add(earthRim);
+
+    // Garage showcase key/rim rig (smoothly fades to zero & disables outside 'title' / 'select')
+    this.showroomKey = new THREE.SpotLight(0xffd8ad, 0, 26, Math.PI / 4.8, 0.84, 1.7);
+    this.showroomKey.castShadow = false;
+    this.showroomKey.visible = false;
+    this.scene.add(this.showroomKey);
+    this.scene.add(this.showroomKey.target);
+
+    this.showroomRim = new THREE.PointLight(0xe66d2e, 0, 19, 1.9);
+    this.showroomRim.castShadow = false;
+    this.showroomRim.visible = false;
+    this.scene.add(this.showroomRim);
+
+    this.showroomCoolFill = new THREE.PointLight(0x6ea6f0, 0, 22, 1.8);
+    this.showroomCoolFill.castShadow = false;
+    this.showroomCoolFill.visible = false;
+    this.scene.add(this.showroomCoolFill);
+
+    this.showroomAccent = new THREE.PointLight(0xf2c200, 0, 16, 1.95);
+    this.showroomAccent.castShadow = false;
+    this.showroomAccent.visible = false;
+    this.scene.add(this.showroomAccent);
+
+    // KTX2Loader + MeshoptDecoder runtime pipeline (detects ASTC / BC7 / ETC2 / DXT)
+    if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
+      try {
+        this.assetPipeline = createCompressedAssetPipeline(this.handle.renderer);
+      } catch {
+        this.assetPipeline = null;
+      }
+    }
+
+    // Procedural PBR textures
+    this.emitBoot('GENERATING PBR TEXTURES', 26);
+    await this.yieldBootFrame();
+    if (this.destroyed) return;
+    this.textures = createProceduralTextures(this.handle.maxAnisotropy);
+
+    // 3D lunar world (use lighter geometry/dust/star density on software & integrated GPUs)
+    const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
+    this.emitBoot('SCULPTING CRATER & TERRAIN', 48);
+    await this.yieldBootFrame();
+    if (this.destroyed) return;
+    this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
+
+    // War rigs & pooled VFX
+    this.emitBoot('BUILDING WAR RIGS & VFX', 66);
+    await this.yieldBootFrame();
+    if (this.destroyed) return;
+
+    // Pooled particles & tire tracks (expanded for volumetric billowing dust & exhaust smoke)
+    this.particles = new WastelandParticlePool(this.textures, useLightWorld ? 420 : 960);
+    this.scene.add(
+      this.particles.dustPoints,
+      this.particles.sparkLines,
+      this.particles.shockwaveObject
+    );
+    this.tireTracks = new TireTrackPool(this.textures.tireTrackMap);
+    this.scene.add(this.tireTracks.object);
+
+    // Build Player War Car + 5 distinct OpponentController bots
+    this.buildPlayerCar();
+    this.initOpponents();
+    this.rivalInView.length = this.opponents.length;
+    this.rivalInView.fill(true);
+
+    // Razor-sharp Cascaded Shadow Maps (CSM) on discrete hardware WebGL 2 only.
+    // Integrated/software GPUs stay on the single fast sunLight to avoid 4x per-pixel
+    // directional lighting & cascade shader overhead across every material.
+    if (!this.handle.isSoftwareGl && !this.handle.isIntegratedGpu && this.handle.backend === 'webgl2') {
+      try {
+        const lightDir = this.sunOffset.clone().negate().normalize();
+        const cascades = this.isAndroid ? 3 : 4;
+        this.csm = new CSM({
+          maxFar: 360,
+          cascades,
+          mode: 'custom',
+          customSplitsCallback: (count, _near, _far, breaks) => {
+            if (count === 4) {
+              breaks.push(0.032, 0.125, 0.36, 1.0);
+            } else if (count === 3) {
+              breaks.push(0.05, 0.24, 1.0);
+            } else {
+              for (let i = 1; i <= count; i++) breaks.push(i / count);
+            }
+          },
+          parent: this.scene,
+          shadowMapSize: this.isAndroid ? 1024 : 2048,
+          lightDirection: lightDir,
+          lightIntensity: mapPal.sunIntensity,
+          camera: this.camera,
+          lightMargin: 180,
+          shadowBias: -0.00018,
+        });
+        this.csm.fade = true;
+        const cascadeBiases = [-0.00012, -0.00022, -0.00038, -0.00065];
+        const cascadeNormalBiases = [0.016, 0.028, 0.045, 0.075];
+        const cascadeRadii = [0.22, 0.32, 0.45, 0.65];
+        for (let i = 0; i < this.csm.lights.length; i++) {
+          const cl = this.csm.lights[i];
+          const k = Math.min(i, cascadeBiases.length - 1);
+          cl.color.setHex(mapPal.sunColorHex);
+          cl.shadow.bias = cascadeBiases[k];
+          cl.shadow.normalBias = cascadeNormalBiases[k];
+          cl.shadow.radius = cascadeRadii[k];
+        }
+        this.csm.updateFrustums();
+        // Mute redundant single directional light so CSM cascades are the sole crisp solar light
+        this.sunLight.intensity = 0;
+        this.sunLight.castShadow = false;
+        this.registerObjectForCsm(this.scene);
+      } catch {
+        this.csm = null;
+      }
+    }
+
+    // Non-blocking Rapier3D physics init (deferred until after Grid Ready so 10MB dev WASM never stalls boot!)
+
+    // Place grid for initial title vista
+    this.resetGridPositions();
+
+    // Cinematic post-processing pipeline: skip allocating heavy HalfFloat render targets
+    // & DepthTextures on boot when starting in SMOOTH (created lazily if enabled later).
+    if (this.graphicsNeedsPostPipeline()) {
+      this.ensurePostPipeline();
+    }
+
+    // If persisted vehicle is a compressed GLB model, load ONLY that car right here during boot
+    // (fallback safely to war_rig on error so boot never hangs!)
+    const initialVehicleOpt = PLAYER_VEHICLES.find((v) => v.id === this.vehicleId);
+    if (initialVehicleOpt?.source === 'glb' && initialVehicleOpt.modelUrl) {
+      const bootSeq = ++this.vehicleSwapSeq;
+      const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
+      this.emitBoot('LOADING 3D CAR · 0%', 70);
+      this.callbacks.onVehicleStatus?.({ loading: true, progress: 0, error: null });
+      try {
+        let glbTimeoutId = 0;
+        const glbRig = await Promise.race([
+          loadGlbWarCar({
+            url: initialVehicleOpt.modelUrl,
+            targetLength: initialVehicleOpt.targetLength ?? PHYSICS_CONSTANTS.carLength,
+            defaultYaw: initialVehicleOpt.defaultYaw ?? 0,
+            textures: this.textures,
+            isPlayer: true,
+            bodyHex: paint.bodyHex,
+            accentHex: paint.accentHex,
+            fallbackSizeMb: initialVehicleOpt.sizeMb,
+            onProgress: (pct) => {
+              if (bootSeq !== this.vehicleSwapSeq || this.destroyed) return;
+              const rounded = Math.round(pct);
+              this.emitBoot(`LOADING 3D CAR · ${rounded}%`, 70 + (rounded / 100) * 20);
+              this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
+            },
+          }),
+          new Promise<never>((_, reject) => {
+            glbTimeoutId = window.setTimeout(
+              () => reject(new Error('3D vehicle timed out; fell back to War Rig.')),
+              15000
+            );
+          }),
+        ]).finally(() => {
+          if (glbTimeoutId) window.clearTimeout(glbTimeoutId);
+        });
+        if (bootSeq === this.vehicleSwapSeq && !this.destroyed) {
+          this.swapPlayerCarRig(glbRig, true);
+          this.callbacks.onVehicleStatus?.({ loading: false, progress: 100, error: null });
+        }
+      } catch (err: unknown) {
+        if (!this.destroyed) {
+          const msg = err instanceof Error ? err.message : 'Unable to load 3D vehicle.';
+          this.vehicleId = 'war_rig';
+          this.callbacks.onVehicleStatus?.({ loading: false, progress: 0, error: msg });
+        }
+      }
+      if (this.destroyed) return;
+    }
+
+    // Position camera cleanly before shader compile + warm-up render so frame 1 opens butter-smooth
+    if (opts.autostart || this.pendingStart !== null) {
+      const skip = opts.autostart ? true : (this.pendingStart ?? false);
+      this.pendingStart = null;
+      this.initialized = true;
+      this.startRace(skip);
+    } else {
+      this.snapTitleCamera();
+      this.setPhase('title');
+      this.emitHud();
+    }
+
+    // Pre-compile GPU shaders asynchronously with a tight timeout so D3D11/ANGLE/SwiftShader never stalls at 94%
+    this.emitBoot('PRE-COMPILING GPU SHADERS', 94);
+    await this.yieldBootFrame();
+    if (this.destroyed) return;
+    if (!this.handle.isSoftwareGl && this.handle.backend === 'webgl2') {
+      const r = this.handle.renderer as THREE.WebGLRenderer & {
+        compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<unknown>;
+      };
+      try {
+        if (typeof r.compileAsync === 'function') {
+          let compileTimer = 0;
+          await Promise.race([
+            r.compileAsync(this.scene, this.camera),
+            new Promise<void>((resolve) => {
+              compileTimer = window.setTimeout(resolve, 1500);
+            }),
+          ]).finally(() => {
+            if (compileTimer) window.clearTimeout(compileTimer);
+          });
+        }
+      } catch {
+        // Ignore shader compile guard
+      }
+    }
+    if (this.destroyed) return;
+    try {
+      this.world.update(
+        this.simTime,
+        this.camera.position,
+        getDrawDistanceScale(this.graphicsSettings.drawDistance),
+        this.camera
+      );
+    } catch {
+      // Ignore warm-up guard
+    }
+
+    // Respect prefers-reduced-motion accessibility preference for camera shake, roll & FOV punches
+    try {
+      this.motionMediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.reducedMotion = this.motionMediaQuery.matches;
+      this.onMotionPrefChangeBound = (e: MediaQueryListEvent) => {
+        this.reducedMotion = e.matches;
+      };
+      this.motionMediaQuery.addEventListener('change', this.onMotionPrefChangeBound);
+    } catch {
+      this.motionMediaQuery = null;
+      this.onMotionPrefChangeBound = null;
+    }
+
+    const domEl = this.handle.renderer.domElement;
+    domEl.addEventListener('pointerdown', this.onPointerDownBound);
+    domEl.addEventListener('pointermove', this.onPointerMoveBound);
+    domEl.addEventListener('pointerup', this.onPointerUpBound);
+    domEl.addEventListener('pointercancel', this.onPointerUpBound);
+    domEl.addEventListener('wheel', this.onWheelBound, { passive: false });
+
+    window.addEventListener('keydown', this.onKeyDownBound);
+    window.addEventListener('keyup', this.onKeyUpBound);
+    window.addEventListener('blur', this.onBlurBound);
+    window.addEventListener('resize', this.onResizeBound);
+
+    this.applyQualityTier(this.activeQuality);
+    this.initialized = true;
+    this.emitBoot('GRID READY', 100, true);
+
+    this.lastTimeMs = performance.now();
+    this.loop();
+
+    // Defer Rapier3D WASM physics initialization until after the Title/Garage frame is live!
+    const allIds = ['player', ...this.opponents.map((o) => o.id)];
+    window.setTimeout(() => {
+      if (!this.destroyed) void this.rapier.init(allIds);
+    }, 300);
+  }
+
+  private buildLunarEnvironment(renderer: THREE.WebGLRenderer): void {
+    const disposables: Array<{ dispose: () => void }> = [];
+    const track = <T extends { dispose: () => void }>(item: T): T => {
+      disposables.push(item);
+      return item;
+    };
+    let pmrem: THREE.PMREMGenerator | null = null;
+    try {
+      const envScene = new THREE.Scene();
+      const worldEnv = this.circuit.config.environment;
+
+      // 1. Environment-specific PMREM sky dome (Lunar vacuum | Mars butterscotch dust sky | Europa arctic sapphire)
+      const skyGeo = track(new THREE.SphereGeometry(52, 24, 16));
+      const skyColor =
+        worldEnv === 'mars'
+          ? new THREE.Color().setRGB(0.55, 0.26, 0.13)
+          : worldEnv === 'europa'
+            ? new THREE.Color().setRGB(0.035, 0.085, 0.18)
+            : new THREE.Color().setRGB(0.004, 0.005, 0.011);
+      const skyMat = track(
+        new THREE.MeshBasicMaterial({
+          color: skyColor,
+          side: THREE.BackSide,
+          fog: false,
+        })
+      );
+      envScene.add(new THREE.Mesh(skyGeo, skyMat));
+
+      if (worldEnv === 'mars') {
+        const dustGround = new THREE.Mesh(
+          track(new THREE.CircleGeometry(48, 32)),
+          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.42, 0.17, 0.08), side: THREE.DoubleSide, fog: false }))
+        );
+        dustGround.rotation.x = -Math.PI / 2;
+        dustGround.position.y = -11;
+        envScene.add(dustGround);
+      } else if (worldEnv === 'europa') {
+        const iceGround = new THREE.Mesh(
+          track(new THREE.CircleGeometry(48, 32)),
+          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.32, 0.56, 0.78), side: THREE.DoubleSide, fog: false }))
+        );
+        iceGround.rotation.x = -Math.PI / 2;
+        iceGround.position.y = -11;
+        envScene.add(iceGround);
+        const jupBounce = new THREE.Mesh(
+          track(new THREE.CircleGeometry(18, 32)),
+          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(1.45, 0.96, 0.52), fog: false }))
+        );
+        jupBounce.position.set(0, 6, -34);
+        jupBounce.lookAt(0, 0, 0);
+        envScene.add(jupBounce);
+      }
+
+      // 2. Blazing small Apollo sun disc + soft layered solar corona aligned with sunOffset
+      const sunDir = this.sunOffset.clone().normalize();
+      const sunPos = sunDir.clone().multiplyScalar(38);
+      const sunCore = new THREE.Mesh(
+        track(new THREE.CircleGeometry(2.35, 32)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(24.0, 21.6, 17.4),
+            fog: false,
+          })
+        )
+      );
+      sunCore.position.copy(sunPos);
+      sunCore.lookAt(0, 0, 0);
+      envScene.add(sunCore);
+
+      const sunInnerHalo = new THREE.Mesh(
+        track(new THREE.CircleGeometry(4.4, 32)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(4.6, 3.85, 2.75),
+            transparent: true,
+            opacity: 0.42,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      sunInnerHalo.position.copy(sunDir).multiplyScalar(38.4);
+      sunInnerHalo.lookAt(0, 0, 0);
+      envScene.add(sunInnerHalo);
+
+      const sunOuterHalo = new THREE.Mesh(
+        track(new THREE.CircleGeometry(9.0, 32)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(1.15, 0.92, 0.65),
+            transparent: true,
+            opacity: 0.16,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      sunOuterHalo.position.copy(sunDir).multiplyScalar(38.8);
+      sunOuterHalo.lookAt(0, 0, 0);
+      envScene.add(sunOuterHalo);
+
+      // 3. Luminous sapphire-blue Earth globe hemisphere fill aligned with EARTH_DIRECTION
+      const earthDir = new THREE.Vector3(EARTH_DIRECTION.x, EARTH_DIRECTION.y, EARTH_DIRECTION.z).normalize();
+      const earthAtmoWide = new THREE.Mesh(
+        track(new THREE.CircleGeometry(24, 32)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(0.09, 0.24, 0.66),
+            transparent: true,
+            opacity: 0.36,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      earthAtmoWide.position.copy(earthDir).multiplyScalar(37.5);
+      earthAtmoWide.lookAt(0, 0, 0);
+      earthAtmoWide.renderOrder = 0;
+      envScene.add(earthAtmoWide);
+
+      const earthAtmo = new THREE.Mesh(
+        track(new THREE.CircleGeometry(14.5, 36)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(0.24, 0.58, 1.68),
+            transparent: true,
+            opacity: 0.48,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      earthAtmo.position.copy(earthDir).multiplyScalar(36.8);
+      earthAtmo.lookAt(0, 0, 0);
+      earthAtmo.renderOrder = 1;
+      envScene.add(earthAtmo);
+
+      const earthCore = new THREE.Mesh(
+        track(new THREE.CircleGeometry(8.8, 36)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(0.42, 1.15, 3.2),
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      earthCore.position.copy(earthDir).multiplyScalar(36.0);
+      earthCore.lookAt(0, 0, 0);
+      earthCore.renderOrder = 2;
+      envScene.add(earthCore);
+
+      const earthCloudCrescent = new THREE.Mesh(
+        track(new THREE.CircleGeometry(6.3, 32)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(1.45, 1.82, 2.55),
+            transparent: true,
+            opacity: 0.5,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      earthCloudCrescent.position.copy(earthDir).multiplyScalar(34.2).addScaledVector(sunDir, 2.15);
+      earthCloudCrescent.lookAt(0, 0, 0);
+      earthCloudCrescent.renderOrder = 3;
+      envScene.add(earthCloudCrescent);
+
+      // 4. Dim warm-ash regolith ground bounce strip + subtle sunlit ash sheen
+      const regolithFloor = new THREE.Mesh(
+        track(new THREE.CircleGeometry(46, 36)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(0.19, 0.165, 0.135),
+            side: THREE.DoubleSide,
+            fog: false,
+          })
+        )
+      );
+      regolithFloor.rotation.x = -Math.PI / 2;
+      regolithFloor.position.y = -11;
+      envScene.add(regolithFloor);
+
+      const sunlitAshStrip = new THREE.Mesh(
+        track(new THREE.CircleGeometry(24, 28)),
+        track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(0.32, 0.27, 0.205),
+            transparent: true,
+            opacity: 0.45,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            fog: false,
+          })
+        )
+      );
+      sunlitAshStrip.rotation.x = -Math.PI / 2;
+      sunlitAshStrip.position.set(sunDir.x * 16, -9.8, sunDir.z * 16);
+      envScene.add(sunlitAshStrip);
+
+      // 5. Subtle distant warm rust/cadmium Colony floodlight bounce ribbons on horizon
+      const floodMat = track(
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color().setRGB(1.05, 0.48, 0.16),
+          transparent: true,
+          opacity: 0.34,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          fog: false,
+        })
+      );
+      const floodGeo = track(new THREE.PlaneGeometry(24, 2.2));
+      const floodA = new THREE.Mesh(floodGeo, floodMat);
+      floodA.position.set(-14, -2.5, -24);
+      floodA.lookAt(0, 0, 0);
+      envScene.add(floodA);
+      const floodB = new THREE.Mesh(floodGeo, floodMat);
+      floodB.position.set(16, -3.0, 26);
+      floodB.lookAt(0, 0, 0);
+      envScene.add(floodB);
+
+      pmrem = new THREE.PMREMGenerator(renderer);
+      const target = pmrem.fromScene(envScene, 0.02, 0.1, 100, { size: 256 });
+      this.envTarget?.dispose();
+      this.envTarget = target;
+      this.scene.environment = target.texture;
+      this.scene.environmentIntensity = 0.68;
+    } catch {
+      this.envTarget = null;
+      this.scene.environment = null;
+    } finally {
+      pmrem?.dispose();
+      for (const item of disposables) item.dispose();
+    }
+  }
+
+  private addDirectionalTrauma(amount: number, dx: number, dy: number, dz: number): void {
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + amount);
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 1e-4) {
+      const inv = 1 / len;
+      this.shakeDirX = dx * inv;
+      this.shakeDirY = dy * inv;
+      this.shakeDirZ = dz * inv;
+    }
+  }
+
+  private applyFrustumOffset(
+    target: THREE.Vector3,
+    camPos: THREE.Vector3,
+    fovDeg: number,
+    aspect: number,
+    ndcX: number,
+    ndcY: number,
+    outLook: THREE.Vector3
+  ): void {
+    outLook.copy(target);
+    if (Math.abs(ndcX) < 1e-4 && Math.abs(ndcY) < 1e-4) return;
+    this.camFwdVec.subVectors(target, camPos);
+    const dist = this.camFwdVec.length();
+    if (dist < 1e-3) return;
+    this.camFwdVec.multiplyScalar(1 / dist);
+    this.camRightVec.crossVectors(this.camFwdVec, this.worldUp);
+    if (this.camRightVec.lengthSq() < 1e-5) {
+      this.camRightVec.set(1, 0, 0);
+    } else {
+      this.camRightVec.normalize();
+    }
+    this.camUpVec.crossVectors(this.camRightVec, this.camFwdVec).normalize();
+    const halfH = dist * Math.tan(THREE.MathUtils.degToRad(fovDeg) * 0.5);
+    const halfW = halfH * aspect;
+    outLook.addScaledVector(this.camRightVec, -halfW * ndcX);
+    outLook.addScaledVector(this.camUpVec, -halfH * ndcY);
+  }
+
+  private updateShowroomLights(dt: number): void {
+    const key = this.showroomKey;
+    const rim = this.showroomRim;
+    const cool = this.showroomCoolFill;
+    const accent = this.showroomAccent;
+    if (!key || !rim || !cool || !accent) return;
+
+    const targetFade = this.phase === 'select' ? 1.0 : this.phase === 'title' ? 0.58 : 0.0;
+    const rate = targetFade > this.showroomFade ? 4.2 : 5.8;
+    this.showroomFade += (targetFade - this.showroomFade) * (1 - Math.exp(-rate * dt));
+    if (this.showroomFade < 0.002 && targetFade === 0) this.showroomFade = 0;
+
+    if (this.paintSwapPulse > 0) {
+      this.paintSwapPulse = Math.max(0, this.paintSwapPulse - dt * 2.15);
+    }
+
+    const active = this.showroomFade > 0.004 || this.paintSwapPulse > 0.004;
+    key.visible = active;
+    rim.visible = active;
+    cool.visible = active;
+    accent.visible = this.paintSwapPulse > 0.004;
+
+    if (!active) {
+      key.intensity = 0;
+      rim.intensity = 0;
+      cool.intensity = 0;
+      accent.intensity = 0;
+      return;
+    }
+
+    const ps = this.playerPhysics.state;
+    const f = this.showroomFade;
+    // Key light offset higher/wider so grazing specular never blows out front-left headlight lens on turntable
+    const angleToCam = Math.atan2(this.camera.position.x - ps.pos.x, this.camera.position.z - ps.pos.z);
+    const keyAngle = angleToCam + 0.86;
+    const rimAngle = angleToCam + Math.PI - 0.55;
+    const coolAngle = angleToCam - 1.45;
+
+    key.position.set(ps.pos.x + Math.sin(keyAngle) * 8.2, ps.pos.y + 4.9, ps.pos.z + Math.cos(keyAngle) * 8.2);
+    key.target.position.set(ps.pos.x, ps.pos.y + 0.9, ps.pos.z);
+    key.intensity = 12 * f;
+
+    // Subtle living breathing flicker on the warm rust/cadmium rim edge light (tight decay avoids orange floor spill)
+    const rimBreath = 1.0 + Math.sin(this.simTime * 2.3) * 0.05;
+    rim.position.set(ps.pos.x + Math.sin(rimAngle) * 6.5, ps.pos.y + 2.35, ps.pos.z + Math.cos(rimAngle) * 6.5);
+    rim.intensity = 11 * f * rimBreath;
+
+    cool.position.set(ps.pos.x + Math.sin(coolAngle) * 7.9, ps.pos.y + 2.85, ps.pos.z + Math.cos(coolAngle) * 7.9);
+    cool.intensity = 11 * f;
+
+    if (accent.visible) {
+      const pSq = this.paintSwapPulse * this.paintSwapPulse;
+      accent.color.copy(this.paintPulseColor);
+      accent.position.set(
+        ps.pos.x + Math.sin(angleToCam + 0.25) * 5.4,
+        ps.pos.y + 2.5,
+        ps.pos.z + Math.cos(angleToCam + 0.25) * 5.4
+      );
+      accent.intensity = 20 * pSq;
+    } else {
+      accent.intensity = 0;
+    }
+  }
+
+  private registerObjectForCsm(root: THREE.Object3D): void {
+    const csm = this.csm;
+    if (!csm) return;
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        if (this.csmPatchedMats.has(mat)) continue;
+        if (
+          mat instanceof THREE.MeshStandardMaterial ||
+          mat instanceof THREE.MeshPhysicalMaterial ||
+          mat instanceof THREE.MeshLambertMaterial ||
+          mat instanceof THREE.MeshPhongMaterial
+        ) {
+          this.csmPatchedMats.add(mat);
+          const prevCompile = mat.onBeforeCompile;
+          const hasCustom = prevCompile !== THREE.Material.prototype.onBeforeCompile;
+          const prevCacheKey = mat.customProgramCacheKey;
+          const hasCustomKey = prevCacheKey !== THREE.Material.prototype.customProgramCacheKey;
+          csm.setupMaterial(mat);
+          if (hasCustom) {
+            const csmCompile = mat.onBeforeCompile;
+            mat.onBeforeCompile = function (shader, renderer) {
+              csmCompile.call(this, shader, renderer);
+              prevCompile.call(this, shader, renderer);
+            };
+          }
+          // Preserve custom shader cache keys (terrain splat, boulder rimlight, car edge-wear) isolated with |csm
+          mat.customProgramCacheKey = () => (hasCustomKey ? prevCacheKey.call(mat) : '') + '|csm';
+          mat.needsUpdate = true;
+        }
+      }
+    });
+  }
+
+  private buildPlayerCar(): void {
+    const opt = PLAYER_VEHICLES.find((v) => v.id === this.vehicleId) ?? PLAYER_VEHICLES[0];
+    const useOpt = opt.source === 'procedural' ? opt : PLAYER_VEHICLES[0];
+    const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
+    const next = buildWarCar({
+      bodyHex: paint.bodyHex,
+      accentHex: paint.accentHex,
+      number: useOpt.number,
+      archetype: useOpt.archetype ?? 'player',
+      textures: this.textures,
+      isPlayer: true,
+    });
+    this.swapPlayerCarRig(next, false);
+  }
+
+  private swapPlayerCarRig(next: WarCarRig, isGlb: boolean): void {
+    if (this.playerCar) {
+      next.root.position.copy(this.playerCar.root.position);
+      next.root.quaternion.copy(this.playerCar.root.quaternion);
+      next.root.scale.copy(this.playerCar.root.scale);
+      this.scene.remove(this.playerCar.root);
+    }
+    this.playerCar = next;
+    this.playerCarIsGlb = isGlb;
+    this.scene.add(next.root);
+    this.registerObjectForCsm(next.root);
+    const ps = this.playerPhysics.state;
+    this.syncCarVisuals(next, ps.pos, ps.yaw, ps.pitch, ps.roll);
+  }
+
+  private triggerSwapPulse(accentHex: string): void {
+    const ps = this.playerPhysics.state;
+    this.paintPulseColor.set(accentHex);
+    this.paintSwapPulse = 1.0;
+    if (this.particles && (this.phase === 'select' || this.phase === 'title')) {
+      for (let i = 0; i < 5; i++) {
+        const a = (i / 5) * Math.PI * 2 + this.simTime * 0.7;
+        const px = ps.pos.x + Math.cos(a) * 1.95;
+        const pz = ps.pos.z + Math.sin(a) * 2.15;
+        this.particles.emitDust(
+          px,
+          ps.pos.y + 0.16,
+          pz,
+          Math.cos(a) * (1.1 + Math.random() * 0.6),
+          0.35 + Math.random() * 0.35,
+          Math.sin(a) * (1.1 + Math.random() * 0.6),
+          0.4,
+          false,
+          'wheel'
+        );
+      }
+    }
+  }
+
+  private initOpponents(): void {
+    const diff = DIFFICULTIES[this.difficultyId];
+    for (const profile of BOT_PROFILES) {
+      const bot = new BotController(profile, this.circuit, diff);
+      this.opponents.push(bot);
+      const rig = buildWarCar({
+        bodyHex: profile.color,
+        accentHex: profile.accent,
+        number: profile.number,
+        archetype: profile.archetype,
+        textures: this.textures,
+      });
+      this.opponentCars.set(bot.id, rig);
+      this.scene.add(rig.root);
+    }
+  }
+
+  private resetGridPositions(): void {
+    if (!this.playerCar || !this.particles || !this.tireTracks) return;
+    const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
+    // Player starts slot 4 (middle-back pack for instant thrilling overtakes!)
+    const playerSpawn = this.circuit.getGridSpawn(4);
+    this.playerPhysics.reset(playerSpawn.position, playerSpawn.yaw, playerSpawn.s, false);
+    this.syncCarVisuals(this.playerCar, this.playerPhysics.state.pos, this.playerPhysics.state.yaw, this.playerPhysics.state.pitch, this.playerPhysics.state.roll);
+
+    const sectorLen = this.circuit.totalLength / PHYSICS_CONSTANTS.checkpointCount;
+    const gridProgress = (s: number, slot: number): number =>
+      (((s - this.circuit.totalLength) / sectorLen) * 900) - slot * 0.01;
+
+    const vehicleOpt = PLAYER_VEHICLES.find((v) => v.id === this.vehicleId) ?? PLAYER_VEHICLES[0];
+    const playerProg = createInitialRacerProgress({
+      id: 'player',
+      name: vehicleOpt.label,
+      number: vehicleOpt.number,
+      isPlayer: true,
+      archetypeLabel: vehicleOpt.source === 'glb' ? vehicleOpt.shortLabel : paint.label,
+      color: paint.bodyHex,
+      initialS: playerSpawn.s,
+    });
+    playerProg.progress = gridProgress(playerSpawn.s, 4);
+    this.racersProgress = [playerProg];
+
+    const gridMap = [0, 1, 2, 3, 5]; // bots occupy rest of 2x3 grid
+    this.opponents.forEach((op, idx) => {
+      const slot = gridMap[idx];
+      const sp = this.circuit.getGridSpawn(slot);
+      op.reset(sp.position, sp.yaw, sp.s);
+      const rig = this.opponentCars.get(op.id);
+      if (rig) {
+        const st = op.getState();
+        this.syncCarVisuals(rig, st.position, st.yaw, st.pitch, st.roll);
+      }
+      const botProg = createInitialRacerProgress({
+        id: op.id,
+        name: op.name,
+        number: op.number,
+        isPlayer: false,
+        archetypeLabel: op.archetypeLabel,
+        color: op.color,
+        initialS: sp.s,
+      });
+      botProg.progress = gridProgress(sp.s, slot);
+      this.racersProgress.push(botProg);
+    });
+
+    this.particles.clear();
+    this.tireTracks.clear();
+    this.overtakeCooldown.clear();
+    this.raceTime = 0;
+    this.launchQuality = '';
+    this.launchToastTimer = 0;
+    this.toastText = '';
+    this.toastTimer = 0;
+    this.shunts = 0;
+    this.cameraTrauma = 0;
+    this.shakeDirX = 0;
+    this.shakeDirY = 1;
+    this.shakeDirZ = 0;
+    this.cameraDip = 0;
+    this.cameraDipVel = 0;
+    this.landingFovSnap = 0;
+    this.blurStrength = 0;
+    this.boostVisual = 0;
+    this.boostKick = 0;
+    this.prevBoosting = false;
+    this.camRoll = 0;
+    this.camDriftYawLag = 0;
+    this.hitstopTimer = 0;
+    if (this.world?.boostZones) {
+      for (const bz of this.world.boostZones) bz.cooldown = 0;
+    }
+  }
+
+  public setDifficulty(id: DifficultyId): void {
+    this.difficultyId = id;
+    const diff = DIFFICULTIES[id];
+    for (const op of this.opponents) {
+      if (op instanceof BotController) op.setDifficulty(diff);
+    }
+  }
+
+  public setMap(mapId: MapId): void {
+    if (this.mapId === mapId && this.initialized) return;
+    this.mapId = mapId;
+    if (!this.initialized || !this.scene || !this.textures || !this.handle) return;
+
+    this.circuit = new CraterCircuit(480, mapId);
+    const pal = this.circuit.config.palette;
+    this.sunOffset.set(
+      this.circuit.config.sunOffset.x,
+      this.circuit.config.sunOffset.y,
+      this.circuit.config.sunOffset.z
+    );
+
+    if (this.hemiLight) {
+      this.hemiLight.color.setHex(this.circuit.config.hemiSkyHex ?? 0x6496d8);
+      this.hemiLight.groundColor.setHex(this.circuit.config.hemiGroundHex ?? 0x16110e);
+      this.hemiLight.intensity = this.circuit.config.hemiIntensity ?? 0.24;
+    }
+    if (this.sunLight) {
+      this.sunLight.color.setHex(pal.sunColorHex);
+      if (!this.csm) {
+        this.sunLight.intensity = pal.sunIntensity;
+      }
+      this.sunLight.position.copy(this.sunOffset);
+    }
+    if (this.hemiLight) {
+      this.scene?.remove(this.hemiLight);
+      this.hemiLight.dispose();
+      this.hemiLight = null;
+    }
+    if (this.earthRimLight) {
+      this.earthRimLight.color.setHex(pal.earthRimHex);
+      this.earthRimLight.intensity = pal.earthRimIntensity;
+    }
+
+    // Dispose old map world & construct fresh themed circuit world cleanly
+    this.world?.dispose();
+    const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
+    this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
+
+    // Sync CSM cascade lighting & re-patch new world materials
+    if (this.csm) {
+      const lightDir = this.sunOffset.clone().negate().normalize();
+      this.csm.lightDirection.copy(lightDir);
+      for (let i = 0; i < this.csm.lights.length; i++) {
+        this.csm.lights[i].color.setHex(pal.sunColorHex);
+        this.csm.lights[i].intensity = pal.sunIntensity;
+      }
+      this.registerObjectForCsm(this.scene);
+      this.csm.updateFrustums();
+    }
+
+    // Rebuild PMREM environment map for updated sun angle & palette reflections
+    if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
+      this.buildLunarEnvironment(this.handle.renderer);
+    }
+
+    // Swap circuit inside physics & rebuild OpponentControllers reusing existing 3D rigs
+    this.playerPhysics.setCircuit(this.circuit);
+    const diff = DIFFICULTIES[this.difficultyId];
+    this.opponents.length = 0;
+    for (const profile of BOT_PROFILES) {
+      this.opponents.push(new BotController(profile, this.circuit, diff));
+    }
+
+    this.resetGridPositions();
+    if (this.phase === 'title') {
+      this.snapTitleCamera();
+    }
+    this.triggerSwapPulse(this.circuit.config.accentHex);
+    this.showToast(`TRACK: ${this.circuit.config.name}`);
+    this.world.update(
+      this.simTime,
+      this.camera.position,
+      getDrawDistanceScale(this.graphicsSettings.drawDistance),
+      this.camera
+    );
+    this.emitHud();
+  }
+
+  public setVehicle(id: PlayerVehicleId): void {
+    const seq = ++this.vehicleSwapSeq;
+    this.vehicleId = id;
+    if (!this.initialized || !this.scene || !this.textures) return;
+
+    const opt = PLAYER_VEHICLES.find((v) => v.id === id) ?? PLAYER_VEHICLES[0];
+    const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
+
+    // Keep player's standing label/number synced with the selected vehicle
+    if (this.racersProgress[0]) {
+      this.racersProgress[0].name = opt.label;
+      this.racersProgress[0].number = opt.number;
+      this.racersProgress[0].archetypeLabel = opt.source === 'glb' ? opt.shortLabel : paint.label;
+    }
+
+    if (opt.source === 'procedural') {
+      const next = buildWarCar({
+        bodyHex: paint.bodyHex,
+        accentHex: paint.accentHex,
+        number: opt.number,
+        archetype: opt.archetype ?? 'player',
+        textures: this.textures,
+        isPlayer: true,
+      });
+      this.swapPlayerCarRig(next, false);
+      this.triggerSwapPulse(paint.accentHex);
+      this.callbacks.onVehicleStatus?.({ loading: false, progress: 100, error: null });
+      return;
+    }
+
+    if (!opt.modelUrl) {
+      this.callbacks.onVehicleStatus?.({
+        loading: false,
+        progress: 0,
+        error: 'Missing 3D model URL.',
+      });
+      return;
+    }
+
+    this.callbacks.onVehicleStatus?.({ loading: true, progress: 0, error: null });
+    void loadGlbWarCar({
+      url: opt.modelUrl,
+      targetLength: opt.targetLength ?? PHYSICS_CONSTANTS.carLength,
+      defaultYaw: opt.defaultYaw ?? 0,
+      textures: this.textures,
+      isPlayer: true,
+      bodyHex: paint.bodyHex,
+      accentHex: paint.accentHex,
+      fallbackSizeMb: opt.sizeMb,
+      onProgress: (pct) => {
+        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+        this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
+      },
+    })
+      .then((next) => {
+        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+        this.swapPlayerCarRig(next, true);
+        this.triggerSwapPulse(paint.accentHex);
+        this.callbacks.onVehicleStatus?.({ loading: false, progress: 100, error: null });
+      })
+      .catch((err: unknown) => {
+        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+        const msg = err instanceof Error ? err.message : 'Unable to load 3D vehicle.';
+        this.callbacks.onVehicleStatus?.({ loading: false, progress: 0, error: msg });
+      });
+  }
+
+  public setPaint(id: PlayerPaintId): void {
+    if (this.paintId === id) return;
+    this.paintId = id;
+    if (!this.initialized || !this.scene || !this.textures) return;
+    const paint = PLAYER_PAINTS.find((p) => p.id === id) ?? PLAYER_PAINTS[0];
+    // Preserve stock livery when a GLB vehicle is active; pulse rim light & persist paint choice
+    if (!this.playerCarIsGlb) {
+      this.buildPlayerCar();
+      const ps = this.playerPhysics.state;
+      this.syncCarVisuals(this.playerCar, ps.pos, ps.yaw, ps.pitch, ps.roll);
+    }
+    this.triggerSwapPulse(paint.accentHex);
+  }
+
+  private graphicsNeedsPostPipeline(): boolean {
+    const g = this.graphicsSettings;
+    return (
+      g.ambientOcclusion ||
+      (g.bloom && g.bloomIntensity > 0.01) ||
+      g.anamorphicFlare ||
+      g.heatHaze ||
+      g.motionBlur ||
+      g.chromaticAberration ||
+      g.filmGrain ||
+      g.vignette ||
+      g.colorGrading ||
+      Math.abs(g.contrast - 1.0) > 0.005 ||
+      (g.cameraShake && this.impactFlash >= 0.015)
+    );
+  }
+
+  private ensurePostPipeline(): CinematicPostPipeline | null {
+    if (this.postPipeline) return this.postPipeline;
+    if (!this.handle || this.handle.backend !== 'webgl2' || !(this.handle.renderer instanceof THREE.WebGLRenderer)) {
+      return null;
+    }
+    try {
+      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+      this.postPipeline = createCinematicPostPipeline(
+        this.handle.renderer,
+        this.scene,
+        this.camera,
+        w,
+        h,
+        this.handle.isSoftwareGl
+      );
+      const ratio = getCappedPixelRatio(
+        this.activeQuality,
+        this.isAndroid,
+        window.devicePixelRatio || 1,
+        this.handle.isSoftwareGl,
+        this.graphicsSettings.resolutionScale
+      );
+      this.postPipeline.setPixelRatio(ratio);
+    } catch {
+      this.postPipeline = null;
+    }
+    return this.postPipeline;
+  }
+
+  private getAutoStartTier(): QualityTier {
+    if (!this.handle) return 'high';
+    return this.handle.isSoftwareGl || this.handle.isIntegratedGpu ? 'smooth' : 'high';
+  }
+
+  public setQuality(mode: GraphicsPresetMode, graphics?: GraphicsSettings): void {
+    this.qualityMode = mode;
+    if (graphics) {
+      this.graphicsSettings = { ...graphics };
+    } else if (mode !== 'auto' && mode !== 'custom') {
+      this.graphicsSettings = {
+        ...GRAPHICS_PRESETS[mode],
+        showFps: this.graphicsSettings.showFps,
+        fpsCap: this.graphicsSettings.fpsCap,
+      };
+    }
+    if (!this.handle) return;
+    if (mode === 'auto') {
+      const tier = this.getAutoStartTier();
+      this.graphicsSettings = {
+        ...GRAPHICS_PRESETS[tier],
+        showFps: this.graphicsSettings.showFps,
+        fpsCap: this.graphicsSettings.fpsCap,
+      };
+      this.applyQualityTier(tier);
+    } else if (mode === 'custom') {
+      this.applyGraphicsSettings();
+    } else {
+      this.applyQualityTier(mode);
+    }
+  }
+
+  public setGraphicsSettings(graphics: GraphicsSettings, mode: GraphicsPresetMode = 'custom'): void {
+    this.qualityMode = mode;
+    this.graphicsSettings = { ...graphics };
+    if (mode !== 'auto' && mode !== 'custom') {
+      this.activeQuality = mode;
+    }
+    if (!this.handle) return;
+    this.applyGraphicsSettings();
+  }
+
+  private applyQualityTier(tier: QualityTier): void {
+    this.activeQuality = tier;
+    this.adaptiveQualityState = { tier, lastSwitchMs: performance.now() };
+    if (this.qualityMode === 'auto') {
+      this.graphicsSettings = {
+        ...GRAPHICS_PRESETS[tier],
+        showFps: this.graphicsSettings.showFps,
+        fpsCap: this.graphicsSettings.fpsCap,
+      };
+    }
+    this.applyGraphicsSettings();
+  }
+
+  private applyGraphicsSettings(): void {
+    if (!this.handle) return;
+    const g = this.graphicsSettings;
+    const r = this.handle.renderer;
+    const ratio = getCappedPixelRatio(
+      this.activeQuality,
+      this.isAndroid,
+      window.devicePixelRatio || 1,
+      this.handle.isSoftwareGl,
+      g.resolutionScale
+    );
+    r.setPixelRatio(ratio);
+    this.postPipeline?.setPixelRatio(ratio);
+
+    if (r instanceof THREE.WebGLRenderer) {
+      r.toneMappingExposure = 0.98 * Math.max(0.75, Math.min(1.35, g.brightness));
+    }
+
+    const shadowsOn = !this.handle.isSoftwareGl && g.shadows && g.shadowQuality !== 'off';
+    if (r instanceof THREE.WebGLRenderer) {
+      r.shadowMap.enabled = shadowsOn;
+      r.shadowMap.autoUpdate = shadowsOn;
+    }
+    if (this.csm) {
+      const shadowMaxActiveCascades =
+        g.shadowQuality === 'ultra'
+          ? this.csm.lights.length
+          : g.shadowQuality === 'high'
+            ? this.csm.lights.length
+            : g.shadowQuality === 'medium'
+              ? Math.min(this.csm.lights.length, 2)
+              : g.shadowQuality === 'low'
+                ? 1
+                : 0;
+      const radiusScale =
+        g.shadowQuality === 'ultra'
+          ? 0.72
+          : g.shadowQuality === 'high'
+            ? 1.0
+            : g.shadowQuality === 'medium'
+              ? 1.25
+              : 1.5;
+      const baseRadii = [0.22, 0.32, 0.45, 0.65];
+      for (let i = 0; i < this.csm.lights.length; i++) {
+        const cl = this.csm.lights[i];
+        cl.castShadow = shadowsOn && i < shadowMaxActiveCascades;
+        cl.shadow.radius = baseRadii[Math.min(i, baseRadii.length - 1)] * radiusScale;
+      }
+      if (this.sunLight) this.sunLight.castShadow = false;
+    } else if (this.sunLight) {
+      this.sunLight.castShadow = shadowsOn;
+    }
+
+    const particleScale = g.particles
+      ? getParticleDensityScale(g.particleQuality) * (this.handle.isSoftwareGl ? 0.78 : 1.0)
+      : 0;
+    this.particles?.setDensityScale(particleScale);
+
+    if (this.tireTracks) {
+      this.tireTracks.object.visible = g.tireTracks;
+    }
+  }
+
+  public unlockAudio(): void {
+    this.audio.unlock();
+  }
+
+  public setMuted(muted: boolean): void {
+    this.audio.setMuted(muted);
+  }
+
+  public openSelect(): void {
+    this.audio.unlock();
+    if (this.phase === 'paused' || this.phase === 'playing' || this.phase === 'results' || this.phase === 'countdown') {
+      this.keys.clear();
+      this.touchInput = {};
+      this.resetGridPositions();
+    }
+    this.orbitDragging = false;
+    this.orbitPointerId = -1;
+    this.orbitVelAz = 0;
+    this.orbitVelEl = 0;
+    this.orbitIdleTimer = 1.6;
+    if (this.camera) {
+      // Seed current orbit angle around car so transition arcs cleanly outside the chassis
+      const ps = this.playerPhysics.state;
+      const dx = this.camera.position.x - ps.pos.x;
+      const dy = this.camera.position.y - (ps.pos.y + 1.08);
+      const dz = this.camera.position.z - (ps.pos.z - 0.18);
+      const curDist = Math.hypot(dx, dy, dz);
+      if (curDist > 2.0) {
+        this.selectAzimuth = Math.atan2(dx, dz);
+        this.selectElevation = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(dy / curDist, -0.9, 0.9)), 0.06, 0.76);
+        this.selectDistance = THREE.MathUtils.clamp(curDist, 6.2, 13.5);
+      }
+    }
+    this.selectTargetAz = -Math.PI * 0.72;
+    this.selectTargetEl = 0.23;
+    this.selectTargetDist = 9.6;
+    this.setPhase('select');
+    this.emitHud();
+  }
+
+  public backToTitle(): void {
+    this.keys.clear();
+    this.touchInput = {};
+    this.pendingStart = null;
+    this.orbitDragging = false;
+    this.orbitPointerId = -1;
+    if (!this.initialized) {
+      this.setPhase('title');
+      return;
+    }
+    this.resetGridPositions();
+    this.snapTitleCamera();
+    this.setPhase('title');
+    this.emitHud();
+  }
+
+  private snapTitleCamera(): void {
+    if (!this.camera) return;
+    const ps = this.playerPhysics.state;
+    const vw = this.container.clientWidth || window.innerWidth;
+    const vh = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const isNarrow = vw < 768;
+    const fov = isNarrow ? 54 : 47;
+    const orbitAngle = -0.28;
+    const orbitDist = 9.4;
+    this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.25, ps.pos.z - 0.6);
+    this.camDesiredPos.set(
+      this.camTargetPos.x + Math.sin(orbitAngle) * orbitDist,
+      ps.pos.y + 1.95,
+      this.camTargetPos.z + Math.cos(orbitAngle) * orbitDist
+    );
+    const groundY = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
+    if (this.camDesiredPos.y < groundY + 1.05) this.camDesiredPos.y = groundY + 1.05;
+    this.applyFrustumOffset(
+      this.camTargetPos,
+      this.camDesiredPos,
+      fov,
+      vw / vh,
+      isNarrow ? 0 : 0.28,
+      isNarrow ? 0.08 : -0.02,
+      this.camCurrentLook
+    );
+    this.camRoll = 0;
+    this.camera.up.set(0, 1, 0);
+    this.camera.position.copy(this.camDesiredPos);
+    this.camera.lookAt(this.camCurrentLook);
+    this.camera.fov = fov;
+    this.camera.updateProjectionMatrix();
+  }
+
+  public startRace(skipCountdown = false): void {
+    this.audio.unlock();
+    this.keys.clear();
+    this.touchInput = {};
+    this.orbitDragging = false;
+    this.orbitPointerId = -1;
+    if (!this.initialized || this.destroyed) {
+      // Queue start until async renderer + car rigs finish initializing
+      this.pendingStart = skipCountdown;
+      return;
+    }
+    this.resetGridPositions();
+
+    // Snap chase camera cleanly behind player car facing down Scrap Colony Start toward Earthrise!
+    const ps = this.playerPhysics.state;
+    const preset = this.getCameraModePreset(this.cameraMode);
+    this.camBlendDist = preset.dist;
+    this.camBlendHeight = preset.height;
+    this.camBlendFov = preset.fov;
+    this.camBlendLookAhead = preset.lookAhead;
+    this.camBlendLookHeight = preset.lookHeight;
+    this.camBlendHood = preset.hood;
+    this.camRoll = 0;
+    this.camera.up.set(0, 1, 0);
+    const backX = Math.sin(ps.yaw) * preset.dist;
+    const backZ = Math.cos(ps.yaw) * preset.dist;
+    this.camDesiredPos.set(ps.pos.x + backX, ps.pos.y + preset.height, ps.pos.z + backZ);
+    this.camera.position.copy(this.camDesiredPos);
+    this.camCurrentLook.set(
+      ps.pos.x - Math.sin(ps.yaw) * preset.lookAhead,
+      ps.pos.y + preset.lookHeight,
+      ps.pos.z - Math.cos(ps.yaw) * preset.lookAhead
+    );
+    this.camera.lookAt(this.camCurrentLook);
+    this.camera.fov = preset.fov;
+    this.camera.updateProjectionMatrix();
+
+    if (skipCountdown) {
+      this.countdownTimer = 0;
+      this.lastCountdownShown = 0;
+      this.setPhase('playing');
+      this.showToast('FLOOR IT');
+    } else {
+      this.countdownTimer = 3.2;
+      this.lastCountdownShown = 4;
+      this.setPhase('countdown');
+    }
+    this.emitHud();
+  }
+
+  public togglePause(): void {
+    if (this.phase === 'playing' || this.phase === 'countdown') {
+      this.keys.clear();
+      this.touchInput = {};
+      this.setPhase('paused');
+      this.emitHud();
+    } else if (this.phase === 'paused') {
+      this.lastTimeMs = performance.now();
+      this.setPhase(this.countdownTimer > 0 ? 'countdown' : 'playing');
+      this.emitHud();
+    }
+  }
+
+  public cycleCamera(): void {
+    const idx = CAMERA_MODES.indexOf(this.cameraMode);
+    this.cameraMode = CAMERA_MODES[(idx + 1) % CAMERA_MODES.length];
+    this.showToast(
+      this.cameraMode === 'chase_close'
+        ? 'CAM: CHASE CLOSE'
+        : this.cameraMode === 'chase_wide'
+          ? 'CAM: CHASE WIDE'
+          : 'CAM: HOOD BLOWER'
+    );
+    this.emitHud();
+  }
+
+  public triggerReset(): void {
+    if (this.phase === 'playing') {
+      this.playerPhysics.resetToTrack();
+      this.showToast('TRACK RESET');
+    }
+  }
+
+  public setTouchControl(key: keyof InputState, value: number | boolean): void {
+    this.audio.unlock();
+    if (key === 'throttle' || key === 'brake' || key === 'steer') {
+      this.touchInput[key] = value as number;
+    } else {
+      this.touchInput[key] = value as boolean;
+    }
+  }
+
+  private setPhase(next: GamePhase): void {
+    this.phase = next;
+    // Sync pointer interaction cue for the live 3D garage turntable
+    if (this.handle?.renderer?.domElement) {
+      const el = this.handle.renderer.domElement;
+      if (next === 'select') {
+        el.style.cursor = this.orbitDragging ? 'grabbing' : 'grab';
+        el.style.touchAction = 'none';
+      } else {
+        this.orbitDragging = false;
+        this.orbitPointerId = -1;
+        el.style.cursor = '';
+        el.style.touchAction = '';
+      }
+    }
+    // Mirror game state cleanly for tests & accessibility
+    document.body.dataset.state =
+      next === 'countdown' ? 'playing' : next === 'results' ? 'gameover' : next === 'select' ? 'title' : next;
+    this.callbacks.onPhaseChange(next);
+  }
+
+  private showToast(text: string): void {
+    this.toastText = text;
+    this.toastTimer = 1.65;
+  }
+
+  private handleKeyDown(e: KeyboardEvent): void {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+      e.preventDefault();
+    }
+    this.audio.unlock();
+
+    if (e.code === 'Escape' || e.code === 'KeyP') {
+      if (this.phase === 'playing' || this.phase === 'countdown' || this.phase === 'paused') {
+        this.togglePause();
+      }
+      return;
+    }
+    if (e.code === 'KeyM') {
+      this.setMuted(!this.audio.isMuted());
+      this.emitHud();
+      return;
+    }
+    if (e.code === 'KeyC' && (this.phase === 'playing' || this.phase === 'countdown')) {
+      this.cycleCamera();
+      return;
+    }
+    if (e.code === 'KeyR' && this.phase === 'playing') {
+      this.triggerReset();
+      return;
+    }
+    if ((e.code === 'Enter' || e.code === 'Space') && this.phase === 'title') {
+      this.startRace(false);
+      return;
+    }
+    if (e.code === 'KeyA' || e.code === 'ArrowLeft') this.lastSteerDir = -1;
+    if (e.code === 'KeyD' || e.code === 'ArrowRight') this.lastSteerDir = 1;
+    this.keys.add(e.code);
+  }
+
+  private handleKeyUp(e: KeyboardEvent): void {
+    this.keys.delete(e.code);
+    if (e.code === 'KeyA' || e.code === 'ArrowLeft') {
+      const rightHeld = this.keys.has('KeyD') || this.keys.has('ArrowRight');
+      this.lastSteerDir = rightHeld ? 1 : 0;
+    } else if (e.code === 'KeyD' || e.code === 'ArrowRight') {
+      const leftHeld = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
+      this.lastSteerDir = leftHeld ? -1 : 0;
+    }
+  }
+
+  private handleBlur(): void {
+    this.keys.clear();
+    this.lastSteerDir = 0;
+    this.touchInput = {};
+  }
+
+  private handleResize(): void {
+    if (!this.handle || !this.camera) return;
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.csm?.updateFrustums();
+    this.handle.renderer.setSize(w, h);
+    this.postPipeline?.setSize(w, h);
+  }
+
+  private handlePointerDown(e: PointerEvent): void {
+    if (this.phase !== 'select') return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const el = this.handle.renderer.domElement;
+    this.orbitDragging = true;
+    this.orbitPointerId = e.pointerId;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.orbitVelAz = 0;
+    this.orbitVelEl = 0;
+    this.orbitIdleTimer = 0;
+    el.style.cursor = 'grabbing';
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer events without capture support
+    }
+  }
+
+  private handlePointerMove(e: PointerEvent): void {
+    if (!this.orbitDragging || e.pointerId !== this.orbitPointerId || this.phase !== 'select') return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    const dAz = -dx * 0.0085;
+    const dEl = dy * 0.006;
+    this.selectTargetAz += dAz;
+    this.selectTargetEl = THREE.MathUtils.clamp(this.selectTargetEl + dEl, 0.055, 0.76);
+    this.orbitVelAz = dAz * 26;
+    this.orbitVelEl = dEl * 20;
+    this.orbitIdleTimer = 0;
+  }
+
+  private handlePointerUp(e: PointerEvent): void {
+    if (e.pointerId !== this.orbitPointerId && !this.orbitDragging) return;
+    const el = this.handle.renderer.domElement;
+    try {
+      if (this.orbitPointerId >= 0) el.releasePointerCapture(this.orbitPointerId);
+    } catch {
+      // Ignore release errors for uncaptured pointers
+    }
+    this.orbitDragging = false;
+    this.orbitPointerId = -1;
+    el.style.cursor = this.phase === 'select' ? 'grab' : '';
+  }
+
+  private handleWheel(e: WheelEvent): void {
+    if (this.phase !== 'select') return;
+    e.preventDefault();
+    this.selectTargetDist = THREE.MathUtils.clamp(this.selectTargetDist + e.deltaY * 0.0055, 6.2, 13.5);
+    this.orbitIdleTimer = 0;
+  }
+
+  private getCameraModePreset(mode: CameraMode): {
+    dist: number;
+    height: number;
+    fov: number;
+    lookAhead: number;
+    lookHeight: number;
+    hood: number;
+  } {
+    if (mode === 'hood') {
+      return { dist: -0.35, height: 2.02, fov: 71, lookAhead: 42.0, lookHeight: 1.36, hood: 1 };
+    }
+    if (mode === 'chase_wide') {
+      return { dist: 12.6, height: 4.05, fov: 65, lookAhead: 20.0, lookHeight: 1.95, hood: 0 };
+    }
+    return { dist: 8.2, height: 2.58, fov: 63, lookAhead: 16.5, lookHeight: 1.62, hood: 0 };
+  }
+
+  private readInput(): InputState {
+    const k = this.keys;
+    const kbThrottle = k.has('KeyW') || k.has('ArrowUp') ? 1 : 0;
+    const kbBrake = k.has('KeyS') || k.has('ArrowDown') ? 1 : 0;
+    const kbLeft = k.has('KeyA') || k.has('ArrowLeft');
+    const kbRight = k.has('KeyD') || k.has('ArrowRight');
+    // Last-key-wins steering so snappy counter-steering never drops to 0 when overlapping A & D
+    const kbSteer =
+      kbLeft && kbRight
+        ? this.lastSteerDir
+        : kbRight
+          ? 1
+          : kbLeft
+            ? -1
+            : 0;
+    const kbDrift = k.has('ShiftLeft') || k.has('ShiftRight') || k.has('ControlLeft') || k.has('ControlRight');
+    const kbBoost = k.has('Space');
+
+    // Optional zero-overhead HTML5 Gamepad API support (Xbox / PlayStation controllers)
+    let padThrottle = 0;
+    let padBrake = 0;
+    let padSteer = 0;
+    let padDrift = false;
+    let padBoost = false;
+    let padReset = false;
+    try {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : null;
+      const pad = pads ? pads.find((p) => p && p.connected) : null;
+      if (pad) {
+        const rawX = pad.axes[0] ?? 0;
+        const deadzone = 0.12;
+        if (Math.abs(rawX) > deadzone) {
+          const norm = (Math.abs(rawX) - deadzone) / (1 - deadzone);
+          // Smooth exponential curve for fine center precision + full lock authority
+          padSteer = Math.sign(rawX) * Math.pow(Math.min(1, norm), 1.35);
+        }
+        padThrottle = pad.buttons[7]?.value ?? 0; // RT / R2
+        padBrake = pad.buttons[6]?.value ?? 0; // LT / L2
+        if (pad.buttons[12]?.pressed) padThrottle = Math.max(padThrottle, 1); // D-pad up
+        if (pad.buttons[13]?.pressed) padBrake = Math.max(padBrake, 1); // D-pad down
+        if (pad.buttons[14]?.pressed && Math.abs(padSteer) < 0.05) padSteer = -1; // D-pad left
+        if (pad.buttons[15]?.pressed && Math.abs(padSteer) < 0.05) padSteer = 1; // D-pad right
+        padBoost = Boolean(pad.buttons[0]?.pressed || pad.buttons[5]?.pressed); // A / RB
+        padDrift = Boolean(pad.buttons[1]?.pressed || pad.buttons[2]?.pressed || pad.buttons[4]?.pressed); // B / X / LB
+
+        const pauseBtn = Boolean(pad.buttons[9]?.pressed); // Start / Options
+        if (pauseBtn && !this.padPrevPause) {
+          if (this.phase === 'playing' || this.phase === 'countdown' || this.phase === 'paused') {
+            this.togglePause();
+          } else if (this.phase === 'title') {
+            this.startRace(false);
+          }
+        }
+        this.padPrevPause = pauseBtn;
+
+        const camBtn = Boolean(pad.buttons[3]?.pressed); // Y / Triangle
+        if (camBtn && !this.padPrevCam && (this.phase === 'playing' || this.phase === 'countdown')) {
+          this.cycleCamera();
+        }
+        this.padPrevCam = camBtn;
+
+        const resetBtn = Boolean(pad.buttons[8]?.pressed); // Select / Share
+        if (resetBtn && !this.padPrevReset && this.phase === 'playing') {
+          this.triggerReset();
+          padReset = true;
+        }
+        this.padPrevReset = resetBtn;
+      }
+    } catch {
+      // Ignore restricted gamepad access
+    }
+
+    const touchSteer = this.touchInput.steer ?? 0;
+    const steer =
+      kbSteer !== 0
+        ? kbSteer
+        : Math.abs(padSteer) > 0.01
+          ? padSteer
+          : touchSteer;
+
+    return {
+      throttle: Math.max(kbThrottle, padThrottle, this.touchInput.throttle ?? 0),
+      brake: Math.max(kbBrake, padBrake, this.touchInput.brake ?? 0),
+      steer,
+      drift: kbDrift || padDrift || Boolean(this.touchInput.drift),
+      boost: kbBoost || padBoost || Boolean(this.touchInput.boost),
+      resetPressed: padReset || Boolean(this.touchInput.resetPressed),
+    };
+  }
+
+  private loop = (): void => {
+    if (this.destroyed) return;
+
+    const now = performance.now();
+    const fpsCap = this.graphicsSettings.fpsCap;
+    if (fpsCap > 0 && !this.handle.isSoftwareGl) {
+      const minMs = 1000 / fpsCap;
+      if (now - this.lastTimeMs < minMs - 1.5) {
+        this.rafId = requestAnimationFrame(this.loop);
+        return;
+      }
+    }
+    const rawDt = Math.max(0.001, (now - this.lastTimeMs) / 1000);
+    this.lastTimeMs = now;
+    const frameDt = Math.min(rawDt, 0.05);
+
+    // Track rolling FPS for auto quality tiers
+    this.frameSamples.push(1 / Math.max(0.005, rawDt));
+    if (this.frameSamples.length > 45) this.frameSamples.shift();
+    if (this.frameSamples.length >= 30) {
+      let sum = 0;
+      for (const s of this.frameSamples) sum += s;
+      this.currentFps = sum / this.frameSamples.length;
+      if (this.qualityMode === 'auto' && !this.handle.isSoftwareGl) {
+        const nextTier = computeAdaptiveQualityTier(
+          this.adaptiveQualityState,
+          this.currentFps,
+          this.isAndroid,
+          now
+        );
+        // Keep integrated GPUs from jumping above medium automatically in AUTO mode
+        const allowed =
+          this.handle.isIntegratedGpu &&
+          (nextTier.tier === 'high' || nextTier.tier === 'ultra' || nextTier.tier === 'extreme')
+            ? 'medium'
+            : nextTier.tier;
+        if (allowed !== this.activeQuality) {
+          this.applyQualityTier(allowed);
+        }
+      }
+    }
+
+    this.simTime += frameDt;
+    if (this.toastTimer > 0) this.toastTimer = Math.max(0, this.toastTimer - frameDt);
+    if (this.launchToastTimer > 0) this.launchToastTimer = Math.max(0, this.launchToastTimer - frameDt);
+    if (this.impactFlash > 0) this.impactFlash = Math.max(0, this.impactFlash - frameDt * 2.8);
+
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - frameDt);
+    } else if (this.phase === 'countdown' || this.phase === 'playing') {
+      this.accumulator += frameDt;
+      const fixed = PHYSICS_CONSTANTS.fixedDt;
+      while (this.accumulator >= fixed) {
+        this.stepSimulation(fixed);
+        this.accumulator -= fixed;
+      }
+    }
+
+    // Update camera FIRST so frustum culling for rivals, world & particles uses exact current-frame pose
+    this.updateCamera(frameDt);
+    this.updateShowroomLights(frameDt);
+
+    // Zero-GC frame camera frustum + crater-ridge occlusion culling for rivals, world & particles
+    this.camera.updateMatrixWorld();
+    this.frameProjMat.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse
+    );
+    this.frameFrustum.setFromProjectionMatrix(this.frameProjMat);
+    const worldExt = this.world as WorldHandles & WorldExtHandles;
+    const camX = this.camera.position.x;
+    const camY = this.camera.position.y;
+    const camZ = this.camera.position.z;
+    let culledRivals = 0;
+    for (let i = 0; i < this.opponents.length; i++) {
+      const st = this.opponents[i].getState();
+      const dx = st.position.x - camX;
+      const dy = st.position.y - camY;
+      const dz = st.position.z - camZ;
+      const distSq = dx * dx + dy * dy + dz * dz;
+      const nearShadow = distSq < 95 * 95;
+      this.cullSphere.center.set(st.position.x, st.position.y + 1.0, st.position.z);
+      this.cullSphere.radius = 6.5;
+      let visible = nearShadow || this.frameFrustum.intersectsSphere(this.cullSphere);
+      if (visible && !nearShadow && distSq > 42 * 42) {
+        const occluded =
+          typeof worldExt.isPointOccluded === 'function'
+            ? worldExt.isPointOccluded(this.camera.position, this.cullSphere.center, 6.5)
+            : typeof worldExt.isOccluded === 'function'
+              ? worldExt.isOccluded(
+                  this.camera.position,
+                  this.cullSphere.center.x,
+                  this.cullSphere.center.y,
+                  this.cullSphere.center.z,
+                  6.5
+                )
+              : false;
+        if (occluded) visible = false;
+      }
+      if (!visible) culledRivals++;
+      this.rivalInView[i] = visible;
+      const rig = this.opponentCars.get(this.opponents[i].id);
+      if (rig) rig.root.visible = visible;
+    }
+    this.culledRivals = culledRivals;
+
+    // Visual world updates + camera-distance LOD crossfade + camera frustum culling
+    (this.world.update as WorldUpdateWithCamera)(
+      this.simTime,
+      this.camera.position,
+      getDrawDistanceScale(this.graphicsSettings.drawDistance),
+      this.camera
+    );
+    if (
+      this.phase !== 'paused' &&
+      this.graphicsSettings.particles &&
+      this.graphicsSettings.particleQuality !== 'off'
+    ) {
+      (this.particles.update as ParticleUpdateWithCamera)(frameDt, this.camera);
+    }
+    this.updateCarRigsAndDust(frameDt);
+
+    // Keep directional sun / CSM shadow frustums synced when shadows are active
+    const ps = this.playerPhysics.state;
+    this.sunLight.position.set(
+      ps.pos.x + this.sunOffset.x,
+      ps.pos.y + this.sunOffset.y,
+      ps.pos.z + this.sunOffset.z
+    );
+    this.sunLight.target.position.set(ps.pos.x, ps.pos.y, ps.pos.z);
+    if (this.csm && this.graphicsSettings.shadows && this.graphicsSettings.shadowQuality !== 'off') {
+      this.csm.update();
+    }
+
+    // Audio synthesizer update (helmet radio, rattle, revenge static & vacuum silence!)
+    const input = this.readInput();
+    let closestDist = 999;
+    let revengeNearby = false;
+    for (const op of this.opponents) {
+      const st = op.getState();
+      const d = Math.hypot(st.position.x - ps.pos.x, st.position.z - ps.pos.z);
+      if (d < closestDist) closestDist = d;
+      if (st.revengeActive && d < 28) revengeNearby = true;
+    }
+    const pProg = this.racersProgress[0];
+    this.audioPayload.dt = frameDt;
+    this.audioPayload.active = this.phase !== 'paused';
+    this.audioPayload.racing = this.phase === 'playing';
+    this.audioPayload.paused = this.phase === 'paused';
+    this.audioPayload.speedKmh = ps.speedKmh;
+    this.audioPayload.throttle = input.throttle;
+    this.audioPayload.boosting = ps.boosting;
+    this.audioPayload.airborne = ps.airborne;
+    this.audioPayload.offTrack = ps.offTrack;
+    this.audioPayload.closestRivalDist = closestDist;
+    this.audioPayload.revengeNearby = revengeNearby;
+    this.audioPayload.damageStage = ps.damageStage;
+    this.audioPayload.gearNum = ps.gearNum;
+    this.audioPayload.finalLap = pProg ? pProg.lap === PHYSICS_CONSTANTS.totalLaps : false;
+    this.audioPayload.engineProfile = this.playerCarIsGlb ? 'rotary' : 'v8';
+    this.audio.update(this.audioPayload);
+
+    // Render frame through cinematic post-processing pipeline
+    const targetBlur =
+      this.phase === 'playing'
+        ? Math.min(1, Math.max(0, (ps.speedKmh - 85) / 140) * 0.58 + (ps.boosting ? 0.52 : 0))
+        : 0;
+    this.blurStrength += (targetBlur - this.blurStrength) * (1 - Math.exp(-8 * frameDt));
+    const targetBoostVis = this.phase === 'playing' && ps.boosting ? 1 : 0;
+    this.boostVisual += (targetBoostVis - this.boostVisual) * (1 - Math.exp(-10 * frameDt));
+    const g = this.graphicsSettings;
+    const needsPostPipeline = this.graphicsNeedsPostPipeline();
+    const pipeline = needsPostPipeline ? this.ensurePostPipeline() : null;
+
+    if (pipeline && needsPostPipeline) {
+      // Zero-GC projection of active afterburner/exhaust heat-haze emitters & world horizon band
+      let heatCount = 0;
+      let horizonY = 0.5;
+      const isShowroom = this.phase === 'title' || this.phase === 'select';
+      const isRaceLive = this.phase === 'playing' || this.phase === 'countdown';
+      if (g.heatHaze && (isRaceLive || isShowroom)) {
+        const pBackX = Math.sin(ps.yaw);
+        const pBackZ = Math.cos(ps.yaw);
+        const pIntensity = isShowroom
+          ? 0.24
+          : Math.min(1.0, 0.20 + input.throttle * 0.45 + (ps.boosting ? 0.55 : 0));
+        if (
+          this.projectHeatSource(
+            ps.pos.x + pBackX * 2.25,
+            ps.pos.y + 0.72,
+            ps.pos.z + pBackZ * 2.25,
+            ps.boosting ? 2.45 : 1.55,
+            pIntensity,
+            heatCount
+          )
+        ) {
+          heatCount++;
+        }
+
+        if (isRaceLive) {
+          // Track top 3 closest hot/boosting rivals without allocating arrays
+          this.topHeatIdx[0] = -1;
+          this.topHeatIdx[1] = -1;
+          this.topHeatIdx[2] = -1;
+          this.topHeatScore[0] = 1e9;
+          this.topHeatScore[1] = 1e9;
+          this.topHeatScore[2] = 1e9;
+          for (let i = 0; i < this.opponents.length; i++) {
+            const st = this.opponents[i].getState();
+            const d = Math.hypot(
+              st.position.x - this.camera.position.x,
+              st.position.z - this.camera.position.z
+            );
+            if (d > 68) continue;
+            const score = st.boosting ? d * 0.55 : d;
+            if (score < this.topHeatScore[0]) {
+              this.topHeatScore[2] = this.topHeatScore[1];
+              this.topHeatIdx[2] = this.topHeatIdx[1];
+              this.topHeatScore[1] = this.topHeatScore[0];
+              this.topHeatIdx[1] = this.topHeatIdx[0];
+              this.topHeatScore[0] = score;
+              this.topHeatIdx[0] = i;
+            } else if (score < this.topHeatScore[1]) {
+              this.topHeatScore[2] = this.topHeatScore[1];
+              this.topHeatIdx[2] = this.topHeatIdx[1];
+              this.topHeatScore[1] = score;
+              this.topHeatIdx[1] = i;
+            } else if (score < this.topHeatScore[2]) {
+              this.topHeatScore[2] = score;
+              this.topHeatIdx[2] = i;
+            }
+          }
+          for (let k = 0; k < 3 && heatCount < 4; k++) {
+            const oi = this.topHeatIdx[k];
+            if (oi < 0) continue;
+            const st = this.opponents[oi].getState();
+            const rBackX = Math.sin(st.yaw);
+            const rBackZ = Math.cos(st.yaw);
+            const rInt = st.boosting ? 0.92 : Math.min(0.62, st.speedMs / 50 + 0.14);
+            if (
+              this.projectHeatSource(
+                st.position.x + rBackX * 2.15,
+                st.position.y + 0.72,
+                st.position.z + rBackZ * 2.15,
+                st.boosting ? 2.25 : 1.45,
+                rInt,
+                heatCount
+              )
+            ) {
+              heatCount++;
+            }
+          }
+        }
+
+        // Project level horizontal ray for distant solar mirage horizon band
+        this.camera.getWorldDirection(this.camFwdVec);
+        this.camFwdVec.y = 0;
+        const flatLen = Math.hypot(this.camFwdVec.x, this.camFwdVec.z);
+        if (flatLen > 1e-4) {
+          const inv = 2000 / flatLen;
+          this.heatProjVec.set(
+            this.camera.position.x + this.camFwdVec.x * inv,
+            this.camera.position.y,
+            this.camera.position.z + this.camFwdVec.z * inv
+          );
+          this.heatProjVec.project(this.camera);
+          horizonY = THREE.MathUtils.clamp(this.heatProjVec.y * 0.5 + 0.5, 0.15, 0.85);
+        }
+      }
+
+      const aoScaleByTier =
+        this.activeQuality === 'extreme'
+          ? 1.25
+          : this.activeQuality === 'ultra'
+            ? 1.12
+            : this.activeQuality === 'high'
+              ? 1.0
+              : this.activeQuality === 'medium'
+                ? 0.6
+                : 0.45;
+      const aoStrength = this.handle.isSoftwareGl || !g.ambientOcclusion ? 0 : aoScaleByTier;
+      const heatStrength =
+        !g.heatHaze
+          ? 0
+          : isRaceLive
+            ? Math.min(1.0, 0.18 + input.throttle * 0.34 + (ps.speedMs / 65) * 0.26 + this.boostVisual * 0.42)
+            : isShowroom
+              ? 0.18
+              : 0.0;
+
+      this.postUpdatePayload.time = this.simTime;
+      this.postUpdatePayload.blurStrength = g.motionBlur ? this.blurStrength : 0;
+      this.postUpdatePayload.boostFactor = this.boostVisual;
+      this.postUpdatePayload.impactFlash = g.cameraShake ? this.impactFlash : 0;
+      this.postUpdatePayload.aoStrength = aoStrength;
+      this.postUpdatePayload.heatStrength = heatStrength;
+      this.postUpdatePayload.heatSources = this.heatSources;
+      this.postUpdatePayload.heatSourceCount = g.heatHaze ? heatCount : 0;
+      this.postUpdatePayload.horizonY = horizonY;
+      this.postUpdatePayload.bloomEnabled = g.bloom && g.bloomIntensity > 0.01;
+      this.postUpdatePayload.bloomStrength = g.bloom ? 0.25 * g.bloomIntensity : 0;
+      this.postUpdatePayload.anamorphicEnabled = g.anamorphicFlare;
+      this.postUpdatePayload.chromaticAberrationEnabled = g.chromaticAberration;
+      this.postUpdatePayload.filmGrainEnabled = g.filmGrain;
+      this.postUpdatePayload.vignetteEnabled = g.vignette;
+      this.postUpdatePayload.colorGradingEnabled = g.colorGrading;
+      this.postUpdatePayload.contrast = g.contrast;
+
+      pipeline.update(this.postUpdatePayload);
+      pipeline.composer.render();
+    } else {
+      this.handle.renderer.render(this.scene, this.camera);
+    }
+
+    // Throttled HUD updates (~12 Hz) and read-only perf diagnostics (~2 Hz)
+    this.hudEmitTimer += frameDt;
+    this.perfEmitTimer += frameDt;
+    if (this.hudEmitTimer >= 0.08) {
+      this.hudEmitTimer = 0;
+      this.emitHud();
+    }
+    if (this.perfEmitTimer >= 0.5) {
+      this.perfEmitTimer = 0;
+      this.updatePerfSnapshot();
+    }
+
+    this.rafId = this.handle.afterDraw(this.loop);
+  };
+
+  private projectHeatSource(
+    wx: number,
+    wy: number,
+    wz: number,
+    worldRadius: number,
+    intensity: number,
+    slotIdx: number
+  ): boolean {
+    if (slotIdx < 0 || slotIdx >= 4) return false;
+    this.heatProjVec.set(wx, wy, wz);
+    const dist = this.camera.position.distanceTo(this.heatProjVec);
+    this.heatProjVec.project(this.camera);
+    if (
+      this.heatProjVec.z < -1 ||
+      this.heatProjVec.z > 1 ||
+      this.heatProjVec.x < -1.15 ||
+      this.heatProjVec.x > 1.15 ||
+      this.heatProjVec.y < -1.15 ||
+      this.heatProjVec.y > 1.15
+    ) {
+      return false;
+    }
+    const base = slotIdx * 4;
+    this.heatSources[base] = this.heatProjVec.x * 0.5 + 0.5;
+    this.heatSources[base + 1] = this.heatProjVec.y * 0.5 + 0.5;
+    this.heatSources[base + 2] = THREE.MathUtils.clamp(
+      (worldRadius / Math.max(2.5, dist)) * 0.85,
+      0.035,
+      0.22
+    );
+    this.heatSources[base + 3] = intensity;
+    return true;
+  }
+
+  private stepSimulation(dt: number): void {
+    const input = this.readInput();
+
+    // War-start countdown sequence
+    if (this.phase === 'countdown') {
+      this.countdownTimer -= dt;
+      const shown = Math.max(0, Math.ceil(this.countdownTimer));
+      if (shown !== this.lastCountdownShown && shown >= 1 && shown <= 3) {
+        this.lastCountdownShown = shown;
+        this.audio.playCountdownBeep(false);
+        this.emitHud();
+      }
+      // Subtle idle dust puffs from revving engines
+      this.playerPhysics.step(dt, input, false);
+      if (this.countdownTimer <= 0) {
+        this.audio.playCountdownBeep(true);
+        this.setPhase('playing');
+        // Launch timing reward!
+        if (input.throttle > 0.6) {
+          this.playerPhysics.grantLaunchSurge(15.5);
+          this.launchQuality = 'PERFECT';
+          this.launchToastTimer = 1.4;
+          this.particles.emitLandingExplosion(
+            this.playerPhysics.state.pos.x,
+            this.playerPhysics.state.pos.y,
+            this.playerPhysics.state.pos.z,
+            18
+          );
+          this.cameraTrauma = 0.35;
+        }
+        this.emitHud();
+      }
+      return;
+    }
+
+    this.raceTime += dt;
+
+    // 1. Detect slipstream drafting behind any rival car ahead!
+    const pre = this.playerPhysics.state;
+    const fwdX = -Math.sin(pre.yaw);
+    const fwdZ = -Math.cos(pre.yaw);
+    const rightX = Math.cos(pre.yaw);
+    const rightZ = -Math.sin(pre.yaw);
+    let isDrafting = false;
+    if (pre.speedMs > 18 && !pre.airborne) {
+      for (const op of this.opponents) {
+        const ost = op.getState();
+        const dx = ost.position.x - pre.pos.x;
+        const dz = ost.position.z - pre.pos.z;
+        const along = dx * fwdX + dz * fwdZ;
+        const side = Math.abs(dx * rightX + dz * rightZ);
+        if (along > 6.0 && along < 30.0 && side < 3.6) {
+          isDrafting = true;
+          break;
+        }
+      }
+    }
+
+    // Player physics step
+    this.playerPhysics.step(dt, input, true, isDrafting);
+    const ps = this.playerPhysics.state;
+
+    if (ps.driftReleasedBoost) {
+      this.audio.playCheckpointBeep(false);
+      this.particles.emitSparks(ps.pos.x + Math.sin(ps.yaw) * 2.1, ps.pos.y + 0.35, ps.pos.z + Math.cos(ps.yaw) * 2.1, 10);
+      this.showToast('DRIFT SLINGSHOT +NITRO');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.22);
+    }
+    if (ps.cleanLandingBonus) {
+      this.showToast('CLEAN LANDING +22 NITRO');
+      this.audio.playCheckpointBeep(true);
+    }
+
+    if (ps.landedImpact > 0) {
+      this.audio.playLandingThud(ps.landedImpact);
+      this.particles.emitLandingExplosion(
+        ps.pos.x,
+        ps.pos.y,
+        ps.pos.z,
+        this.handle.isSoftwareGl ? 18 : 34,
+        ps.landedImpact
+      );
+      if (ps.landedImpact > 0.65) {
+        this.particles.emitSparks(
+          ps.pos.x,
+          ps.pos.y + 0.35,
+          ps.pos.z,
+          12,
+          -Math.sin(ps.yaw) * 0.5,
+          -Math.cos(ps.yaw) * 0.5,
+          ps.groundY
+        );
+      }
+      if (ps.landedImpact > 0.35) {
+        (this.particles as WakeAdvectCapable).emitDebris?.(
+          ps.pos.x,
+          ps.pos.y + 0.25,
+          ps.pos.z,
+          -Math.sin(ps.yaw) * 2.5,
+          3.2 + ps.landedImpact * 4.0,
+          -Math.cos(ps.yaw) * 2.5,
+          this.handle.isSoftwareGl ? 6 : Math.round(8 + ps.landedImpact * 8)
+        );
+      }
+      this.addDirectionalTrauma(0.68 * ps.landedImpact, 0, -1, 0);
+      this.cameraDipVel -= Math.min(14, ps.landedImpact * 8.5);
+      this.landingFovSnap = Math.max(-4.5, -ps.landedImpact * 3.6);
+    }
+    if (ps.wallScrape > 0.1) {
+      this.particles.emitSparks(
+        ps.pos.x,
+        ps.pos.y + 0.72,
+        ps.pos.z,
+        9,
+        Math.sin(ps.yaw),
+        Math.cos(ps.yaw),
+        ps.groundY
+      );
+      if (ps.wallScrape > 0.28) {
+        (this.particles as WakeAdvectCapable).emitDebris?.(
+          ps.pos.x,
+          ps.pos.y + 0.45,
+          ps.pos.z,
+          Math.sin(ps.yaw) * 3.2,
+          2.8,
+          Math.cos(ps.yaw) * 3.2,
+          this.handle.isSoftwareGl ? 3 : 5
+        );
+      }
+      this.addDirectionalTrauma(0.14 * ps.wallScrape, Math.cos(ps.yaw), 0.15, -Math.sin(ps.yaw));
+      if (ps.wallScrape > 0.35) this.audio.playImpactCrunch(ps.wallScrape * 0.65);
+    }
+
+    // Check Cadmium Nitro Fuel Canister Pickups!
+    for (const bz of this.world.boostZones) {
+      if (bz.cooldown > 0) {
+        bz.cooldown = Math.max(0, bz.cooldown - dt);
+        continue;
+      }
+      const dist = Math.hypot(ps.pos.x - bz.x, ps.pos.z - bz.z);
+      if (dist < 4.2 && Math.abs(ps.pos.y - bz.y) < 3.5) {
+        bz.cooldown = 7.5;
+        this.playerPhysics.triggerSpeedBurst(1.15, 32);
+        this.audio.playCheckpointBeep(true);
+        this.particles.emitSparks(bz.x, bz.y + 1.0, bz.z, 18);
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.28);
+        this.showToast('FUEL CANISTER +32 NITRO');
+      }
+    }
+
+    // 2. Step all OpponentControllers (NFR-05: bots today, Colyseus tomorrow!)
+    const pProg = this.racersProgress[0];
+    const rivalSnaps = [
+      {
+        id: 'player',
+        position: { ...ps.pos },
+        speed: ps.speedMs,
+        progress: pProg ? pProg.progress : 0,
+        isPlayer: true,
+      },
+      ...this.opponents.map((op) => {
+        const st = op.getState();
+        return {
+          id: op.id,
+          position: st.position,
+          speed: st.speedMs,
+          progress: st.progress,
+          isPlayer: false,
+        };
+      }),
+    ];
+
+    for (const op of this.opponents) {
+      op.update(dt, {
+        raceTime: this.raceTime,
+        racingActive: true,
+        playerProgress: pProg ? pProg.progress : 0,
+        playerPosition: ps.pos,
+        playerId: 'player',
+        rivals: rivalSnaps,
+      });
+    }
+
+    // 3. Vehicle-to-vehicle contact & ramming impulses + Rapier3D sync
+    this.rapier.syncAndStep([
+      { id: 'player', x: ps.pos.x, y: ps.pos.y, z: ps.pos.z, yaw: ps.yaw },
+      ...this.opponents.map((op) => {
+        const st = op.getState();
+        return { id: op.id, x: st.position.x, y: st.position.y, z: st.position.z, yaw: st.yaw };
+      }),
+    ]);
+
+    this.resolveCollisions(dt);
+
+    // 4. Update sequential checkpoint progression & standings
+    const pRes = updateRacerProgress(pProg, {
+      id: 'player',
+      s: ps.s,
+      trackLength: this.circuit.totalLength,
+      checkpointCount: PHYSICS_CONSTANTS.checkpointCount,
+      raceTime: this.raceTime,
+      damageStage: ps.damageStage,
+    });
+    if (pRes.crossedCheckpoint) {
+      this.playerPhysics.addBoost(pRes.completedLap ? 24 : 10);
+      this.audio.playCheckpointBeep(pRes.completedLap);
+      if (pRes.completedLap && !pRes.finishedRace) {
+        this.showToast(pProg.lap === PHYSICS_CONSTANTS.totalLaps ? 'FINAL LAP' : `LAP ${pProg.lap}/3`);
+      }
+      if (pRes.finishedRace) {
+        const snapshot = buildResultsSnapshot(
+          this.racersProgress,
+          'player',
+          this.difficultyId,
+          this.raceTime,
+          this.mapId,
+          this.circuit.config.name
+        );
+        this.callbacks.onBestRecord(snapshot.totalTime, snapshot.bestLap, this.mapId);
+        this.callbacks.onResults(snapshot);
+        this.setPhase('results');
+        this.emitHud();
+        return;
+      }
+    }
+
+    this.opponents.forEach((op, idx) => {
+      const rp = this.racersProgress[idx + 1];
+      const st = op.getState();
+      updateRacerProgress(rp, {
+        id: op.id,
+        s: st.s,
+        trackLength: this.circuit.totalLength,
+        checkpointCount: PHYSICS_CONSTANTS.checkpointCount,
+        raceTime: this.raceTime,
+        damageStage: st.damageStage,
+      });
+      if (op instanceof BotController) {
+        op.lap = rp.lap;
+        op.checkpoint = rp.checkpointsPassed;
+        op.progress = rp.progress;
+      }
+    });
+  }
+
+  private resolveCollisions(dt: number): void {
+    const ps = this.playerPhysics.state;
+    const minSep = PHYSICS_CONSTANTS.carRadius * 2.05;
+
+    // Player vs each opponent
+    for (const op of this.opponents) {
+      const ost = op.getState();
+      const dx = ps.pos.x - ost.position.x;
+      const dz = ps.pos.z - ost.position.z;
+      const dy = Math.abs(ps.pos.y - ost.position.y);
+      const dist = Math.hypot(dx, dz);
+
+      // Reward close overtake with nitro boost!
+      const cd = this.overtakeCooldown.get(op.id) ?? 0;
+      if (cd > 0) {
+        this.overtakeCooldown.set(op.id, cd - dt);
+      } else if (dist > 3.2 && dist < 8.5 && ps.speedMs > ost.speedMs + 6 && dy < 3.0) {
+        this.playerPhysics.addBoost(8);
+        this.overtakeCooldown.set(op.id, 6.0);
+        this.showToast('CLOSE PASS +NITRO');
+      }
+
+      if (dist < minSep && dy < 2.2 && dist > 0.001) {
+        const nx = dx / dist;
+        const nz = dz / dist;
+        const overlap = minSep - dist;
+
+        // Separate cars cleanly & immediately clamp inside canyon walls so no pinch pushes a car outside!
+        ps.pos.x += nx * overlap * 0.55;
+        ps.pos.z += nz * overlap * 0.55;
+        if (op instanceof BotController) {
+          op.nudgePosition(-nx * overlap * 0.45, -nz * overlap * 0.45);
+          op.clampToTrack();
+        }
+        const pSurf = this.circuit.querySurface(ps.pos.x, ps.pos.z, ps.sampleHint);
+        const pSafeWall = Math.max(2, pSurf.hardWallClamp - 0.25);
+        if (Math.abs(pSurf.lateralOffset) > pSafeWall) {
+          const sign = pSurf.lateralOffset > 0 ? 1 : -1;
+          const over = Math.abs(pSurf.lateralOffset) - pSafeWall;
+          ps.pos.x -= pSurf.right.x * sign * over;
+          ps.pos.z -= pSurf.right.z * sign * over;
+        }
+        ps.pos.y = Math.max(ps.pos.y, pSurf.groundY);
+
+        const impactStrength = Math.max(4.5, Math.min(18, Math.abs(ps.speedMs - ost.speedMs) * 0.6 + 6.5));
+        const isShunt = (ps.boosting && impactStrength > 7.2) || impactStrength > 10.5;
+        this.playerPhysics.applyImpact(
+          { x: nx * impactStrength * (isShunt ? 0.28 : 0.52), y: isShunt ? 0.5 : 1.0, z: nz * impactStrength * (isShunt ? 0.28 : 0.52) },
+          impactStrength * (isShunt ? 0.35 : 0.8)
+        );
+        op.applyImpact(
+          { x: -nx * impactStrength * (isShunt ? 1.55 : 0.9), y: isShunt ? 1.9 : 0.9, z: -nz * impactStrength * (isShunt ? 1.55 : 0.9) },
+          impactStrength * (isShunt ? 2.1 : 1.15),
+          'player'
+        );
+
+        const mx = (ps.pos.x + ost.position.x) * 0.5;
+        const my = ps.pos.y + 0.9;
+        const mz = (ps.pos.z + ost.position.z) * 0.5;
+        this.particles.emitSparks(mx, my, mz, isShunt ? 42 : 26, nx, nz, ps.groundY);
+        (this.particles as WakeAdvectCapable).emitDebris?.(
+          mx,
+          my - 0.15,
+          mz,
+          nx * (isShunt ? 5.2 : 3.2),
+          isShunt ? 5.2 : 3.4,
+          nz * (isShunt ? 5.2 : 3.2),
+          this.handle.isSoftwareGl ? (isShunt ? 6 : 3) : (isShunt ? 14 : 7)
+        );
+        // Kick up an impact shock-dust puff at contact point
+        this.particles.emitDust(mx, my - 0.35, mz, nx * 3.5, 2.2, nz * 3.5, isShunt ? 1.35 : 0.95, false, 'ejecta');
+        this.audio.playImpactCrunch(isShunt ? 1.35 : impactStrength / 10);
+        this.addDirectionalTrauma(isShunt ? 0.82 : 0.56, nx, 0.25, nz);
+        this.impactFlash = Math.min(1, isShunt ? 0.95 : impactStrength / 11);
+        if (isShunt) {
+          this.shunts += 1;
+          this.playerPhysics.addBoost(28);
+          this.hitstopTimer = 0.052;
+          this.showToast('SHUNT! +28 NITRO');
+        } else if (impactStrength > 9) {
+          this.hitstopTimer = 0.03;
+        }
+      }
+    }
+
+    // Opponent vs Opponent soft spacing with 50/50 positional separation + wall clamping so bots never glue/overlap
+    for (let i = 0; i < this.opponents.length; i++) {
+      for (let j = i + 1; j < this.opponents.length; j++) {
+        const a = this.opponents[i];
+        const b = this.opponents[j];
+        const sa = a.getState();
+        const sb = b.getState();
+        const dx = sa.position.x - sb.position.x;
+        const dz = sa.position.z - sb.position.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < minSep && dist > 0.001 && Math.abs(sa.position.y - sb.position.y) < 2.2) {
+          const nx = dx / dist;
+          const nz = dz / dist;
+          const overlap = (minSep - dist) * 0.52;
+          if (a instanceof BotController) {
+            a.nudgePosition(nx * overlap, nz * overlap);
+            a.clampToTrack();
+          }
+          if (b instanceof BotController) {
+            b.nudgePosition(-nx * overlap, -nz * overlap);
+            b.clampToTrack();
+          }
+          const impact = sa.boosting || sb.boosting ? 5.8 : 3.6;
+          a.applyImpact({ x: nx * impact, y: 0, z: nz * impact }, sa.boosting || sb.boosting ? 5.5 : 2.2, b.id);
+          b.applyImpact({ x: -nx * impact, y: 0, z: -nz * impact }, sa.boosting || sb.boosting ? 5.5 : 2.2, a.id);
+          this.particles.emitSparks(
+            (sa.position.x + sb.position.x) * 0.5,
+            sa.position.y + 0.85,
+            (sa.position.z + sb.position.z) * 0.5,
+            sa.boosting || sb.boosting ? 18 : 12,
+            nx,
+            nz,
+            Math.min(sa.position.y, sb.position.y)
+          );
+        }
+      }
+    }
+  }
+
+  private syncCarVisuals(
+    rig: WarCarRig | undefined,
+    pos: { x: number; y: number; z: number },
+    yaw: number,
+    pitch: number,
+    roll: number
+  ): void {
+    if (!rig) return;
+    rig.root.position.set(pos.x, pos.y, pos.z);
+    rig.root.rotation.order = 'YXZ';
+    rig.root.rotation.y = yaw;
+    rig.chassis.rotation.order = 'YXZ';
+    rig.chassis.rotation.x = pitch;
+    rig.chassis.rotation.z = roll;
+  }
+
+  private updateCarRigsAndDust(dt: number): void {
+    const input = this.readInput();
+    const ps = this.playerPhysics.state;
+    const isPlaying = this.phase === 'playing';
+
+    const dustLoad =
+      (ps.offTrack ? 0.55 : 0.0) +
+      (ps.drifting ? 0.48 : 0.0) +
+      Math.min(0.45, ps.speedMs / 60);
+
+    this.syncCarVisuals(this.playerCar, ps.pos, ps.yaw, ps.pitch, ps.roll);
+    const idlePulse =
+      this.phase === 'title' || this.phase === 'select'
+        ? 0.05 + Math.pow(Math.max(0, Math.sin(this.simTime * 0.65)), 8) * 0.14
+        : 0.05;
+    this.playerCar.applyVisualState({
+      dt,
+      time: this.simTime,
+      speedMs: ps.speedMs,
+      throttle: this.phase === 'countdown' ? input.throttle : isPlaying ? input.throttle : idlePulse,
+      braking: isPlaying && input.brake > 0.2,
+      steerAngle: ps.steerAngle,
+      wheelSpin: ps.wheelSpin,
+      boosting: ps.boosting,
+      airborne: ps.airborne,
+      damageStage: ps.damageStage,
+      suspensionCompression: ps.suspensionCompression,
+      groundYOffset: ps.groundY - ps.pos.y,
+      dustIntensity: dustLoad,
+    });
+
+    // Subtle sunlit drifting lunar dust rolling across the Scrap Colony grid during Title / Select
+    if (
+      this.graphicsSettings.particles &&
+      this.graphicsSettings.particleQuality !== 'off' &&
+      (this.phase === 'title' || this.phase === 'select')
+    ) {
+      this.ambientDustTimer += dt;
+      if (this.ambientDustTimer >= 0.28) {
+        this.ambientDustTimer = 0;
+        const spreadX = (Math.random() - 0.5) * 18;
+        const spreadZ = (Math.random() - 0.5) * 20;
+        this.particles.emitDust(
+          ps.pos.x + spreadX,
+          ps.pos.y + 0.35 + Math.random() * 0.9,
+          ps.pos.z + spreadZ,
+          1.4 + Math.random() * 1.1,
+          0.18 + Math.random() * 0.32,
+          -0.6 + (Math.random() - 0.5) * 0.8,
+          0.62 + Math.random() * 0.38,
+          false,
+          'wheel'
+        );
+      }
+    }
+
+    // 4-wheel persistent lunar chevron tire tracks
+    if (this.graphicsSettings.tireTracks && isPlaying && !ps.airborne && ps.speedMs > 4.2) {
+      this.tireTracks.stamp(
+        ps.pos.x,
+        ps.pos.y,
+        ps.pos.z,
+        ps.yaw,
+        ps.pitch,
+        ps.bankRoll,
+        ps.drifting,
+        ps.offTrack
+      );
+    }
+
+    // Aerodynamic curl-noise dust wake advection behind speeding player & nearby rivals (if supported by pool)
+    const wakePool = this.particles as WakeAdvectCapable;
+    if (this.phase !== 'paused' && typeof wakePool.advectWake === 'function') {
+      if (ps.speedMs > 8) {
+        const pBx = Math.sin(ps.yaw);
+        const pBz = Math.cos(ps.yaw);
+        wakePool.advectWake(
+          ps.pos.x + pBx * 2.6,
+          ps.pos.y + 0.85,
+          ps.pos.z + pBz * 2.6,
+          pBx * ps.speedMs * 0.42,
+          1.35 + (ps.boosting ? 1.1 : 0),
+          pBz * ps.speedMs * 0.42,
+          5.2,
+          THREE.MathUtils.clamp(ps.speedMs / 28, 0.25, 1.45),
+          dt
+        );
+      }
+      for (let i = 0; i < this.opponents.length; i++) {
+        if (!this.rivalInView[i]) continue;
+        const st = this.opponents[i].getState();
+        if (st.speedMs <= 12) continue;
+        const dSq =
+          (st.position.x - ps.pos.x) * (st.position.x - ps.pos.x) +
+          (st.position.z - ps.pos.z) * (st.position.z - ps.pos.z);
+        if (dSq > 85 * 85) continue;
+        const rBx = Math.sin(st.yaw);
+        const rBz = Math.cos(st.yaw);
+        wakePool.advectWake(
+          st.position.x + rBx * 2.4,
+          st.position.y + 0.82,
+          st.position.z + rBz * 2.4,
+          rBx * st.speedMs * 0.38,
+          1.1 + (st.boosting ? 0.9 : 0),
+          rBz * st.speedMs * 0.38,
+          4.6,
+          THREE.MathUtils.clamp(st.speedMs / 34, 0.2, 1.1),
+          dt
+        );
+      }
+    }
+
+    this.dustEmitTimer += dt;
+    const dustInterval = this.graphicsSettings.particles
+      ? getDustEmitInterval(this.graphicsSettings.particleQuality)
+      : Infinity;
+    if (this.dustEmitTimer >= dustInterval) {
+      this.dustEmitTimer = 0;
+
+      const rightX = Math.cos(ps.yaw);
+      const rightZ = -Math.sin(ps.yaw);
+      const backX = Math.sin(ps.yaw);
+      const backZ = Math.cos(ps.yaw);
+
+      // Exhaust soot smoke wisps from both side zoomie pipes (rich idle revving, throttle & boost!)
+      if (
+        this.phase === 'playing' ||
+        this.phase === 'countdown' ||
+        this.phase === 'title' ||
+        this.phase === 'select'
+      ) {
+        const emitExhaust =
+          this.phase === 'playing'
+            ? input.throttle > 0.1 || ps.boosting || Math.random() > 0.3
+            : this.phase === 'countdown'
+              ? input.throttle > 0.1 || Math.random() > 0.38
+              : Math.random() > 0.45;
+        if (emitExhaust) {
+          for (const side of [-1, 1]) {
+            const ex = ps.pos.x + rightX * (side * 1.52) + backX * 1.65;
+            const ey = ps.pos.y + 0.58;
+            const ez = ps.pos.z + rightZ * (side * 1.52) + backZ * 1.65;
+            const puffSpd = 2.8 + (ps.boosting ? 5.2 : input.throttle * 2.6);
+            this.particles.emitDust(
+              ex,
+              ey,
+              ez,
+              backX * puffSpd + rightX * (side * 1.55) + (Math.random() - 0.5) * 1.25,
+              1.35 + Math.random() * 1.75,
+              backZ * puffSpd + rightZ * (side * 1.55) + (Math.random() - 0.5) * 1.25,
+              ps.boosting ? 1.05 : this.phase === 'title' ? 0.8 : 0.72,
+              true,
+              'exhaust'
+            );
+          }
+        }
+      }
+
+      // Player PER-WHEEL regolith dust (ALL 4 WHEELS individually!)
+      if (!ps.airborne && ps.speedMs > 2.8) {
+        const spdRatio = Math.min(1, ps.speedMs / 36);
+        const isSliding = ps.drifting || Math.abs(ps.driftSlipAngle) > 0.14;
+        const wheelDefs: Array<{ side: number; zOff: number; isRear: boolean }> = [
+          { side: -1.44, zOff: -1.85, isRear: false }, // front left
+          { side: 1.44, zOff: -1.85, isRear: false },  // front right
+          { side: -1.68, zOff: 1.56, isRear: true },   // rear left
+          { side: 1.68, zOff: 1.56, isRear: true },    // rear right
+        ];
+
+        for (const w of wheelDefs) {
+          // Always emit rear wheels; front wheels spray at speed, off-track, or drifting!
+          if (!w.isRear && spdRatio < 0.25 && !ps.offTrack && !isSliding) continue;
+          if (!w.isRear && this.activeQuality === 'low' && Math.random() > 0.55) continue;
+
+          const wx = ps.pos.x + rightX * w.side + backX * w.zOff;
+          const wy = ps.pos.y + (w.isRear ? 0.42 : 0.28);
+          const wz = ps.pos.z + rightZ * w.side + backZ * w.zOff;
+          const sideOut = w.side > 0 ? 1 : -1;
+
+          if (w.isRear && isSliding) {
+            // Dramatic high-arcing DRIFT ROOSTER-TAIL plume blasting backward & outward!
+            const slipPush = -ps.driftSlipAngle * 14.5;
+            const tailSpd = 7.2 + spdRatio * 10.5 + (ps.boosting ? 5.2 : 0);
+            this.particles.emitDust(
+              wx,
+              wy + 0.14,
+              wz,
+              backX * tailSpd + rightX * (sideOut * 4.2 + slipPush) + (Math.random() - 0.5) * 2.4,
+              3.8 + Math.random() * 4.2 + ps.driftCharge * 3.1,
+              backZ * tailSpd + rightZ * (sideOut * 4.2 + slipPush) + (Math.random() - 0.5) * 2.4,
+              1.4 + Math.random() * 0.55,
+              false,
+              'rooster'
+            );
+          } else {
+            const spraySpd = (w.isRear ? 4.6 : 2.3) + spdRatio * (w.isRear ? 6.2 : 2.9);
+            this.particles.emitDust(
+              wx,
+              wy,
+              wz,
+              backX * spraySpd + rightX * (sideOut * (w.isRear ? 1.85 : 1.05)) + (Math.random() - 0.5) * 1.6,
+              (w.isRear ? 1.9 : 1.1) + Math.random() * (w.isRear ? 2.8 : 1.35) + (ps.offTrack ? 1.6 : 0),
+              backZ * spraySpd + rightZ * (sideOut * (w.isRear ? 1.85 : 1.05)) + (Math.random() - 0.5) * 1.6,
+              ps.offTrack ? 1.5 : w.isRear ? 1.18 : 0.78,
+              false,
+              ps.offTrack && w.isRear ? 'rooster' : 'wheel'
+            );
+          }
+        }
+      }
+
+      // Engine hood smoke & damage sparks for Player (escalates across Stage 1 → 2 → 3!)
+      if (ps.damageStage >= 2) {
+        const heavy = ps.damageStage >= 3;
+        this.particles.emitDust(
+          ps.pos.x - Math.sin(ps.yaw) * 1.4,
+          ps.pos.y + 1.35,
+          ps.pos.z - Math.cos(ps.yaw) * 1.4,
+          (Math.random() - 0.5) * (heavy ? 2.1 : 1.4),
+          heavy ? 4.2 : 3.2,
+          (Math.random() - 0.5) * (heavy ? 2.1 : 1.4),
+          heavy ? 1.55 : 1.15,
+          true,
+          'hoodSmoke'
+        );
+        if (heavy || Math.random() > 0.72) {
+          this.particles.emitSparks(
+            ps.pos.x + rightX * (Math.random() > 0.5 ? 1.05 : -1.05),
+            ps.pos.y + 0.55,
+            ps.pos.z + rightZ * (Math.random() > 0.5 ? 1.05 : -1.05),
+            heavy ? 6 : 3,
+            backX * 0.8,
+            backZ * 0.8,
+            ps.groundY
+          );
+        }
+      } else if (ps.damageStage === 1 && ps.speedMs > 12 && Math.random() > 0.82) {
+        this.particles.emitSparks(
+          ps.pos.x + rightX * 1.1,
+          ps.pos.y + 0.45,
+          ps.pos.z + rightZ * 1.1,
+          2,
+          backX * 0.7,
+          backZ * 0.7,
+          ps.groundY
+        );
+      }
+
+      // Opponent per-wheel rear dust plumes, exhaust smoke, damage smoke trails & scraping sparks!
+      for (let i = 0; i < this.opponents.length; i++) {
+        if (!this.rivalInView[i]) continue;
+        const op = this.opponents[i];
+        const st = op.getState();
+        const oRx = Math.cos(st.yaw);
+        const oRz = -Math.sin(st.yaw);
+        const oBx = Math.sin(st.yaw);
+        const oBz = Math.cos(st.yaw);
+
+        if (!st.airborne && st.speedMs > 7 && Math.random() > 0.22) {
+          const side = Math.random() > 0.5 ? 1.62 : -1.62;
+          this.particles.emitDust(
+            st.position.x + oRx * side + oBx * 1.6,
+            st.position.y + 0.42,
+            st.position.z + oRz * side + oBz * 1.6,
+            oBx * 4.8 + (Math.random() - 0.5) * 2.2,
+            2.0 + Math.random() * 2.5,
+            oBz * 4.8 + (Math.random() - 0.5) * 2.2,
+            1.15,
+            false,
+            Math.abs(st.steerAngle) > 0.22 ? 'rooster' : 'wheel'
+          );
+        }
+        if ((st.boosting || Math.random() > 0.65) && this.phase !== 'title') {
+          this.particles.emitDust(
+            st.position.x + oRx * 1.52 + oBx * 1.45,
+            st.position.y + 0.65,
+            st.position.z + oRz * 1.52 + oBz * 1.45,
+            oBx * 3.4 + (Math.random() - 0.5) * 1.25,
+            1.4 + Math.random() * 1.4,
+            oBz * 3.4 + (Math.random() - 0.5) * 1.25,
+            st.boosting ? 0.92 : 0.68,
+            true,
+            'exhaust'
+          );
+        }
+        if (st.damageStage >= 2) {
+          this.particles.emitDust(
+            st.position.x - oBx * 1.35,
+            st.position.y + 1.32,
+            st.position.z - oBz * 1.35,
+            (Math.random() - 0.5) * 1.6,
+            st.damageStage >= 3 ? 4.0 : 2.9,
+            (Math.random() - 0.5) * 1.6,
+            st.damageStage >= 3 ? 1.45 : 1.05,
+            true,
+            'hoodSmoke'
+          );
+          if (st.damageStage >= 3 || Math.random() > 0.78) {
+            this.particles.emitSparks(
+              st.position.x,
+              st.position.y + 0.45,
+              st.position.z,
+              st.damageStage >= 3 ? 5 : 2,
+              oBx * 0.8,
+              oBz * 0.8,
+              st.position.y
+            );
+          }
+        }
+      }
+    }
+
+    const pCamDist = this.camera
+      ? Math.hypot(
+          ps.pos.x - this.camera.position.x,
+          ps.pos.y - this.camera.position.y,
+          ps.pos.z - this.camera.position.z
+        )
+      : 0;
+    (this.playerCar as LodCapableRig).applyLod?.(pCamDist);
+
+    for (let i = 0; i < this.opponents.length; i++) {
+      if (!this.rivalInView[i]) continue;
+      const op = this.opponents[i];
+      const rig = this.opponentCars.get(op.id);
+      if (!rig) continue;
+      const st = op.getState();
+      const q = this.circuit.querySurface(st.position.x, st.position.z);
+      this.syncCarVisuals(rig, st.position, st.yaw, st.pitch, st.roll);
+      const rCamDist = this.camera
+        ? Math.hypot(
+            st.position.x - this.camera.position.x,
+            st.position.y - this.camera.position.y,
+            st.position.z - this.camera.position.z
+          )
+        : 0;
+      (rig as LodCapableRig).applyLod?.(rCamDist);
+      rig.applyVisualState({
+        dt,
+        time: this.simTime,
+        speedMs: st.speedMs,
+        throttle: st.braking ? 0.0 : isPlaying ? 0.92 : 0.08,
+        braking: st.braking,
+        steerAngle: st.steerAngle,
+        wheelSpin: st.wheelSpin,
+        boosting: st.boosting,
+        airborne: st.airborne,
+        damageStage: st.damageStage,
+        suspensionCompression: st.braking ? 0.16 : 0,
+        groundYOffset: q.groundY - st.position.y,
+        dustIntensity: st.speedMs > 12 ? 0.72 : 0.25,
+      });
+    }
+  }
+
+  private updateCamera(dt: number): void {
+    const ps = this.playerPhysics.state;
+    const vw = this.container.clientWidth || window.innerWidth;
+    const vh = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const aspect = vw / vh;
+    const isNarrow = vw < 768;
+    const motionScale = !this.graphicsSettings.cameraShake ? 0.0 : this.reducedMotion ? 0.2 : 1.0;
+
+    if (this.phase === 'title') {
+      // Sweeping low-angle hero orbit framing player war car + Scrap Colony gantry + monumental Earthrise in right 60%!
+      const orbitAngle = -0.28 + Math.sin(this.simTime * 0.21) * 0.24;
+      const orbitDist = 9.4 + Math.cos(this.simTime * 0.16) * 0.85;
+      const orbitHeight = 1.95 + Math.sin(this.simTime * 0.28) * 0.26;
+      const targetFov = isNarrow ? 54 : 47;
+
+      this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.25, ps.pos.z - 0.6);
+      this.camDesiredPos.set(
+        this.camTargetPos.x + Math.sin(orbitAngle) * orbitDist,
+        ps.pos.y + orbitHeight,
+        this.camTargetPos.z + Math.cos(orbitAngle) * orbitDist
+      );
+      const groundY = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
+      if (this.camDesiredPos.y < groundY + 1.05) this.camDesiredPos.y = groundY + 1.05;
+
+      this.applyFrustumOffset(
+        this.camTargetPos,
+        this.camDesiredPos,
+        targetFov,
+        aspect,
+        isNarrow ? 0 : 0.28,
+        isNarrow ? 0.08 : -0.02,
+        this.camLookAt
+      );
+      this.camRoll += (0 - this.camRoll) * (1 - Math.exp(-6 * dt));
+      this.camera.up.set(0, 1, 0);
+      const follow = 1 - Math.exp(-3.4 * dt);
+      this.camera.position.lerp(this.camDesiredPos, follow);
+      this.camCurrentLook.lerp(this.camLookAt, follow);
+      this.camera.lookAt(this.camCurrentLook);
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-3.6 * dt));
+      this.camera.updateProjectionMatrix();
+      return;
+    }
+
+    if (this.phase === 'select') {
+      // Interactive 360° live showroom turntable (left-of-center on desktop away from right loadout rail!)
+      if (!this.orbitDragging) {
+        this.orbitIdleTimer += dt;
+        const velDamp = Math.exp(-6.0 * dt);
+        this.selectTargetAz += this.orbitVelAz * dt;
+        this.selectTargetEl = THREE.MathUtils.clamp(
+          this.selectTargetEl + this.orbitVelEl * dt,
+          0.055,
+          0.76
+        );
+        this.orbitVelAz *= velDamp;
+        this.orbitVelEl *= velDamp;
+        if (this.orbitIdleTimer > 2.8) {
+          const autoRamp = Math.min(1, (this.orbitIdleTimer - 2.8) * 0.9);
+          this.selectTargetAz += 0.16 * autoRamp * dt;
+        }
+      }
+
+      const orbitK = 1 - Math.exp(-(this.orbitDragging ? 22 : 9.5) * dt);
+      this.selectAzimuth += (this.selectTargetAz - this.selectAzimuth) * orbitK;
+      this.selectElevation += (this.selectTargetEl - this.selectElevation) * orbitK;
+      this.selectDistance += (this.selectTargetDist - this.selectDistance) * orbitK;
+
+      const effDist = Math.max(5.5, this.selectDistance - this.paintSwapPulse * 0.2);
+      const cosEl = Math.cos(this.selectElevation);
+      const targetFov = isNarrow ? 54 : 44;
+
+      this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.08, ps.pos.z - 0.18);
+      this.camDesiredPos.set(
+        this.camTargetPos.x + Math.sin(this.selectAzimuth) * effDist * cosEl,
+        this.camTargetPos.y + Math.sin(this.selectElevation) * effDist + 0.15,
+        this.camTargetPos.z + Math.cos(this.selectAzimuth) * effDist * cosEl
+      );
+      const groundY = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
+      if (this.camDesiredPos.y < groundY + 0.72) this.camDesiredPos.y = groundY + 0.72;
+
+      this.applyFrustumOffset(
+        this.camTargetPos,
+        this.camDesiredPos,
+        targetFov,
+        aspect,
+        isNarrow ? 0 : -0.32,
+        isNarrow ? 0.26 : -0.02,
+        this.camLookAt
+      );
+      this.camRoll += (0 - this.camRoll) * (1 - Math.exp(-7 * dt));
+      this.camera.up.set(0, 1, 0);
+      const glideK = 1 - Math.exp(-(this.orbitDragging ? 22 : 12.0) * dt);
+      this.camera.position.lerp(this.camDesiredPos, glideK);
+      this.camCurrentLook.lerp(this.camLookAt, glideK);
+      this.camera.lookAt(this.camCurrentLook);
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-7.5 * dt));
+      this.camera.updateProjectionMatrix();
+      return;
+    }
+
+    // Smooth camera mode cross-blending between chase_close, chase_wide, and hood
+    const preset = this.getCameraModePreset(this.cameraMode);
+    const blendK = 1 - Math.exp(-9.0 * dt);
+    this.camBlendDist += (preset.dist - this.camBlendDist) * blendK;
+    this.camBlendHeight += (preset.height - this.camBlendHeight) * blendK;
+    this.camBlendFov += (preset.fov - this.camBlendFov) * blendK;
+    this.camBlendLookAhead += (preset.lookAhead - this.camBlendLookAhead) * blendK;
+    this.camBlendLookHeight += (preset.lookHeight - this.camBlendLookHeight) * blendK;
+    this.camBlendHood += (preset.hood - this.camBlendHood) * blendK;
+
+    // Detect rising edge of boost ignition for punchy pullback & FOV kick
+    if (ps.boosting && !this.prevBoosting) {
+      this.boostKick = 1.0;
+    }
+    this.prevBoosting = ps.boosting;
+    this.boostKick *= Math.exp(-3.4 * dt);
+
+    // Drift yaw lag trails heading proportionally to lateral slip so the sliding flank fills frame
+    const chaseWeight = 1 - this.camBlendHood;
+    const targetYawLag = THREE.MathUtils.clamp(ps.driftSlipAngle * 0.36, -0.22, 0.22) * chaseWeight;
+    this.camDriftYawLag += (targetYawLag - this.camDriftYawLag) * (1 - Math.exp(-6.5 * dt));
+    const camYaw = ps.yaw - this.camDriftYawLag;
+    const backX = Math.sin(camYaw);
+    const backZ = Math.cos(camYaw);
+    const rightX = Math.cos(camYaw);
+    const rightZ = -Math.sin(camYaw);
+
+    const effDist =
+      this.camBlendDist +
+      (this.boostKick * 0.92 * motionScale + this.boostVisual * 0.38) * chaseWeight;
+    const slipShift = THREE.MathUtils.clamp(ps.driftSlipAngle * 4.4, -2.7, 2.7) * chaseWeight;
+    const airLift = (ps.airborne ? 0.62 : 0) * chaseWeight;
+
+    this.camDesiredPos.set(
+      ps.pos.x + backX * effDist + rightX * slipShift,
+      ps.pos.y + this.camBlendHeight + airLift,
+      ps.pos.z + backZ * effDist + rightZ * slipShift
+    );
+    this.camLookAt.set(
+      ps.pos.x - Math.sin(ps.yaw) * this.camBlendLookAhead,
+      ps.pos.y + this.camBlendLookHeight,
+      ps.pos.z - Math.cos(ps.yaw) * this.camBlendLookAhead
+    );
+
+    // Spring-damped vertical camera dip on heavy landing slam!
+    const dipSpring = -56 * this.cameraDip - 9.5 * this.cameraDipVel;
+    this.cameraDipVel += dipSpring * dt;
+    this.cameraDip = Math.max(-0.95, Math.min(0.45, this.cameraDip + this.cameraDipVel * dt));
+    this.camDesiredPos.y += this.cameraDip * motionScale;
+
+    // Never clip camera beneath terrain on landing!
+    const camGround = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
+    if (this.camDesiredPos.y < camGround + 1.2) {
+      this.camDesiredPos.y = camGround + 1.2;
+    }
+
+    const followK = THREE.MathUtils.lerp(9.2, 28.0, this.camBlendHood);
+    const lookK = THREE.MathUtils.lerp(12.2, 28.0, this.camBlendHood);
+    this.camera.position.lerp(this.camDesiredPos, 1 - Math.exp(-followK * dt));
+    this.camCurrentLook.lerp(this.camLookAt, 1 - Math.exp(-lookK * dt));
+
+    // Decaying trauma^2 directional impact shake + harmonic high-speed rumble + boost vibration
+    this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.45);
+    const speedNorm = Math.min(1, ps.speedKmh / 190);
+    const traumaSq = this.cameraTrauma * this.cameraTrauma;
+    const speedShake = ps.airborne
+      ? 0
+      : Math.max(0, (ps.speedKmh - 82) / 110) * (ps.offTrack ? 0.14 : 0.055);
+    const totalShake = (traumaSq * 0.62 + speedShake + (ps.boosting ? 0.068 : 0)) * motionScale;
+
+    this.tmpVec.copy(this.camCurrentLook);
+    if (totalShake > 0.002) {
+      const hx = Math.sin(this.simTime * 47.0) * 0.6 + Math.sin(this.simTime * 89.0) * 0.4;
+      const hy = Math.cos(this.simTime * 53.0) * 0.6 + Math.sin(this.simTime * 97.0) * 0.4;
+      this.tmpVec.x += hx * totalShake * 1.85;
+      this.tmpVec.y += hy * totalShake * 1.4;
+      const dirJolt = traumaSq * 0.42 * motionScale * Math.sin(this.simTime * 36.0);
+      this.camera.position.x += this.shakeDirX * dirJolt;
+      this.camera.position.y += hy * totalShake * 0.14 + this.shakeDirY * dirJolt * 0.5;
+      this.camera.position.z += this.shakeDirZ * dirJolt;
+    }
+
+    // Banking Dutch-roll proportional to lateral slip & track banking
+    const targetRoll = this.reducedMotion || !this.graphicsSettings.cameraShake
+      ? 0
+      : THREE.MathUtils.clamp(
+          (ps.bankRoll * 0.34 - ps.driftSlipAngle * 0.11) * (0.55 + chaseWeight * 0.45),
+          -0.17,
+          0.17
+        );
+    this.camRoll += (targetRoll - this.camRoll) * (1 - Math.exp(-6.5 * dt));
+    this.camFwdVec.subVectors(this.tmpVec, this.camera.position).normalize();
+    this.camUpVec.copy(this.worldUp).applyAxisAngle(this.camFwdVec, this.camRoll);
+    this.camera.up.copy(this.camUpVec);
+    this.camera.lookAt(this.tmpVec);
+
+    // Non-linear speed-reactive FOV curve + boost ignition kick + landing compression snap
+    this.landingFovSnap += (0 - this.landingFovSnap) * (1 - Math.exp(-9.0 * dt));
+    const speedFov = Math.pow(speedNorm, 1.32) * 14.5 * (this.reducedMotion ? 0.5 : 1.0);
+    const boostFov =
+      this.boostVisual * (this.reducedMotion ? 6.5 : 15.5) +
+      this.boostKick * (this.reducedMotion ? 0 : 4.2);
+    const targetFov =
+      this.camBlendFov +
+      this.graphicsSettings.fovOffset +
+      speedFov +
+      boostFov +
+      this.landingFovSnap * (this.reducedMotion ? 0.25 : 1.0);
+    const fovRate = ps.boosting ? 9.5 : 5.2;
+    this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-fovRate * dt));
+    this.camera.updateProjectionMatrix();
+  }
+
+  private emitHud(): void {
+    const ps = this.playerPhysics.state;
+    const pProg = this.racersProgress[0];
+    const surface = this.circuit.querySurface(ps.pos.x, ps.pos.z, ps.sampleHint);
+    const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
+
+    const minimapRacers = [
+      {
+        id: 'player',
+        name: this.racersProgress[0]?.name ?? 'YOU',
+        x: ps.pos.x,
+        z: ps.pos.z,
+        yaw: ps.yaw,
+        s: ps.s,
+        color: '#F2C200',
+        isPlayer: true,
+      },
+      ...this.opponents.map((op) => {
+        const st = op.getState();
+        return {
+          id: op.id,
+          name: op.name,
+          x: st.position.x,
+          z: st.position.z,
+          yaw: st.yaw,
+          s: st.s,
+          color: op.color,
+          isPlayer: false,
+        };
+      }),
+    ];
+
+    const rivalMarkers: HudSnapshot['rivalMarkers'] = [];
+    if (this.camera && (this.phase === 'playing' || this.phase === 'countdown')) {
+      const vw = this.container.clientWidth || window.innerWidth;
+      const vh = this.container.clientHeight || window.innerHeight;
+      const isNarrow = vw < 640;
+      const maxMarkers = isNarrow ? 2 : 5;
+      const candidates: HudSnapshot['rivalMarkers'] = [];
+      for (const op of this.opponents) {
+        const st = op.getState();
+        const dist = Math.hypot(st.position.x - ps.pos.x, st.position.z - ps.pos.z);
+        if (dist < 4.5 || dist > 95) continue;
+        this.tmpVec.set(st.position.x, st.position.y + 3.5, st.position.z);
+        this.tmpVec.project(this.camera);
+        if (
+          this.tmpVec.z >= -1 &&
+          this.tmpVec.z <= 1 &&
+          this.tmpVec.x > -0.9 &&
+          this.tmpVec.x < 0.9 &&
+          this.tmpVec.y > -0.82 &&
+          this.tmpVec.y < 0.82
+        ) {
+          candidates.push({
+            id: op.id,
+            label: op.name.replace('THE ', ''),
+            color: op.color,
+            sx: (this.tmpVec.x * 0.5 + 0.5) * vw,
+            sy: (-this.tmpVec.y * 0.5 + 0.5) * vh,
+            dist: Math.round(dist),
+            revenge: st.revengeActive,
+          });
+        }
+      }
+      // Sort nearest-first and reject overlapping labels cleanly!
+      candidates.sort((a, b) => a.dist - b.dist);
+      for (const c of candidates) {
+        if (rivalMarkers.length >= maxMarkers) break;
+        const overlaps = rivalMarkers.some(
+          (m) => Math.abs(m.sx - c.sx) < (isNarrow ? 128 : 112) && Math.abs(m.sy - c.sy) < 34
+        );
+        if (!overlaps) rivalMarkers.push(c);
+      }
+    }
+
+    void paint;
+    this.callbacks.onHudUpdate({
+      phase: this.phase,
+      mapId: this.mapId,
+      mapName: this.circuit.config.name,
+      countdownValue: Math.max(0, Math.ceil(this.countdownTimer)),
+      position: this.racersProgress.length > 0 ? getRacerPosition(this.racersProgress, 'player') : 1,
+      totalRacers: 6,
+      lap: pProg ? Math.min(PHYSICS_CONSTANTS.totalLaps, pProg.lap) : 1,
+      totalLaps: PHYSICS_CONSTANTS.totalLaps,
+      raceTime: this.raceTime,
+      currentLapTime: pProg ? pProg.currentLapTime : 0,
+      bestLapTime: pProg ? pProg.bestLap : null,
+      speedKmh: Math.round(ps.speedKmh),
+      gear: ps.gear,
+      boost: Math.round(ps.boost),
+      boosting: ps.boosting,
+      drifting: ps.drifting,
+      drafting: ps.drafting,
+      driftCharge: ps.driftCharge,
+      shunts: this.shunts,
+      airborne: ps.airborne,
+      airTime: ps.airTime,
+      wrongWay: ps.wrongWay,
+      offTrack: ps.offTrack,
+      damageStage: ps.damageStage,
+      finalLap: pProg ? pProg.lap === PHYSICS_CONSTANTS.totalLaps : false,
+      sectionLabel: this.circuit.getSectionLabel(surface.section),
+      toastText: this.toastTimer > 0 ? this.toastText : '',
+      rendererBackend: this.handle?.backend ?? 'webgl2',
+      qualityTier: this.activeQuality,
+      graphicsPreset: this.qualityMode,
+      showFps: this.graphicsSettings.showFps,
+      speedLinesEnabled: this.graphicsSettings.speedLines,
+      cameraMode: this.cameraMode,
+      fps: Math.round(this.currentFps),
+      muted: this.audio.isMuted(),
+      launchQuality: this.launchToastTimer > 0 ? this.launchQuality : '',
+      impactFlash: this.impactFlash,
+      rivalMarkers,
+      minimapRacers,
+    });
+  }
+
+  private updatePerfSnapshot(): void {
+    const snap = this.perfSnapshot;
+    const renderer = this.handle?.renderer;
+    if (renderer instanceof THREE.WebGLRenderer) {
+      snap.drawCalls = renderer.info.render.calls;
+      snap.triangles = renderer.info.render.triangles;
+      snap.geometries = renderer.info.memory.geometries;
+      snap.textures = renderer.info.memory.textures;
+    }
+    const worldStats = (this.world as WorldHandles & WorldExtHandles)?.getStats?.();
+    snap.fps = Math.round(this.currentFps);
+    snap.culledRivals = this.culledRivals;
+    snap.culledFrustum = worldStats?.culledFrustum ?? 0;
+    snap.culledOcclusion = worldStats?.culledOcclusion ?? 0;
+    snap.impostorCount = worldStats?.impostorCount ?? 0;
+    snap.quantBytesSaved = worldStats?.quantBytesSaved ?? 0;
+    snap.batchedCount = worldStats?.batchedCount ?? 0;
+    snap.engineProfile = this.playerCarIsGlb ? 'rotary' : 'v8';
+    snap.vehicleId = this.vehicleId;
+    (window as unknown as { __LUNAR_PERF__?: LunarPerfSnapshot }).__LUNAR_PERF__ = snap;
+  }
+
+  public getCircuit(): CraterCircuit {
+    return this.circuit;
+  }
+
+  public dispose(): void {
+    this.destroyed = true;
+    this.initialized = false;
+    this.pendingStart = null;
+    cancelAnimationFrame(this.rafId);
+    window.clearTimeout(this.rafId);
+    window.removeEventListener('keydown', this.onKeyDownBound);
+    window.removeEventListener('keyup', this.onKeyUpBound);
+    window.removeEventListener('blur', this.onBlurBound);
+    window.removeEventListener('resize', this.onResizeBound);
+    if (this.motionMediaQuery && this.onMotionPrefChangeBound) {
+      this.motionMediaQuery.removeEventListener('change', this.onMotionPrefChangeBound);
+      this.motionMediaQuery = null;
+      this.onMotionPrefChangeBound = null;
+    }
+    const domEl = this.handle?.renderer?.domElement;
+    if (domEl) {
+      domEl.removeEventListener('pointerdown', this.onPointerDownBound);
+      domEl.removeEventListener('pointermove', this.onPointerMoveBound);
+      domEl.removeEventListener('pointerup', this.onPointerUpBound);
+      domEl.removeEventListener('pointercancel', this.onPointerUpBound);
+      domEl.removeEventListener('wheel', this.onWheelBound);
+      domEl.style.cursor = '';
+      domEl.style.touchAction = '';
+    }
+    this.audio.dispose();
+    this.rapier.dispose();
+    this.csm?.remove();
+    this.csm?.dispose();
+    this.csm = null;
+    if (this.hemiLight) {
+      this.scene?.remove(this.hemiLight);
+      this.hemiLight.dispose();
+      this.hemiLight = null;
+    }
+    if (this.earthRimLight) {
+      this.scene?.remove(this.earthRimLight);
+      this.earthRimLight.dispose();
+      this.earthRimLight = null;
+    }
+    if (this.showroomKey) {
+      this.scene?.remove(this.showroomKey.target);
+      this.scene?.remove(this.showroomKey);
+      this.showroomKey.dispose();
+      this.showroomKey = null;
+    }
+    if (this.showroomRim) {
+      this.scene?.remove(this.showroomRim);
+      this.showroomRim.dispose();
+      this.showroomRim = null;
+    }
+    if (this.showroomCoolFill) {
+      this.scene?.remove(this.showroomCoolFill);
+      this.showroomCoolFill.dispose();
+      this.showroomCoolFill = null;
+    }
+    if (this.showroomAccent) {
+      this.scene?.remove(this.showroomAccent);
+      this.showroomAccent.dispose();
+      this.showroomAccent = null;
+    }
+    if (this.scene) this.scene.environment = null;
+    this.envTarget?.dispose();
+    this.envTarget = null;
+    this.world?.dispose();
+    this.particles?.dispose();
+    this.tireTracks?.dispose();
+    this.textures?.dispose();
+    this.assetPipeline?.dispose();
+    this.assetPipeline = null;
+    disposeGlbCarCache();
+    this.postPipeline?.dispose();
+    this.postPipeline = null;
+    if (typeof window !== 'undefined') {
+      delete (window as unknown as Record<string, unknown>).__LUNAR_PERF__;
+    }
+    if (this.handle?.renderer) {
+      this.handle.renderer.dispose();
+      const el = this.handle.renderer.domElement;
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }
+  }
+}

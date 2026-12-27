@@ -1,0 +1,579 @@
+import { useMemo } from 'react';
+import type { TrackSectionId } from '../game/types';
+import type { CraterCircuit } from '../track/circuit';
+
+export interface BlueprintRacer {
+  id: string;
+  name?: string;
+  x: number;
+  z: number;
+  yaw: number;
+  color: string;
+  isPlayer: boolean;
+  s?: number;
+}
+
+interface TrackBlueprintSvgProps {
+  circuit: CraterCircuit;
+  variant?: 'thumb' | 'preview' | 'tactical';
+  racers?: BlueprintRacer[];
+  showElevation?: boolean;
+  showLabels?: boolean;
+  showCraters?: boolean;
+  showBoosts?: boolean;
+  className?: string;
+}
+
+const SECTION_ORDER: readonly TrackSectionId[] = [
+  'scrap_colony_start',
+  'crater_bowl',
+  'bone_pass',
+  'the_jump',
+  'earthrise_straight',
+];
+
+export function TrackBlueprintSvg({
+  circuit,
+  variant = 'preview',
+  racers,
+  showElevation = false,
+  showLabels = false,
+  showCraters = true,
+  showBoosts = true,
+  className = '',
+}: TrackBlueprintSvgProps) {
+  const accent = circuit.config.accentHex;
+  const secondary = circuit.config.secondaryHex;
+
+  const data = useMemo(() => {
+    const viewW = variant === 'thumb' ? 120 : variant === 'tactical' ? 680 : 320;
+    const viewH = variant === 'thumb' ? 88 : variant === 'tactical' ? 400 : 176;
+    const padX = variant === 'thumb' ? 12 : variant === 'tactical' ? 86 : 30;
+    const padY = variant === 'thumb' ? 10 : variant === 'tactical' ? 46 : 22;
+
+    const { minX, maxX, minZ, maxZ } = circuit.bounds;
+    const spanX = Math.max(1, maxX - minX);
+    const spanZ = Math.max(1, maxZ - minZ);
+    const scale = Math.min((viewW - padX * 2) / spanX, (viewH - padY * 2) / spanZ);
+    const ox = (viewW - spanX * scale) * 0.5;
+    const oz = (viewH - spanZ * scale) * 0.5;
+
+    const toSvg = (x: number, z: number) => ({
+      sx: (x - minX) * scale + ox,
+      sy: (z - minZ) * scale + oz,
+    });
+
+    const step = variant === 'thumb' ? 6 : variant === 'tactical' ? 2 : 3;
+    const pts = circuit.samples
+      .filter((_, i) => i % step === 0)
+      .map((s) => {
+        const p = toSvg(s.position.x, s.position.z);
+        return `${p.sx.toFixed(1)},${p.sy.toFixed(1)}`;
+      })
+      .join(' ');
+
+    // Build section highlight polylines + label midpoints pushed outward from circuit centroid
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const sectionPaths: Array<{
+      id: TrackSectionId;
+      label: string;
+      d: string;
+      color: string;
+      lx: number;
+      ly: number;
+      anchorX: number;
+      anchorY: number;
+      textAnchor: 'start' | 'middle' | 'end';
+    }> = [];
+
+    for (const sec of SECTION_ORDER) {
+      const indices: number[] = [];
+      for (let i = 0; i < circuit.samples.length; i += step) {
+        if (circuit.samples[i].section === sec) indices.push(i);
+      }
+      if (indices.length < 2) continue;
+
+      // Keep contiguous segments cleanly
+      const segParts: string[] = [];
+      for (let k = 0; k < indices.length; k++) {
+        const s = circuit.samples[indices[k]];
+        const p = toSvg(s.position.x, s.position.z);
+        segParts.push(`${k === 0 ? 'M' : 'L'} ${p.sx.toFixed(1)} ${p.sy.toFixed(1)}`);
+      }
+
+      const midSample = circuit.samples[indices[Math.floor(indices.length * 0.5)]];
+      const anchor = toSvg(midSample.position.x, midSample.position.z);
+      const outX = midSample.position.x - cx;
+      const outZ = midSample.position.z - cz;
+      const outLen = Math.max(1, Math.hypot(outX, outZ));
+      const push = variant === 'tactical' ? 44 : 18;
+      let lx = anchor.sx + (outX / outLen) * push;
+      let ly = anchor.sy + (outZ / outLen) * push;
+      if (sec === 'scrap_colony_start') {
+        lx = anchor.sx;
+        ly = anchor.sy - (variant === 'tactical' ? 28 : 14);
+      } else if (sec === 'the_jump') {
+        ly = Math.min(viewH - 18, anchor.sy + (variant === 'tactical' ? 30 : 14));
+      }
+      lx = Math.max(58, Math.min(viewW - 58, lx));
+      ly = Math.max(18, Math.min(viewH - 14, ly));
+      const textAnchor: 'start' | 'middle' | 'end' =
+        sec === 'scrap_colony_start' || sec === 'the_jump'
+          ? 'middle'
+          : outX > 30
+            ? 'start'
+            : outX < -30
+              ? 'end'
+              : 'middle';
+
+      const color =
+        sec === 'crater_bowl'
+          ? accent
+          : sec === 'bone_pass'
+            ? '#E05232'
+            : sec === 'the_jump'
+              ? secondary
+              : sec === 'earthrise_straight'
+                ? '#7CC4FA'
+                : '#EFE6D4';
+
+      sectionPaths.push({
+        id: sec,
+        label: circuit.getSectionLabel(sec),
+        d: segParts.join(' '),
+        color,
+        lx,
+        ly,
+        anchorX: anchor.sx,
+        anchorY: anchor.sy,
+        textAnchor,
+      });
+    }
+
+    // Gap trench highlight polyline
+    const gapPts = circuit.samples.filter((s) => s.isGap);
+    const gapD =
+      gapPts.length >= 2
+        ? gapPts
+            .map((s, i) => {
+              const p = toSvg(s.position.x, s.position.z);
+              return `${i === 0 ? 'M' : 'L'} ${p.sx.toFixed(1)} ${p.sy.toFixed(1)}`;
+            })
+            .join(' ')
+        : '';
+
+    const lipSmp = circuit.samples[circuit.jumpLipIndex];
+    const lipPt = toSvg(lipSmp.position.x, lipSmp.position.z);
+    const lipNext = circuit.samples[(circuit.jumpLipIndex + 2) % circuit.samples.length];
+    const lipN = toSvg(lipNext.position.x, lipNext.position.z);
+    const lipAngleDeg = (Math.atan2(lipN.sy - lipPt.sy, lipN.sx - lipPt.sx) * 180) / Math.PI;
+
+    // Start/finish checkered bar
+    const s0 = toSvg(circuit.samples[0].position.x, circuit.samples[0].position.z);
+    const s1 = toSvg(circuit.samples[3].position.x, circuit.samples[3].position.z);
+    const startAngleDeg = (Math.atan2(s1.sy - s0.sy, s1.sx - s0.sx) * 180) / Math.PI;
+
+    // Boost zone markers
+    const boosts = circuit.config.boostSpots.map((bs, idx) => {
+      const smp = circuit.getSampleAtS(circuit.totalLength * bs.frac);
+      const p = toSvg(smp.position.x, smp.position.z);
+      const ahead = circuit.getSampleAtS(circuit.totalLength * bs.frac + 14);
+      const p2 = toSvg(ahead.position.x, ahead.position.z);
+      return {
+        key: `b_${idx}`,
+        sx: p.sx,
+        sy: p.sy,
+        angleDeg: (Math.atan2(p2.sy - p.sy, p2.sx - p.sx) * 180) / Math.PI,
+      };
+    });
+
+    // Topographic crater contour rings projected from actual circuit.craters
+    const craters = circuit.craters
+      .map((c, idx) => {
+        const p = toSvg(c.x, c.z);
+        const r = c.radius * scale;
+        return { key: `c_${idx}`, sx: p.sx, sy: p.sy, r };
+      })
+      .filter(
+        (c) =>
+          c.r >= 5 &&
+          c.sx + c.r > -20 &&
+          c.sx - c.r < viewW + 20 &&
+          c.sy + c.r > -20 &&
+          c.sy - c.r < viewH + 20
+      );
+
+    // Elevation profile sparkline (normalized across s: 0..totalLength)
+    const elevW = 300;
+    const elevH = 44;
+    const { minY, maxY, rangeY } = circuit.elevationStats;
+    const elevSamples = 72;
+    const elevCoords: Array<[number, number]> = [];
+    for (let i = 0; i <= elevSamples; i++) {
+      const s = (i / elevSamples) * circuit.totalLength;
+      const smp = circuit.getSampleAtS(s);
+      const x = (i / elevSamples) * elevW;
+      const normY = (smp.position.y - minY) / rangeY;
+      const y = elevH - 5 - normY * (elevH - 12);
+      elevCoords.push([x, y]);
+    }
+    const elevLine = elevCoords.map(([x, y], i) => `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`).join(' ');
+    const elevArea = `${elevLine} L ${elevW} ${elevH} L 0 ${elevH} Z`;
+    const jumpNormS = circuit.samples[circuit.jumpLipIndex].s / circuit.totalLength;
+    const jumpElevX = jumpNormS * elevW;
+    const jumpElevY =
+      elevH - 5 - ((circuit.samples[circuit.jumpLipIndex].position.y - minY) / rangeY) * (elevH - 12);
+
+    return {
+      viewW,
+      viewH,
+      pts,
+      toSvg,
+      sectionPaths,
+      gapD,
+      lipPt,
+      lipAngleDeg,
+      startPt: s0,
+      startAngleDeg,
+      boosts,
+      craters,
+      elevW,
+      elevH,
+      elevLine,
+      elevArea,
+      minY,
+      maxY,
+      jumpElevX,
+      jumpElevY,
+    };
+  }, [circuit, variant, accent, secondary]);
+
+  const strokeCasing = variant === 'thumb' ? 6.8 : variant === 'tactical' ? 14 : 9.5;
+  const strokeRoad = variant === 'thumb' ? 3.2 : variant === 'tactical' ? 8.2 : 5.4;
+  const strokeRibbon = variant === 'thumb' ? 1.5 : variant === 'tactical' ? 2.8 : 2.1;
+
+  return (
+    <div className={`flex flex-col ${className}`}>
+      <svg
+        viewBox={`0 0 ${data.viewW} ${data.viewH}`}
+        className="w-full h-auto overflow-visible select-none"
+        role="img"
+        aria-label={`${circuit.config.name} track map`}
+      >
+        {/* Subtle Apollo coordinate grid on preview / tactical views */}
+        {variant !== 'thumb' && (
+          <g stroke="#EFE6D4" strokeOpacity={variant === 'tactical' ? 0.08 : 0.055} strokeWidth="0.7" aria-hidden="true">
+            {Array.from({ length: 5 }).map((_, i) => {
+              const x = ((i + 1) / 6) * data.viewW;
+              return <line key={`vx_${i}`} x1={x} y1="0" x2={x} y2={data.viewH} strokeDasharray="3 6" />;
+            })}
+            {Array.from({ length: 3 }).map((_, i) => {
+              const y = ((i + 1) / 4) * data.viewH;
+              return <line key={`hy_${i}`} x1="0" y1={y} x2={data.viewW} y2={y} strokeDasharray="3 6" />;
+            })}
+          </g>
+        )}
+
+        {/* Topographic lunar crater contour rings */}
+        {showCraters &&
+          variant !== 'thumb' &&
+          data.craters.map((c) => (
+            <g key={c.key} opacity={variant === 'tactical' ? 0.28 : 0.2} aria-hidden="true">
+              <circle
+                cx={c.sx.toFixed(1)}
+                cy={c.sy.toFixed(1)}
+                r={c.r.toFixed(1)}
+                fill="none"
+                stroke="#EFE6D4"
+                strokeWidth="0.75"
+                strokeDasharray="3 5"
+              />
+              <circle
+                cx={c.sx.toFixed(1)}
+                cy={c.sy.toFixed(1)}
+                r={(c.r * 0.68).toFixed(1)}
+                fill="none"
+                stroke={accent}
+                strokeWidth="0.6"
+                strokeOpacity="0.65"
+              />
+            </g>
+          ))}
+
+        {/* Outer accent casing */}
+        <polygon
+          points={data.pts}
+          fill="none"
+          stroke={accent}
+          strokeOpacity={variant === 'thumb' ? 0.36 : 0.34}
+          strokeWidth={strokeCasing}
+          strokeLinejoin="round"
+        />
+
+        {/* Dark obsidian roadbed */}
+        <polygon
+          points={data.pts}
+          fill="none"
+          stroke="#15120F"
+          strokeWidth={strokeRoad}
+          strokeLinejoin="round"
+        />
+
+        {/* Color-coded section ribbons */}
+        {data.sectionPaths.map((sp) => (
+          <path
+            key={sp.id}
+            d={sp.d}
+            fill="none"
+            stroke={sp.color}
+            strokeWidth={strokeRibbon}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeOpacity={variant === 'thumb' ? 0.95 : 0.88}
+          />
+        ))}
+
+        {/* Hatched trench marker across the jump gap */}
+        {data.gapD && variant !== 'thumb' && (
+          <path
+            d={data.gapD}
+            fill="none"
+            stroke="#0D0A08"
+            strokeWidth={strokeRoad * 0.72}
+            strokeDasharray="2.5 2.5"
+          />
+        )}
+
+        {/* Jump launch lip chevron */}
+        {variant !== 'thumb' && (
+          <g
+            transform={`translate(${data.lipPt.sx.toFixed(1)}, ${data.lipPt.sy.toFixed(1)}) rotate(${data.lipAngleDeg.toFixed(1)})`}
+            aria-hidden="true"
+          >
+            <polygon
+              points={variant === 'tactical' ? '9,0 -5,-6 -2,0 -5,6' : '6.5,0 -3.5,-4.5 -1.4,0 -3.5,4.5'}
+              fill={secondary}
+              stroke="#0D0A08"
+              strokeWidth="1"
+            />
+          </g>
+        )}
+
+        {/* Cadmium / map-accent boost zone ticks */}
+        {showBoosts &&
+          variant !== 'thumb' &&
+          data.boosts.map((b) => (
+            <g
+              key={b.key}
+              transform={`translate(${b.sx.toFixed(1)}, ${b.sy.toFixed(1)}) rotate(${b.angleDeg.toFixed(1)})`}
+              aria-hidden="true"
+            >
+              <polygon
+                points={variant === 'tactical' ? '5,0 -3,-3.8 -1,0 -3,3.8' : '3.6,0 -2.2,-2.7 -0.8,0 -2.2,2.7'}
+                fill="#F2C200"
+                fillOpacity="0.92"
+              />
+            </g>
+          ))}
+
+        {/* Checkered Start / Finish gantry tick */}
+        <g
+          transform={`translate(${data.startPt.sx.toFixed(1)}, ${data.startPt.sy.toFixed(1)}) rotate(${data.startAngleDeg.toFixed(1)})`}
+        >
+          <rect
+            x={variant === 'thumb' ? '-1.4' : '-2.5'}
+            y={variant === 'thumb' ? '-5.2' : variant === 'tactical' ? '-9.5' : '-6.5'}
+            width={variant === 'thumb' ? '2.8' : '5'}
+            height={variant === 'thumb' ? '10.4' : variant === 'tactical' ? '19' : '13'}
+            fill="#0D0A08"
+            stroke="#EFE6D4"
+            strokeWidth="0.6"
+          />
+          <rect
+            x={variant === 'thumb' ? '-1.2' : '-2.2'}
+            y={variant === 'thumb' ? '-4.8' : variant === 'tactical' ? '-9' : '-6'}
+            width={variant === 'thumb' ? '1.2' : '2.2'}
+            height={variant === 'thumb' ? '2.4' : variant === 'tactical' ? '4.5' : '3'}
+            fill="#EFE6D4"
+          />
+          <rect
+            x="0"
+            y={variant === 'thumb' ? '0' : '0'}
+            width={variant === 'thumb' ? '1.2' : '2.2'}
+            height={variant === 'thumb' ? '2.4' : variant === 'tactical' ? '4.5' : '3'}
+            fill="#EFE6D4"
+          />
+          <rect
+            x={variant === 'thumb' ? '-1.4' : '-2.5'}
+            y={variant === 'thumb' ? '-6.8' : variant === 'tactical' ? '-12' : '-8.6'}
+            width={variant === 'thumb' ? '2.8' : '5'}
+            height={variant === 'thumb' ? '1.6' : '2.2'}
+            fill={accent}
+          />
+        </g>
+
+        {/* Horizon Planet / Moon Orientation Marker */}
+        {variant === 'tactical' && (
+          <g transform={`translate(${data.viewW - 44}, 20)`} aria-hidden="true">
+            <polygon points="0,-7 -5,3 5,3" fill={accent} />
+            <text
+              x="0"
+              y="14"
+              textAnchor="middle"
+              fill={accent}
+              fontFamily="'JetBrains Mono', ui-monospace, monospace"
+              fontSize="8.5"
+              fontWeight="700"
+              letterSpacing="1.4"
+            >
+              {circuit.config.horizonLabel ?? 'EARTH'}
+            </text>
+          </g>
+        )}
+
+        {/* Sector callout labels (tactical view) */}
+        {showLabels &&
+          variant === 'tactical' &&
+          data.sectionPaths.map((sp) => (
+            <g key={`lbl_${sp.id}`} aria-hidden="true">
+              <line
+                x1={sp.anchorX.toFixed(1)}
+                y1={sp.anchorY.toFixed(1)}
+                x2={sp.lx.toFixed(1)}
+                y2={sp.ly.toFixed(1)}
+                stroke={sp.color}
+                strokeOpacity="0.45"
+                strokeWidth="0.9"
+                strokeDasharray="2 3"
+              />
+              <circle cx={sp.anchorX.toFixed(1)} cy={sp.anchorY.toFixed(1)} r="2.2" fill={sp.color} />
+              <text
+                x={sp.lx.toFixed(1)}
+                y={(sp.ly + (sp.id === 'scrap_colony_start' ? -4 : sp.id === 'the_jump' ? 11 : 3)).toFixed(1)}
+                textAnchor={sp.textAnchor}
+                fill="#EFE6D4"
+                fontFamily="'JetBrains Mono', ui-monospace, monospace"
+                fontSize="9.5"
+                fontWeight="700"
+                letterSpacing="1.2"
+              >
+                {sp.label}
+              </text>
+            </g>
+          ))}
+
+        {/* Live rival markers */}
+        {racers
+          ?.filter((r) => !r.isPlayer)
+          .map((r) => {
+            const p = data.toSvg(r.x, r.z);
+            return (
+              <g key={r.id} transform={`translate(${p.sx.toFixed(1)}, ${p.sy.toFixed(1)})`}>
+                <circle r={variant === 'tactical' ? '7.5' : '5'} fill="#0D0A08" fillOpacity="0.82" />
+                <circle
+                  r={variant === 'tactical' ? '5' : '3.4'}
+                  fill={r.color}
+                  stroke="#EFE6D4"
+                  strokeWidth="1"
+                  strokeOpacity="0.8"
+                />
+                {variant === 'tactical' && r.name && (
+                  <text
+                    x="10"
+                    y="3"
+                    fill="#EFE6D4"
+                    fillOpacity="0.82"
+                    fontFamily="'JetBrains Mono', ui-monospace, monospace"
+                    fontSize="8.5"
+                    fontWeight="600"
+                  >
+                    {r.name.replace('THE ', '')}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+        {/* Live player marker with radar halo */}
+        {racers
+          ?.filter((r) => r.isPlayer)
+          .map((r) => {
+            const p = data.toSvg(r.x, r.z);
+            const deg = (-r.yaw * 180) / Math.PI;
+            return (
+              <g key={r.id} transform={`translate(${p.sx.toFixed(1)}, ${p.sy.toFixed(1)})`}>
+                <circle
+                  className="radar-halo"
+                  r={variant === 'tactical' ? '10' : '6.5'}
+                  fill="none"
+                  stroke="#F2C200"
+                  strokeWidth="1.4"
+                />
+                <g transform={`rotate(${deg.toFixed(1)})`}>
+                  <polygon
+                    points={variant === 'tactical' ? '0,-11 7.2,7.5 0,3.6 -7.2,7.5' : '0,-8 5.2,5.4 0,2.5 -5.2,5.4'}
+                    fill="#F2C200"
+                    stroke="#0D0A08"
+                    strokeWidth="1.5"
+                  />
+                </g>
+              </g>
+            );
+          })}
+      </svg>
+
+      {/* Elevation profile sparkline strip */}
+      {showElevation && (
+        <div className="mt-1.5 pt-1.5 border-t border-[#EFE6D4]/12">
+          <div className="flex items-center justify-between font-mono-hud text-[9px] tracking-[0.14em] text-[#EFE6D4]/62 mb-0.5">
+            <span>ELEVATION PROFILE</span>
+            <span className="tabular-nums text-[#EFE6D4]/80">
+              {Math.round(data.minY)}M → +{Math.round(data.maxY)}M
+            </span>
+          </div>
+          <svg
+            viewBox={`0 0 ${data.elevW} ${data.elevH}`}
+            className="w-full h-9 overflow-visible"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient id={`elev-grad-${circuit.mapId}-${variant}`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={accent} stopOpacity="0.45" />
+                <stop offset="100%" stopColor={accent} stopOpacity="0.02" />
+              </linearGradient>
+            </defs>
+            <line x1="0" y1={data.elevH - 1} x2={data.elevW} y2={data.elevH - 1} stroke="#EFE6D4" strokeOpacity="0.18" strokeWidth="1" />
+            <path d={data.elevArea} fill={`url(#elev-grad-${circuit.mapId}-${variant})`} />
+            <path d={data.elevLine} fill="none" stroke={accent} strokeWidth="1.8" strokeLinejoin="round" />
+            {/* Jump apex peak dot */}
+            <circle cx={data.jumpElevX.toFixed(1)} cy={data.jumpElevY.toFixed(1)} r="3" fill={secondary} stroke="#0D0A08" strokeWidth="1" />
+            {/* Optional live racer elevation ticks */}
+            {racers?.map((r) => {
+              if (r.s === undefined) return null;
+              const norm = ((r.s % circuit.totalLength) + circuit.totalLength) % circuit.totalLength / circuit.totalLength;
+              const smp = circuit.getSampleAtS(norm * circuit.totalLength);
+              const ex = norm * data.elevW;
+              const ey =
+                data.elevH -
+                5 -
+                ((smp.position.y - data.minY) / Math.max(1, data.maxY - data.minY)) * (data.elevH - 12);
+              return (
+                <circle
+                  key={`el_${r.id}`}
+                  cx={ex.toFixed(1)}
+                  cy={ey.toFixed(1)}
+                  r={r.isPlayer ? '3.8' : '2.4'}
+                  fill={r.isPlayer ? '#F2C200' : r.color}
+                  stroke="#0D0A08"
+                  strokeWidth="0.9"
+                />
+              );
+            })}
+          </svg>
+        </div>
+      )}
+    </div>
+  );
+}

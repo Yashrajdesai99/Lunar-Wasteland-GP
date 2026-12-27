@@ -1,0 +1,565 @@
+@import "tailwindcss";
+
+:root {
+  --obsidian: #0d0a08;
+  --basalt: #161210;
+  --burnt: #2a2320;
+  --bone: #efe6d4;
+  --dust-light: #d8ceba;
+  --ash: #9a9082;
+  --rust: #c75b21;
+  --rust-bright: #dc6d2e;
+  --oxide: #9a2e1a;
+  --cadmium: #f2c200;
+  --font-display: 'Big Shoulders Display', 'Barlow Condensed', sans-serif;
+  --font-ui: 'Barlow Condensed', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: var(--obsidian);
+    color: var(--bone);
+    font-family: var(--font-ui);
+    touch-action: none;
+    caret-color: var(--cadmium);
+  }
+
+  ::selection {
+    background: var(--cadmium);
+    color: var(--obsidian);
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--cadmium);
+    outline-offset: 2px;
+  }
+
+  /* Custom brutalist scrollbar theming */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(199, 91, 33, 0.72) rgba(13, 10, 8, 0.85);
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: rgba(13, 10, 8, 0.85);
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: rgba(199, 91, 33, 0.75);
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: var(--cadmium);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-hud {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle chamfered silhouette clips for decorative glass frames & badges */
+.chamfer-sm {
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+}
+
+.chamfer-md {
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+}
+
+.chamfer-corner-br {
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%);
+}
+
+/* Obsidian frosted glass surface with crisp Apollo registration hairlines */
+.obsidian-glass {
+  background: linear-gradient(165deg, rgba(18, 14, 12, 0.9) 0%, rgba(13, 10, 8, 0.94) 100%);
+  backdrop-filter: blur(12px) saturate(1.15);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(239, 230, 212, 0.08);
+}
+
+.corner-ticks {
+  background-image:
+    linear-gradient(to right, rgba(242, 194, 0, 0.72), rgba(242, 194, 0, 0.72)),
+    linear-gradient(to bottom, rgba(242, 194, 0, 0.72), rgba(242, 194, 0, 0.72)),
+    linear-gradient(to left, rgba(242, 194, 0, 0.72), rgba(242, 194, 0, 0.72)),
+    linear-gradient(to bottom, rgba(242, 194, 0, 0.72), rgba(242, 194, 0, 0.72)),
+    linear-gradient(to right, rgba(239, 230, 212, 0.48), rgba(239, 230, 212, 0.48)),
+    linear-gradient(to top, rgba(239, 230, 212, 0.48), rgba(239, 230, 212, 0.48)),
+    linear-gradient(to left, rgba(239, 230, 212, 0.48), rgba(239, 230, 212, 0.48)),
+    linear-gradient(to top, rgba(239, 230, 212, 0.48), rgba(239, 230, 212, 0.48));
+  background-repeat: no-repeat;
+  background-size: 10px 1.5px, 1.5px 10px, 10px 1.5px, 1.5px 10px, 10px 1.5px, 1.5px 10px, 10px 1.5px, 1.5px 10px;
+  background-position: top left, top left, top right, top right, bottom left, bottom left, bottom right, bottom right;
+}
+
+.corner-ticks-subtle {
+  background-image:
+    linear-gradient(to right, rgba(239, 230, 212, 0.52), rgba(239, 230, 212, 0.52)),
+    linear-gradient(to bottom, rgba(239, 230, 212, 0.52), rgba(239, 230, 212, 0.52)),
+    linear-gradient(to left, rgba(239, 230, 212, 0.52), rgba(239, 230, 212, 0.52)),
+    linear-gradient(to bottom, rgba(239, 230, 212, 0.52), rgba(239, 230, 212, 0.52)),
+    linear-gradient(to right, rgba(239, 230, 212, 0.36), rgba(239, 230, 212, 0.36)),
+    linear-gradient(to top, rgba(239, 230, 212, 0.36), rgba(239, 230, 212, 0.36)),
+    linear-gradient(to left, rgba(239, 230, 212, 0.36), rgba(239, 230, 212, 0.36)),
+    linear-gradient(to top, rgba(239, 230, 212, 0.36), rgba(239, 230, 212, 0.36));
+  background-repeat: no-repeat;
+  background-size: 7px 1px, 1px 7px, 7px 1px, 1px 7px, 7px 1px, 1px 7px, 7px 1px, 1px 7px;
+  background-position: top left, top left, top right, top right, bottom left, bottom left, bottom right, bottom right;
+}
+
+/* Sharp mechanical button physics + animated metallic sheen sweep */
+.wasteland-btn {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 120ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 150ms ease,
+    color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.wasteland-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.wasteland-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.975);
+}
+
+.wasteland-btn:focus-visible {
+  outline: 2px solid var(--cadmium);
+  outline-offset: 2px;
+}
+
+.btn-machined::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 48%;
+  background: linear-gradient(
+    90deg,
+    rgba(239, 230, 212, 0) 0%,
+    rgba(239, 230, 212, 0.32) 50%,
+    rgba(239, 230, 212, 0) 100%
+  );
+  transform: translateX(-160%) skewX(-22deg);
+  pointer-events: none;
+}
+
+.btn-machined:hover:not(:disabled)::after,
+.btn-machined:focus-visible::after {
+  animation: sheenSweep 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Subtle CRT / wasteland film grain utility */
+.film-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+.hud-text-shadow {
+  text-shadow: 0 2px 10px rgba(13, 10, 8, 0.92), 0 1px 2px rgba(13, 10, 8, 0.95);
+}
+
+.vignette-overlay {
+  background: radial-gradient(ellipse at center, rgba(13, 10, 8, 0) 56%, rgba(13, 10, 8, 0.58) 100%);
+}
+
+/* Touch control active depression */
+.touch-btn {
+  transition:
+    transform 80ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 90ms ease,
+    border-color 90ms ease,
+    color 90ms ease;
+}
+
+.touch-btn:active,
+.touch-btn[data-active="true"] {
+  background-color: rgba(242, 194, 0, 0.9);
+  border-color: #f2c200;
+  color: #0d0a08;
+  transform: translateY(2px) scale(0.95);
+}
+
+/* Metallic sheen across paint chips */
+.metal-chip-sheen {
+  background-image: linear-gradient(
+    125deg,
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.04) 28%,
+    rgba(0, 0, 0, 0.22) 66%,
+    rgba(255, 255, 255, 0.14) 100%
+  );
+}
+
+/* Animated Apollo caution hazard stripes */
+.apollo-hazard-oxide {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(242, 194, 0, 0.92) 0px,
+    rgba(242, 194, 0, 0.92) 7px,
+    rgba(13, 10, 8, 0.95) 7px,
+    rgba(13, 10, 8, 0.95) 14px
+  );
+  background-size: 19.8px 19.8px;
+  animation: hazardChevronScroll 0.65s linear infinite;
+}
+
+.apollo-hazard-caution {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(199, 91, 33, 0.9) 0px,
+    rgba(199, 91, 33, 0.9) 7px,
+    rgba(13, 10, 8, 0.92) 7px,
+    rgba(13, 10, 8, 0.92) 14px
+  );
+  background-size: 19.8px 19.8px;
+  animation: hazardChevronScroll 0.95s linear infinite;
+}
+
+/* Keyframes */
+@keyframes sheenSweep {
+  from {
+    transform: translateX(-160%) skewX(-22deg);
+  }
+  to {
+    transform: translateX(320%) skewX(-22deg);
+  }
+}
+
+@keyframes countdownSlam {
+  0% {
+    opacity: 0;
+    transform: scale(1.62) translateY(-10px);
+    filter: blur(4px);
+  }
+  22% {
+    opacity: 1;
+    transform: scale(0.96) translateY(0);
+    filter: blur(0);
+  }
+  38% {
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+}
+
+.countdown-slam {
+  animation: countdownSlam 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes boostFullFlash {
+  0%,
+  100% {
+    border-color: #f2c200;
+    box-shadow: 0 0 8px rgba(242, 194, 0, 0.25);
+  }
+  50% {
+    border-color: #efe6d4;
+    box-shadow: 0 0 14px rgba(242, 194, 0, 0.55);
+  }
+}
+
+.boost-full-ready {
+  animation: boostFullFlash 0.8s ease-in-out infinite;
+}
+
+@keyframes boostOverheatPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+.boost-active-pulse {
+  animation: boostOverheatPulse 220ms ease-in-out infinite;
+}
+
+@keyframes hazardChevronScroll {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 19.8px 0;
+  }
+}
+
+@keyframes wrongWayBlink {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.76;
+    transform: scale(0.985);
+  }
+}
+
+.wrong-way-blink {
+  animation: wrongWayBlink 0.55s ease-in-out infinite;
+}
+
+@keyframes toastSlideIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.toast-enter {
+  animation: toastSlideIn 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes modalEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-enter {
+  animation: modalEnter 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes speedLinesPulse {
+  0%,
+  100% {
+    opacity: 0.28;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(1.03);
+  }
+}
+
+.nitro-speed-lines {
+  animation: speedLinesPulse 190ms linear infinite;
+}
+
+@keyframes armorCriticalPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.48;
+  }
+}
+
+.armor-critical {
+  animation: armorCriticalPulse 0.65s ease-in-out infinite;
+}
+
+@keyframes radarHalo {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+}
+
+.radar-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: radarHalo 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes orbitHintDrift {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(2.5px);
+  }
+}
+
+.orbit-hint-drift {
+  animation: orbitHintDrift 2s ease-in-out infinite;
+}
+
+@keyframes revengePulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.revenge-pulse {
+  animation: revengePulse 0.5s ease-in-out infinite;
+}
+
+@keyframes podiumShimmer {
+  0%,
+  100% {
+    border-color: rgba(242, 194, 0, 0.75);
+  }
+  50% {
+    border-color: rgba(239, 230, 212, 0.92);
+  }
+}
+
+.podium-first-border {
+  animation: podiumShimmer 2.4s ease-in-out infinite;
+}
+
+@keyframes loadingReticleSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.loading-reticle-spin {
+  animation: loadingReticleSpin 44s linear infinite;
+}
+
+@keyframes loadingStatusPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.82);
+  }
+}
+
+.loading-status-pulse {
+  animation: loadingStatusPulse 1.05s ease-in-out infinite;
+}
+
+.loading-screen-shell {
+  transition: opacity 420ms ease, transform 420ms ease;
+}
+
+/* Brutalist Apollo-wasteland graphics slider */
+.wasteland-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  background: rgba(42, 35, 32, 0.92);
+  border: 1px solid rgba(239, 230, 212, 0.24);
+  outline: none;
+  cursor: pointer;
+}
+
+.wasteland-slider:focus-visible {
+  outline: 2px solid var(--cadmium);
+  outline-offset: 2px;
+}
+
+.wasteland-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 18px;
+  background: var(--cadmium);
+  border: 1px solid var(--obsidian);
+  box-shadow: 0 0 8px rgba(242, 194, 0, 0.35);
+  cursor: pointer;
+  transition: transform 100ms ease, background-color 120ms ease;
+}
+
+.wasteland-slider::-webkit-slider-thumb:hover {
+  background: var(--bone);
+  transform: scale(1.08);
+}
+
+.wasteland-slider::-moz-range-thumb {
+  width: 12px;
+  height: 18px;
+  border-radius: 0;
+  background: var(--cadmium);
+  border: 1px solid var(--obsidian);
+  box-shadow: 0 0 8px rgba(242, 194, 0, 0.35);
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wasteland-btn,
+  .touch-btn,
+  .loading-screen-shell {
+    transition: none;
+  }
+
+  .btn-machined:hover:not(:disabled)::after,
+  .btn-machined:focus-visible::after,
+  .countdown-slam,
+  .boost-full-ready,
+  .boost-active-pulse,
+  .apollo-hazard-oxide,
+  .apollo-hazard-caution,
+  .wrong-way-blink,
+  .toast-enter,
+  .modal-enter,
+  .nitro-speed-lines,
+  .armor-critical,
+  .radar-halo,
+  .orbit-hint-drift,
+  .revenge-pulse,
+  .podium-first-border,
+  .loading-reticle-spin,
+  .loading-status-pulse {
+    animation: none;
+  }
+}

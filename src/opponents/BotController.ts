@@ -1,0 +1,546 @@
+import type { BotProfile, DifficultyConfig, Quat, Vec3 } from '../game/types';
+import { PHYSICS_CONSTANTS } from '../game/types';
+import type { CraterCircuit } from '../track/circuit';
+import type { OpponentController, OpponentState, OpponentUpdateContext } from './OpponentController';
+
+function yawPitchRollToQuat(yaw: number, pitch: number, roll: number): Quat {
+  // YXZ Euler -> quaternion matching Three.js vehicle heading (forward = -Z)
+  const cy = Math.cos(yaw * 0.5);
+  const sy = Math.sin(yaw * 0.5);
+  const cp = Math.cos(pitch * 0.5);
+  const sp = Math.sin(pitch * 0.5);
+  const cr = Math.cos(roll * 0.5);
+  const sr = Math.sin(roll * 0.5);
+
+  return {
+    x: cy * sp * cr + sy * cp * sr,
+    y: sy * cp * cr - cy * sp * sr,
+    z: cy * cp * sr - sy * sp * cr,
+    w: cy * cp * cr + sy * sp * sr,
+  };
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function wrapAngle(a: number): number {
+  let r = a;
+  while (r > Math.PI) r -= Math.PI * 2;
+  while (r < -Math.PI) r += Math.PI * 2;
+  return r;
+}
+
+// Deterministic fast pseudo-random for reproducible bot quirks
+function hashNoise(seed: number): number {
+  const x = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return (x - Math.floor(x)) * 2 - 1;
+}
+
+export class BotController implements OpponentController {
+  public readonly id: string;
+  public readonly name: string;
+  public readonly number: string;
+  public readonly archetype;
+  public readonly archetypeLabel: string;
+  public readonly color: string;
+  public readonly accent: string;
+
+  private readonly profile: BotProfile;
+  private readonly circuit: CraterCircuit;
+  private difficulty: DifficultyConfig;
+
+  private pos: Vec3 = { x: 0, y: 0, z: 0 };
+  private vel: Vec3 = { x: 0, y: 0, z: 0 };
+  private yaw = 0;
+  private pitch = 0;
+  private roll = 0;
+  private speedMs = 0;
+  private s = 0;
+  private sampleHint = 0;
+  private targetLane = 0; // meters from center
+  private laneTimer = 0;
+  private revengeTimer = 0;
+  private revengeTargetId: string | null = null;
+  private nitroCharge = 60;
+  private boosting = false;
+  private braking = false;
+  private drifting = false;
+  private airborne = false;
+  private steerAngle = 0;
+  private wheelSpin = 0;
+  private damagePoints = 0;
+  private mistakeTimer = 0;
+  private mistakeBias = 0;
+  private stuckTimer = 0;
+  private gapStuckTimer = 0;
+  private seedOffset: number;
+
+  // Synced back from raceState so HUD/debug can inspect through OpponentController
+  public lap = 1;
+  public checkpoint = 0;
+  public progress = 0;
+
+  constructor(profile: BotProfile, circuit: CraterCircuit, difficulty: DifficultyConfig) {
+    this.id = profile.id;
+    this.name = profile.name;
+    this.number = profile.number;
+    this.archetype = profile.archetype;
+    this.archetypeLabel = profile.carLabel;
+    this.color = profile.color;
+    this.accent = profile.accent;
+    this.profile = profile;
+    this.circuit = circuit;
+    this.difficulty = difficulty;
+    this.seedOffset = profile.gridSlot * 17.3;
+  }
+
+  public setDifficulty(diff: DifficultyConfig): void {
+    this.difficulty = diff;
+  }
+
+  public reset(position: Vec3, yaw: number, initialS: number): void {
+    this.pos = { ...position };
+    this.vel = { x: 0, y: 0, z: 0 };
+    this.yaw = yaw;
+    this.pitch = 0;
+    this.roll = 0;
+    this.speedMs = 0;
+    this.s = initialS;
+    this.sampleHint = this.circuit.querySurface(position.x, position.z).sampleIndex;
+    this.targetLane = this.profile.preferredLane * 7;
+    this.laneTimer = 0;
+    this.revengeTimer = 0;
+    this.revengeTargetId = null;
+    this.nitroCharge = this.archetype === 'nitro_addict' ? 100 : 45;
+    this.boosting = false;
+    this.braking = false;
+    this.drifting = false;
+    this.airborne = false;
+    this.steerAngle = 0;
+    this.wheelSpin = 0;
+    this.damagePoints = 0;
+    this.mistakeTimer = 0;
+    this.mistakeBias = 0;
+    this.stuckTimer = 0;
+    this.gapStuckTimer = 0;
+    this.lap = 1;
+    this.checkpoint = 0;
+    this.progress = 0;
+  }
+
+  public nudgePosition(dx: number, dz: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dz)) return;
+    this.pos.x += dx;
+    this.pos.z += dz;
+  }
+
+  public clampToTrack(): void {
+    const surface = this.circuit.querySurface(this.pos.x, this.pos.z, this.sampleHint);
+    this.sampleHint = surface.sampleIndex;
+    const safeWallLimit = Math.max(2, surface.hardWallClamp - 0.25);
+    if (Math.abs(surface.lateralOffset) > safeWallLimit) {
+      const sign = surface.lateralOffset > 0 ? 1 : -1;
+      const overshoot = Math.abs(surface.lateralOffset) - safeWallLimit;
+      this.pos.x -= surface.right.x * sign * overshoot;
+      this.pos.z -= surface.right.z * sign * overshoot;
+    }
+    if (this.pos.y < surface.groundY) {
+      this.pos.y = surface.groundY;
+    }
+  }
+
+  public applyImpact(impulse: Vec3, damageDelta: number, attackerId?: string): void {
+    this.vel.x += impulse.x;
+    this.vel.y += impulse.y * 0.4;
+    this.vel.z += impulse.z;
+    this.damagePoints = clamp(this.damagePoints + damageDelta, 0, 100);
+
+    // Revenge vendetta tuned by personality: Rammer snaps fast & stays angry longest!
+    if (attackerId) {
+      if (this.archetype === 'rammer') {
+        this.revengeTargetId = attackerId;
+        this.revengeTimer = 9.5;
+      } else if (
+        this.archetype === 'wildcard' ||
+        this.archetype === 'blocker' ||
+        this.profile.aggression > 0.55 ||
+        damageDelta > 6.5
+      ) {
+        this.revengeTargetId = attackerId;
+        this.revengeTimer = 5.8;
+      } else if (damageDelta > 10.5) {
+        this.revengeTargetId = attackerId;
+        this.revengeTimer = 4.0;
+      }
+    }
+  }
+
+  public update(rawDt: number, ctx: OpponentUpdateContext): void {
+    const dt = Math.min(0.05, Math.max(0.001, Number.isFinite(rawDt) ? rawDt : PHYSICS_CONSTANTS.fixedDt));
+    if (
+      !Number.isFinite(this.pos.x) ||
+      !Number.isFinite(this.pos.y) ||
+      !Number.isFinite(this.pos.z) ||
+      !Number.isFinite(this.vel.x) ||
+      !Number.isFinite(this.vel.y) ||
+      !Number.isFinite(this.vel.z)
+    ) {
+      const safe = this.circuit.getSampleAtS(Number.isFinite(this.s) ? this.s : 0);
+      const yaw = Math.atan2(-safe.tangent.x, -safe.tangent.z);
+      this.reset({ x: safe.position.x, y: safe.position.y + 0.55, z: safe.position.z }, yaw, safe.s);
+      return;
+    }
+
+    const surface = this.circuit.querySurface(this.pos.x, this.pos.z, this.sampleHint);
+    this.sampleHint = surface.sampleIndex;
+    this.s = surface.s;
+
+    if (!ctx.racingActive) {
+      // Idle rumble at start line
+      this.pos.y = surface.groundY;
+      this.pitch = Math.atan2(surface.tangent.y, Math.hypot(surface.tangent.x, surface.tangent.z));
+      this.roll = 0;
+      this.speedMs = 0;
+      return;
+    }
+
+    if (this.revengeTimer > 0) {
+      this.revengeTimer = Math.max(0, this.revengeTimer - dt);
+      if (this.revengeTimer === 0) this.revengeTargetId = null;
+    }
+
+    // Periodic lane personality decisions & mistakes
+    this.laneTimer -= dt;
+    if (this.laneTimer <= 0) {
+      const rnd = hashNoise(ctx.raceTime * 1.7 + this.seedOffset);
+      if (this.archetype === 'wildcard') {
+        this.targetLane = rnd * (surface.halfWidth * 0.75);
+        this.laneTimer = 0.7 + Math.abs(rnd) * 1.1;
+      } else if (this.archetype === 'clean_killer') {
+        // Takes optimal inside apex offset
+        const lookAhead = this.circuit.getSampleAtS(this.s + 55);
+        this.targetLane = clamp(-lookAhead.curvature * 140, -surface.halfWidth * 0.65, surface.halfWidth * 0.65);
+        this.laneTimer = 0.25;
+      } else {
+        this.targetLane = this.profile.preferredLane * surface.halfWidth * 0.55 + rnd * 2.2;
+        this.laneTimer = 1.6 + Math.abs(rnd) * 1.4;
+      }
+    }
+
+    // Random mistake window scaled by difficulty & archetype
+    if (this.mistakeTimer > 0) {
+      this.mistakeTimer -= dt;
+    } else if (
+      Math.abs(surface.curvature) > 0.004 &&
+      hashNoise(ctx.raceTime * 3.1 + this.seedOffset * 2.3) > 1 - this.difficulty.botMistakeRate * (0.4 + this.profile.erraticness)
+    ) {
+      this.mistakeTimer = 0.6 + this.profile.erraticness * 0.6;
+      this.mistakeBias = hashNoise(ctx.raceTime * 9.3 + this.seedOffset) * 5.0;
+    }
+
+    // Rival awareness: aggressive ramming, proactive blocking, revenge hunting, & clean overtaking
+    let desiredLane = this.targetLane + (this.mistakeTimer > 0 ? this.mistakeBias : 0);
+    let ramLunge = false;
+    for (const r of ctx.rivals) {
+      if (r.id === this.id) continue;
+      const dx = r.position.x - this.pos.x;
+      const dz = r.position.z - this.pos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 38 || dist < 0.2) continue;
+
+      const along = dx * surface.tangent.x + dz * surface.tangent.z;
+      const side = dx * surface.right.x + dz * surface.right.z;
+      const rivalLat = surface.lateralOffset + side;
+
+      // 1. Revenge / Aggressive Rammer door-slam & bumper-ram intercept!
+      const isRevengeTarget = this.revengeTargetId === r.id;
+      if (
+        (isRevengeTarget || (this.archetype === 'rammer' && (r.isPlayer || dist < 16))) &&
+        along > -4.5 &&
+        along < (isRevengeTarget ? 28 : 22) &&
+        Math.abs(side) < 11.5
+      ) {
+        // Aim slightly past the rival's center when alongside to deliver a real side-swipe slam!
+        const slamLead = along > -3.5 && along < 6.5 ? Math.sign(side || 1) * 1.35 : 0;
+        desiredLane = rivalLat + slamLead;
+        ramLunge = along > 1.0 && along < 17 && Math.abs(side) < 4.8;
+        break;
+      }
+
+      // 2. Blocker actively chops & mirrors faster chasing rival on straights & gentle curves!
+      if (
+        this.archetype === 'blocker' &&
+        along < -1.5 &&
+        along > -32 &&
+        r.speed >= this.speedMs - 2.5 &&
+        Math.abs(surface.curvature) < 0.0075
+      ) {
+        desiredLane = clamp(
+          surface.lateralOffset + side * 0.88,
+          -surface.halfWidth * 0.68,
+          surface.halfWidth * 0.68
+        );
+        break;
+      }
+
+      // 3. Clean overtake if blocked directly ahead
+      if (along > 3 && along < 19 && Math.abs(side) < 3.6) {
+        desiredLane = clamp(
+          surface.lateralOffset + (side >= 0 ? -5.4 : 5.4),
+          -surface.halfWidth * 0.72,
+          surface.halfWidth * 0.72
+        );
+      }
+    }
+
+    desiredLane = clamp(desiredLane, -surface.halfWidth * 0.78, surface.halfWidth * 0.78);
+
+    // Compute look-ahead spline target
+    const lookDist = 20 + this.speedMs * 0.52;
+    const ahead = this.circuit.getSampleAtS(this.s + lookDist);
+    const farAhead = this.circuit.getSampleAtS(this.s + lookDist + 48);
+    const tx = ahead.position.x + ahead.right.x * desiredLane;
+    const tz = ahead.position.z + ahead.right.z * desiredLane;
+
+    const desiredYaw = Math.atan2(-(tx - this.pos.x), -(tz - this.pos.z));
+    const yawDiff = wrapAngle(desiredYaw - this.yaw);
+
+    // Steer responsiveness depends on cornerSkill
+    const maxSteerRate = 2.6 + this.profile.cornerSkill * 1.4;
+    const turn = clamp(yawDiff * 3.1, -maxSteerRate, maxSteerRate);
+    this.steerAngle = clamp(yawDiff * 1.5, -0.55, 0.55);
+
+    if (!this.airborne) {
+      this.yaw = wrapAngle(this.yaw + turn * dt);
+    } else {
+      // Subtle mid-air yaw stability
+      this.yaw = wrapAngle(this.yaw + turn * 0.25 * dt);
+    }
+
+    // Subtle progressive rubber-banding (keeps pack tight & exciting without unfair snaps)
+    const progDelta = this.progress - ctx.playerProgress; // positive = bot ahead of player
+    const rubberBand = clamp(
+      -progDelta * 0.00011 * this.difficulty.rubberBandStrength * 10,
+      -0.085,
+      0.095
+    );
+
+    // Personality-tuned late braking into corners!
+    // Nitro Addict, Wildcard & Rammer charge deeper before slamming brakes hard (tail-out dives).
+    const lateBrakeFactor =
+      this.archetype === 'nitro_addict' || this.archetype === 'wildcard'
+        ? 0.56
+        : this.archetype === 'rammer'
+          ? 0.66
+          : this.archetype === 'blocker'
+            ? 1.05
+            : 0.92;
+    const nearCurve = Math.abs(ahead.curvature);
+    const farCurve = Math.abs(farAhead.curvature) * lateBrakeFactor;
+    const cornerSeverity = Math.max(nearCurve, farCurve);
+    const cornerLimit = clamp(1.0 - cornerSeverity * (118 - this.profile.cornerSkill * 40), 0.5, 1.0);
+    const mistakeSlow = this.mistakeTimer > 0 ? 0.85 : 1.0;
+
+    // Slight top-speed drag if heavily wrecked (damageStage 3)
+    const dmgWear = this.damagePoints >= 84 ? 0.94 : 1.0;
+
+    // Nitro personality logic + revenge / ram lunge charge!
+    const isStraight = nearCurve < 0.0038 && Math.abs(yawDiff) < 0.24;
+    const wantBoost =
+      (this.archetype === 'nitro_addict' && isStraight && this.nitroCharge > 16) ||
+      (this.archetype === 'clean_killer' && ahead.section === 'earthrise_straight' && this.nitroCharge > 28) ||
+      (this.nitroCharge > 68 && isStraight && !this.airborne) ||
+      (ramLunge && this.nitroCharge > 14 && !this.airborne) ||
+      (this.revengeTargetId !== null && this.nitroCharge > 20 && nearCurve < 0.006);
+
+    this.boosting = wantBoost && this.nitroCharge > 2 && !this.airborne;
+    if (this.boosting) {
+      this.nitroCharge = Math.max(0, this.nitroCharge - 26 * dt);
+    } else {
+      this.nitroCharge = Math.min(100, this.nitroCharge + (this.drifting ? 22 : 7.0) * dt);
+    }
+
+    const baseTarget =
+      PHYSICS_CONSTANTS.baseTopSpeed *
+      this.profile.baseSpeedFactor *
+      this.difficulty.botSpeedScale *
+      (1 + rubberBand) *
+      cornerLimit *
+      mistakeSlow *
+      dmgWear;
+    const targetSpeed = this.boosting
+      ? Math.max(baseTarget * 1.25, PHYSICS_CONSTANTS.boostTopSpeed * this.difficulty.botSpeedScale * 0.98)
+      : baseTarget;
+
+    // Blend current forward velocity with heavy arcade traction
+    const fwdX = -Math.sin(this.yaw);
+    const fwdZ = -Math.cos(this.yaw);
+
+    if (!this.airborne) {
+      const accel = this.boosting ? 34 : 21.5;
+      const brakeDecel = this.archetype === 'nitro_addict' || this.archetype === 'wildcard' ? 32 : 25;
+      const currentForward = this.vel.x * fwdX + this.vel.z * fwdZ;
+      this.braking = currentForward > targetSpeed + 2.6;
+      const nextForward =
+        currentForward < targetSpeed
+          ? Math.min(targetSpeed, currentForward + accel * dt)
+          : Math.max(targetSpeed, currentForward - brakeDecel * dt);
+
+      // Drift detection during aggressive cornering & late-braking dives
+      const rightX = Math.cos(this.yaw);
+      const rightZ = -Math.sin(this.yaw);
+      const latVel = this.vel.x * rightX + this.vel.z * rightZ;
+      this.drifting = (Math.abs(yawDiff) > 0.25 || (this.braking && nearCurve > 0.0045)) && nextForward > 20;
+      const grip = this.drifting ? 3.1 : 6.8;
+      const newLat = latVel * Math.exp(-grip * dt);
+
+      this.vel.x = fwdX * nextForward + rightX * newLat;
+      this.vel.z = fwdZ * nextForward + rightZ * newLat;
+      this.speedMs = Math.hypot(this.vel.x, this.vel.z);
+    } else {
+      this.braking = false;
+    }
+
+    // Clamp extreme velocities so multi-car pinches never tunnel through barriers
+    const hSpd = Math.hypot(this.vel.x, this.vel.z);
+    if (hSpd > 80) {
+      const k = 80 / hSpd;
+      this.vel.x *= k;
+      this.vel.z *= k;
+    }
+    this.vel.y = clamp(this.vel.y, -32, 26);
+
+    // Integrate motion + lunar gravity (5.5 m/s²)
+    this.pos.x += this.vel.x * dt;
+    this.pos.z += this.vel.z * dt;
+    this.vel.y -= PHYSICS_CONSTANTS.gravity * dt;
+    this.pos.y += this.vel.y * dt;
+
+    // Re-query surface after moving
+    let post = this.circuit.querySurface(this.pos.x, this.pos.z, this.sampleHint);
+    this.sampleHint = post.sampleIndex;
+
+    // Zero-loophole canyon wall containment with smooth tangential slide deflection
+    const safeWallLimit = Math.max(2, post.hardWallClamp - 0.25);
+    if (Math.abs(post.lateralOffset) > safeWallLimit) {
+      const sign = post.lateralOffset > 0 ? 1 : -1;
+      const overshoot = Math.abs(post.lateralOffset) - safeWallLimit;
+      this.pos.x -= post.right.x * sign * overshoot;
+      this.pos.z -= post.right.z * sign * overshoot;
+      const intoWall = (this.vel.x * post.right.x + this.vel.z * post.right.z) * sign;
+      if (intoWall > 0) {
+        this.vel.x -= post.right.x * sign * intoWall * 1.15;
+        this.vel.z -= post.right.z * sign * intoWall * 1.15;
+      }
+      const flatTanLen = Math.max(0.01, Math.hypot(post.tangent.x, post.tangent.z));
+      const tx = post.tangent.x / flatTanLen;
+      const tz = post.tangent.z / flatTanLen;
+      const tanSpeed = Math.max(8, this.vel.x * tx + this.vel.z * tz);
+      this.vel.x = this.vel.x * 0.8 + tx * tanSpeed * 0.2;
+      this.vel.z = this.vel.z * 0.8 + tz * tanSpeed * 0.2;
+    }
+
+    // Zero-hole trench trap escape: never trap bots inside The Jump gap
+    if (post.isGap && this.pos.y <= post.groundY + 1.2) {
+      this.gapStuckTimer += dt;
+      if (this.gapStuckTimer > 0.32 || Math.hypot(this.vel.x, this.vel.z) < 12) {
+        const flatTanLen = Math.max(0.01, Math.hypot(post.tangent.x, post.tangent.z));
+        const tx = post.tangent.x / flatTanLen;
+        const tz = post.tangent.z / flatTanLen;
+        this.pos.x += tx * 16;
+        this.pos.z += tz * 16;
+        post = this.circuit.querySurface(this.pos.x, this.pos.z, this.sampleHint);
+        this.sampleHint = post.sampleIndex;
+        this.s = post.s;
+        this.pos.y = post.groundY + 0.55;
+        this.vel.y = 3.2;
+        const escapeSpd = Math.max(18, Math.hypot(this.vel.x, this.vel.z));
+        this.vel.x = tx * escapeSpd;
+        this.vel.z = tz * escapeSpd;
+        this.airborne = true;
+        this.gapStuckTimer = 0;
+      }
+    } else {
+      this.gapStuckTimer = 0;
+    }
+
+    // Ground & Jump contact
+    const wasAirborne = this.airborne;
+    if (this.pos.y <= post.groundY + 0.04) {
+      this.pos.y = post.groundY;
+      const slopeVy = (this.vel.x * post.tangent.x + this.vel.z * post.tangent.z) * (post.tangent.y / Math.max(0.2, Math.hypot(post.tangent.x, post.tangent.z)));
+      if (wasAirborne && this.vel.y < -3.5) {
+        // Hard landing slight scrub
+        this.vel.x *= 0.96;
+        this.vel.z *= 0.96;
+      }
+      // On ramp lip heading into gap, launch upward naturally!
+      this.vel.y = Math.max(0, slopeVy);
+      this.airborne = false;
+    } else if (this.pos.y > post.groundY + 0.95) {
+      this.airborne = true;
+    }
+
+    // Automatic bot anti-stuck watchdog if pinned dead against barrier or terrain
+    this.speedMs = Math.hypot(this.vel.x, this.vel.z);
+    if (this.speedMs < 2.2) {
+      this.stuckTimer += dt;
+      if (this.stuckTimer > 1.2) {
+        const pullSign = post.lateralOffset >= 0 ? -1 : 1;
+        const flatTanLen = Math.max(0.01, Math.hypot(post.tangent.x, post.tangent.z));
+        const tx = post.tangent.x / flatTanLen;
+        const tz = post.tangent.z / flatTanLen;
+        this.pos.x += post.right.x * pullSign * 3.8;
+        this.pos.z += post.right.z * pullSign * 3.8;
+        this.pos.y = Math.max(this.pos.y, post.groundY + 0.35);
+        this.yaw = Math.atan2(-tx, -tz);
+        this.vel.x = tx * 14;
+        this.vel.z = tz * 14;
+        this.vel.y = 0;
+        this.speedMs = 14;
+        this.stuckTimer = 0;
+        this.clampToTrack();
+      }
+    } else {
+      this.stuckTimer = 0;
+    }
+
+    // Smooth visual chassis orientation
+    const targetPitch = this.airborne
+      ? clamp(this.vel.y * 0.025, -0.22, 0.25)
+      : Math.atan2(post.tangent.y, Math.hypot(post.tangent.x, post.tangent.z));
+    const bankRoll = post.right.y;
+    const cornerRoll = clamp(-turn * 0.045 * (this.speedMs / 40), -0.14, 0.14);
+    const targetRoll = this.airborne ? 0 : bankRoll + cornerRoll;
+
+    const damp = 1 - Math.exp(-9 * dt);
+    this.pitch += (targetPitch - this.pitch) * damp;
+    this.roll += (targetRoll - this.roll) * damp;
+    this.wheelSpin += (this.speedMs / 0.52) * dt;
+  }
+
+  public getState(): OpponentState {
+    return {
+      position: { ...this.pos },
+      rotation: yawPitchRollToQuat(this.yaw, this.pitch, this.roll),
+      yaw: this.yaw,
+      pitch: this.pitch,
+      roll: this.roll,
+      speed: this.speedMs * 3.6,
+      speedMs: this.speedMs,
+      s: this.s,
+      lap: this.lap,
+      checkpoint: this.checkpoint,
+      progress: this.progress,
+      boosting: this.boosting,
+      drifting: this.drifting,
+      airborne: this.airborne,
+      steerAngle: this.steerAngle,
+      wheelSpin: this.wheelSpin,
+      damageStage: Math.min(3, Math.floor(this.damagePoints / 28)),
+      braking: this.braking,
+      revengeActive: this.revengeTargetId !== null && this.revengeTimer > 0,
+    };
+  }
+}
