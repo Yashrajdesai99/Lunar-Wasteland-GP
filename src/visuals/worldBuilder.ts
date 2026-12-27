@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
 import { wrapAnglePi } from '../game/types';
 import { quantizeGeometryAttributes } from './meshQuantize';
@@ -4580,7 +4580,11 @@ export function buildLunarWorld(
   // ── 8. Scattered Instanced Lunar Rocks (3 archetypes + crater rim aprons + GPU dithered LOD) ──
   const rockRng = mulberry32(8842);
   const makeLunarRockGeo = (detail: number, seed: number, squashY: number, ridgeAmp: number): THREE.BufferGeometry => {
-    const g = trackGeom(new THREE.IcosahedronGeometry(1.0, detail));
+    const raw = new THREE.IcosahedronGeometry(1.0, detail);
+    raw.deleteAttribute('normal');
+    // Index shared vertices (~5x fewer VS invocations at exact same rockDetail=2 poly count!)
+    const g = trackGeom(mergeVertices(raw, 1e-4));
+    raw.dispose();
     const p = g.attributes.position as THREE.BufferAttribute;
     const r = mulberry32(seed);
     const planes: Array<{ nx: number; ny: number; nz: number; d: number }> = [];
