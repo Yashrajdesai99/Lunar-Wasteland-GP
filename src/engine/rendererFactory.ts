@@ -84,6 +84,8 @@ export async function createAdaptiveRenderer(
     antialias: !isSoftwareGl,
     powerPreference: 'high-performance',
   });
+  // Avoid synchronous gl.getProgramInfoLog()/getShaderInfoLog() stalls on every first draw in production
+  webgl.debug.checkShaderErrors = Boolean(import.meta.env?.DEV);
   webgl.outputColorSpace = THREE.SRGBColorSpace;
   webgl.toneMapping = THREE.ACESFilmicToneMapping;
   // Balanced for obsidian lunar PMREM + harsh Apollo sun + ACES highlight roll-off (tames headlight glare)

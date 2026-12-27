@@ -5,6 +5,7 @@ import { FullScreenQuad, Pass } from 'three/examples/jsm/postprocessing/Pass.js'
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { warmProgramUniformsInSlices } from '../engine/transitionPipeline';
 
 export interface RgbTuple {
   readonly r: number;
@@ -384,6 +385,10 @@ class MicroContactAOPass extends Pass {
     this.quad.render(renderer);
   }
 
+  public getWarmupMaterials(): THREE.Material[] {
+    return [this.aoMat, this.blurMat, this.compositeMat];
+  }
+
   public override dispose(): void {
     this.aoRT.dispose();
     this.aoBlurRT.dispose();
@@ -557,6 +562,10 @@ class AnamorphicStreakPass extends Pass {
     this.quad.render(renderer);
   }
 
+  public getWarmupMaterials(): THREE.Material[] {
+    return [this.extractMat, this.blurMat, this.compositeMat];
+  }
+
   public override dispose(): void {
     this.rtA.dispose();
     this.rtB.dispose();
@@ -590,6 +599,7 @@ export interface CinematicPostPipeline {
   }) => void;
   setSize: (width: number, height: number) => void;
   setPixelRatio: (ratio: number) => void;
+  warmupAsync: (renderer: THREE.WebGLRenderer, signal?: AbortSignal) => Promise<void>;
   dispose: () => void;
 }
 
@@ -1093,6 +1103,37 @@ export function createCinematicPostPipeline(
       );
       motionHeatShockPass.uniforms.uResolution.value.set(cssW, cssH);
       gradePass.uniforms.uResolution.value.set(cssW, cssH);
+    },
+    async warmupAsync(renderer: THREE.WebGLRenderer, signal?: AbortSignal) {
+      const r = renderer as THREE.WebGLRenderer & {
+        compileAsync?: (obj: THREE.Object3D, cam: THREE.Camera) => Promise<unknown>;
+      };
+      if (typeof r.compileAsync !== 'function') return;
+      const mats: THREE.Material[] = [
+        ...microAoPass.getWarmupMaterials(),
+        ...anamorphicPass.getWarmupMaterials(),
+        bloomPass.materialHighPassFilter,
+        ...bloomPass.separableBlurMaterials,
+        bloomPass.compositeMaterial,
+        motionHeatShockPass.material,
+        outputPass.material,
+        gradePass.material,
+      ];
+      const tri = new THREE.PlaneGeometry(2, 2);
+      const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const mesh = new THREE.Mesh(tri, mats[0]);
+      try {
+        for (let i = 0; i < mats.length; i++) {
+          if (signal?.aborted) return;
+          mesh.material = mats[i];
+          await r.compileAsync(mesh, orthoCam).catch(() => {});
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+        // Share the warmedPrograms WeakSet & yield per program via macrotask
+        await warmProgramUniformsInSlices(renderer, { signal });
+      } finally {
+        tri.dispose();
+      }
     },
     dispose() {
       composer.renderTarget1.depthTexture?.dispose();
