@@ -64,6 +64,7 @@ export interface GameEngineCallbacks {
   onVehicleStatus?: (status: { loading: boolean; progress: number; error: string | null }) => void;
   onBootProgress?: (p: BootProgress) => void;
   onResolvedQuality?: (tier: QualityTier, graphics: GraphicsSettings) => void;
+  onContextLoss?: (lost: boolean) => void;
 }
 
 type WorldUpdateWithCamera = (
@@ -224,6 +225,7 @@ export class LunarGameEngine {
   private initialized = false;
   private pendingStart: boolean | null = null;
   private destroyed = false;
+  private contextLost = false;
   private lastTimeMs = 0;
   private accumulator = 0;
   private simTime = 0;
@@ -384,6 +386,8 @@ export class LunarGameEngine {
   private onPointerMoveBound: (e: PointerEvent) => void;
   private onPointerUpBound: (e: PointerEvent) => void;
   private onWheelBound: (e: WheelEvent) => void;
+  private onContextLostBound: (e: Event) => void;
+  private onContextRestoredBound: () => void;
 
   constructor(container: HTMLElement, callbacks: GameEngineCallbacks) {
     this.container = container;
@@ -397,6 +401,8 @@ export class LunarGameEngine {
     this.onPointerMoveBound = this.handlePointerMove.bind(this);
     this.onPointerUpBound = this.handlePointerUp.bind(this);
     this.onWheelBound = this.handleWheel.bind(this);
+    this.onContextLostBound = this.handleContextLost.bind(this);
+    this.onContextRestoredBound = this.handleContextRestored.bind(this);
   }
 
   private yieldBootFrame(): Promise<void> {
@@ -775,6 +781,8 @@ export class LunarGameEngine {
     domEl.addEventListener('pointerup', this.onPointerUpBound);
     domEl.addEventListener('pointercancel', this.onPointerUpBound);
     domEl.addEventListener('wheel', this.onWheelBound, { passive: false });
+    domEl.addEventListener('webglcontextlost', this.onContextLostBound, false);
+    domEl.addEventListener('webglcontextrestored', this.onContextRestoredBound, false);
 
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
@@ -2276,8 +2284,32 @@ export class LunarGameEngine {
     };
   }
 
-  private loop = (): void => {
+  private handleContextLost(e: Event): void {
+    e.preventDefault();
+    if (this.destroyed || this.contextLost) return;
+    this.contextLost = true;
+    cancelAnimationFrame(this.rafId);
+    window.clearTimeout(this.rafId);
+    this.callbacks.onContextLoss?.(true);
+  }
+
+  private handleContextRestored(): void {
     if (this.destroyed) return;
+    this.contextLost = false;
+    this.postPipeline?.dispose();
+    this.postPipeline = null;
+    if (this.handle?.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
+      this.buildLunarEnvironment(this.handle.renderer);
+    }
+    this.applyGraphicsSettings();
+    this.handleResize();
+    this.callbacks.onContextLoss?.(false);
+    this.lastTimeMs = performance.now();
+    this.loop();
+  }
+
+  private loop = (): void => {
+    if (this.destroyed || this.contextLost) return;
 
     const now = performance.now();
     const fpsCap = this.graphicsSettings.fpsCap;
@@ -3840,6 +3872,8 @@ export class LunarGameEngine {
       domEl.removeEventListener('pointerup', this.onPointerUpBound);
       domEl.removeEventListener('pointercancel', this.onPointerUpBound);
       domEl.removeEventListener('wheel', this.onWheelBound);
+      domEl.removeEventListener('webglcontextlost', this.onContextLostBound);
+      domEl.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
       domEl.style.cursor = '';
       domEl.style.touchAction = '';
     }

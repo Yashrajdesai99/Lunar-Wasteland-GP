@@ -134,6 +134,9 @@ export default function App() {
           prev.quality === 'auto' ? { ...prev, graphics: resolvedGraphics } : prev
         );
       },
+      onContextLoss: (lost) => {
+        setBootError(lost ? 'WebGL graphics context was lost. Attempting to restore...' : null);
+      },
       onBestRecord: (raceTime, lapTime, finishedMapId) => {
         setSettings((prev) => {
           const prevRec = prev.bestRecordsByMap?.[finishedMapId] ?? { raceTime: null, bestLap: null };
