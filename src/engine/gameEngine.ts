@@ -301,6 +301,7 @@ export class LunarGameEngine {
   private readonly isAndroid = typeof navigator !== 'undefined' && isAndroidDevice(navigator.userAgent);
   private assetPipeline: CompressedAssetPipeline | null = null;
   private adaptiveQualityState: AdaptiveQualityState = { tier: 'high', lastSwitchMs: 0 };
+  private pendingAutoTier: QualityTier | null = null;
   private frameSamples: number[] = [];
   private currentFps = 60;
   private shadowTick = 0;
@@ -2113,6 +2114,18 @@ export class LunarGameEngine {
     document.body.dataset.state =
       next === 'countdown' ? 'playing' : next === 'results' ? 'gameover' : next === 'select' ? 'title' : next;
     this.callbacks.onPhaseChange(next);
+    // Apply any deferred auto-quality tier change safely outside active racing
+    if (
+      this.pendingAutoTier !== null &&
+      this.qualityMode === 'auto' &&
+      (next === 'title' || next === 'select' || next === 'paused' || next === 'results')
+    ) {
+      const deferred = this.pendingAutoTier;
+      this.pendingAutoTier = null;
+      if (deferred !== this.activeQuality) {
+        this.applyQualityTier(deferred);
+      }
+    }
   }
 
   private showToast(text: string): void {
@@ -2406,7 +2419,12 @@ export class LunarGameEngine {
             ? 'medium'
             : nextTier.tier;
         if (allowed !== this.activeQuality) {
-          this.applyQualityTier(allowed);
+          if (this.phase === 'playing' || this.phase === 'countdown') {
+            this.pendingAutoTier = allowed;
+          } else {
+            this.pendingAutoTier = null;
+            this.applyQualityTier(allowed);
+          }
         }
       }
     }
