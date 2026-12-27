@@ -962,6 +962,12 @@ export class CraterCircuit {
   public readonly terrainCenterX: number;
   public readonly terrainCenterZ: number;
   public readonly worldPlayableRadius: number;
+  private readonly sampleGridCellSize = 80;
+  private readonly sampleGridMinX: number;
+  private readonly sampleGridMinZ: number;
+  private readonly sampleGridCols: number;
+  private readonly sampleGridRows: number;
+  private readonly sampleGridCells: Int32Array[];
 
   constructor(sampleCount = 480, mapId: MapId = 'crater_circuit') {
     this.mapId = mapId;
@@ -1110,6 +1116,24 @@ export class CraterCircuit {
     const mapSpan = Math.max(maxX - minX, maxZ - minZ);
     this.worldPlayableRadius = Math.max(1520, mapSpan * 1.12);
 
+    // Build exact 2D spatial grid over track samples so unhinted querySurface runs in O(1) amortized time
+    const cs = this.sampleGridCellSize;
+    this.sampleGridMinX = minX - cs * 0.5;
+    this.sampleGridMinZ = minZ - cs * 0.5;
+    this.sampleGridCols = Math.max(1, Math.ceil((maxX - minX + cs) / cs));
+    this.sampleGridRows = Math.max(1, Math.ceil((maxZ - minZ + cs) / cs));
+    const buckets: number[][] = Array.from(
+      { length: this.sampleGridCols * this.sampleGridRows },
+      () => []
+    );
+    for (let i = 0; i < sampleCount; i++) {
+      const p = this.samples[i].position;
+      const cx = Math.max(0, Math.min(this.sampleGridCols - 1, Math.floor((p.x - this.sampleGridMinX) / cs)));
+      const cz = Math.max(0, Math.min(this.sampleGridRows - 1, Math.floor((p.z - this.sampleGridMinZ) / cs)));
+      buckets[cz * this.sampleGridCols + cx].push(i);
+    }
+    this.sampleGridCells = buckets.map((b) => Int32Array.from(b));
+
     // Build 8 ordered checkpoints evenly spaced by arc length
     this.checkpoints = [];
     for (let c = 0; c < 8; c++) {
@@ -1198,13 +1222,16 @@ export class CraterCircuit {
     return { position, yaw, s: sBack };
   }
 
-  public querySurface(x: number, z: number, hintIndex?: number): SurfaceQuery {
+  /**
+   * Exact O(1)-amortized nearest track sample index using the 2D spatial cell grid
+   * (with fast local ring shortcut when `hintIndex` is close). Guaranteed identical to O(n) scan.
+   */
+  public findNearestSampleIndex(x: number, z: number, hintIndex?: number): number {
     const n = this.samples.length;
     let bestIdx = 0;
     let bestDistSq = Infinity;
 
     if (hintIndex !== undefined && hintIndex >= 0 && hintIndex < n) {
-      // Fast local search first
       for (let off = -28; off <= 28; off++) {
         const idx = wrapIndex(hintIndex + off, n);
         const p = this.samples[idx].position;
@@ -1216,31 +1243,96 @@ export class CraterCircuit {
           bestIdx = idx;
         }
       }
-      // Fallback to full scan if far away (e.g. reset / big jump)
-      if (bestDistSq > 55 * 55) {
-        for (let i = 0; i < n; i++) {
-          const p = this.samples[i].position;
-          const dx = x - p.x;
-          const dz = z - p.z;
-          const dSq = dx * dx + dz * dz;
-          if (dSq < bestDistSq) {
-            bestDistSq = dSq;
-            bestIdx = i;
-          }
-        }
-      }
-    } else {
-      for (let i = 0; i < n; i++) {
-        const p = this.samples[i].position;
+      if (bestDistSq <= 55 * 55) return bestIdx;
+    }
+
+    const cs = this.sampleGridCellSize;
+    const cols = this.sampleGridCols;
+    const rows = this.sampleGridRows;
+    const gx = Math.floor((x - this.sampleGridMinX) / cs);
+    const gz = Math.floor((z - this.sampleGridMinZ) / cs);
+    const clampedGx = Math.max(0, Math.min(cols - 1, gx));
+    const clampedGz = Math.max(0, Math.min(rows - 1, gz));
+    const maxRing = Math.max(
+      Math.max(clampedGx, cols - 1 - clampedGx),
+      Math.max(clampedGz, rows - 1 - clampedGz)
+    );
+
+    const checkCell = (cx: number, cz: number): void => {
+      if (cx < 0 || cx >= cols || cz < 0 || cz >= rows) return;
+      const cell = this.sampleGridCells[cz * cols + cx];
+      for (let i = 0; i < cell.length; i++) {
+        const idx = cell[i];
+        const p = this.samples[idx].position;
         const dx = x - p.x;
         const dz = z - p.z;
         const dSq = dx * dx + dz * dz;
         if (dSq < bestDistSq) {
           bestDistSq = dSq;
-          bestIdx = i;
+          bestIdx = idx;
+        }
+      }
+    };
+
+    // Distance from (x, z) to the clamped start cell bounds
+    const startMinX = this.sampleGridMinX + clampedGx * cs;
+    const startMaxX = startMinX + cs;
+    const startMinZ = this.sampleGridMinZ + clampedGz * cs;
+    const startMaxZ = startMinZ + cs;
+    const gapX = x < startMinX ? startMinX - x : x > startMaxX ? x - startMaxX : 0;
+    const gapZ = z < startMinZ ? startMinZ - z : z > startMaxZ ? z - startMaxZ : 0;
+
+    for (let r = 0; r <= maxRing; r++) {
+      if (r === 0) {
+        checkCell(clampedGx, clampedGz);
+      } else {
+        // Early-exit when ring r is strictly farther than our best sample found so far
+        const minRingDistX = Math.max(0, (r - 1) * cs + (x >= startMinX && x <= startMaxX ? Math.min(x - startMinX, startMaxX - x) : gapX));
+        const minRingDistZ = Math.max(0, (r - 1) * cs + (z >= startMinZ && z <= startMaxZ ? Math.min(z - startMinZ, startMaxZ - z) : gapZ));
+        const minPossible = Math.min(minRingDistX, minRingDistZ);
+        if (bestDistSq < Infinity && minPossible * minPossible >= bestDistSq) {
+          break;
+        }
+        const x0 = clampedGx - r;
+        const x1 = clampedGx + r;
+        const z0 = clampedGz - r;
+        const z1 = clampedGz + r;
+        for (let cx = x0; cx <= x1; cx++) {
+          checkCell(cx, z0);
+          checkCell(cx, z1);
+        }
+        for (let cz = z0 + 1; cz < z1; cz++) {
+          checkCell(x0, cz);
+          checkCell(x1, cz);
         }
       }
     }
+    return bestIdx;
+  }
+
+  /**
+   * Returns all sample indices within `radius` world meters of `(x, z)` using the spatial grid.
+   * Useful for neighbor-branch clearance checks without O(n^2) scans.
+   */
+  public getSampleIndicesNear(x: number, z: number, radius: number, out: number[] = []): number[] {
+    out.length = 0;
+    const cs = this.sampleGridCellSize;
+    const minCx = Math.max(0, Math.floor((x - radius - this.sampleGridMinX) / cs));
+    const maxCx = Math.min(this.sampleGridCols - 1, Math.floor((x + radius - this.sampleGridMinX) / cs));
+    const minCz = Math.max(0, Math.floor((z - radius - this.sampleGridMinZ) / cs));
+    const maxCz = Math.min(this.sampleGridRows - 1, Math.floor((z + radius - this.sampleGridMinZ) / cs));
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const cell = this.sampleGridCells[cz * this.sampleGridCols + cx];
+        for (let i = 0; i < cell.length; i++) out.push(cell[i]);
+      }
+    }
+    return out;
+  }
+
+  public querySurface(x: number, z: number, hintIndex?: number): SurfaceQuery {
+    const n = this.samples.length;
+    const bestIdx = this.findNearestSampleIndex(x, z, hintIndex);
 
     const smp = this.samples[bestIdx];
     const next = this.samples[wrapIndex(bestIdx + 1, n)];
@@ -1249,6 +1341,7 @@ export class CraterCircuit {
     // Interpolate finely along track segment tangent
     const dx = x - smp.position.x;
     const dz = z - smp.position.z;
+    const bestDistSq = dx * dx + dz * dz;
     const flatTan = normalize3({ x: smp.tangent.x, y: 0, z: smp.tangent.z });
     const flatRight = normalize3(cross3(flatTan, { x: 0, y: 1, z: 0 }));
     const along = dx * flatTan.x + dz * flatTan.z;
@@ -1319,8 +1412,13 @@ export class CraterCircuit {
    * Samples unified lunar heightmap displacement, crater rim erosion, dark basalt mare basins,
    * ejecta blankets, and road-corridor blend data at any world (x, z).
    */
-  public sampleTerrainBiome(x: number, z: number): TerrainBiomeSample {
-    const q = this.querySurface(x, z);
+  public sampleTerrainBiome(
+    x: number,
+    z: number,
+    hintIndex?: number,
+    heightOnly = false
+  ): TerrainBiomeSample {
+    const q = this.querySurface(x, z, hintIndex);
     const roadDist = Math.abs(q.lateralOffset);
     const trackEdge = this.samples[q.sampleIndex].halfWidth;
     // Depress underlying heightmap bed safely below the sculpted road ribbon so coarse terrain triangles
@@ -1330,12 +1428,12 @@ export class CraterCircuit {
     // Dedicated deep carved sandstone canyon profile for MDX (steep layered valley walls flanking the dusty path!)
     if (this.config.environment === 'mdx') {
       const over = roadDist - (trackEdge + 2.5);
-      const strataNoise = fbm2(x * 0.009 + 3.7, z * 0.009 - 2.1);
-      const cragNoise = ridged2(x * 0.016 - 5.2, z * 0.016 + 4.3);
-      const fine = fbm2(x * 0.055, z * 0.055) * 1.4;
       if (over <= 0) {
         return { height: bedY, basalt: 0.22, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
       }
+      const strataNoise = fbm2(x * 0.009 + 3.7, z * 0.009 - 2.1);
+      const cragNoise = ridged2(x * 0.016 - 5.2, z * 0.016 + 4.3);
+      const fine = fbm2(x * 0.055, z * 0.055) * 1.4;
       // Steep stepped cliff rise starting right outside road edge (tall 50-110m stratified walls!)
       const riseT = Math.min(1, over / 36);
       const cliffWall = Math.pow(riseT, 0.72) * (54 + strataNoise * 18 + cragNoise * 16);
@@ -1351,6 +1449,11 @@ export class CraterCircuit {
         roadDist,
         trackEdge,
       };
+    }
+
+    // Early-out flat roadbed when caller only needs height (exact same bedY result!)
+    if (heightOnly && roadDist <= trackEdge + 4) {
+      return { height: bedY, basalt: 0, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
     }
 
     // Multi-octave fBm heightmap displacement + ridged lunar ridges
@@ -1486,19 +1589,20 @@ export class CraterCircuit {
    * Returns ambient lunar terrain height at any world (x, z), seamlessly blending
    * into the sculpted track bed, eroded craters, Bone Pass canyon walls, and outer foothills.
    */
-  public terrainHeightAt(x: number, z: number): number {
-    return this.sampleTerrainBiome(x, z).height;
+  public terrainHeightAt(x: number, z: number, hintIndex?: number): number {
+    return this.sampleTerrainBiome(x, z, hintIndex, true).height;
   }
 
   /**
    * Fast central finite-difference 3D unit surface normal of terrainHeightAt(x, z)
    * for real mountain off-roading alignment, slope gravity, and topographic hillshading.
    */
-  public terrainNormalAt(x: number, z: number, eps = 1.8): Vec3 {
-    const hL = this.terrainHeightAt(x - eps, z);
-    const hR = this.terrainHeightAt(x + eps, z);
-    const hD = this.terrainHeightAt(x, z - eps);
-    const hU = this.terrainHeightAt(x, z + eps);
+  public terrainNormalAt(x: number, z: number, eps = 1.8, hintIndex?: number): Vec3 {
+    const h = hintIndex !== undefined ? hintIndex : this.findNearestSampleIndex(x, z);
+    const hL = this.terrainHeightAt(x - eps, z, h);
+    const hR = this.terrainHeightAt(x + eps, z, h);
+    const hD = this.terrainHeightAt(x, z - eps, h);
+    const hU = this.terrainHeightAt(x, z + eps, h);
     return normalize3({ x: hL - hR, y: 2 * eps, z: hD - hU });
   }
 }

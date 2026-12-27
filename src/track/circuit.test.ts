@@ -152,3 +152,33 @@ test('MDX canyon map includes one shallow water crossing dipped below waterY wit
   assert.ok(cliffLeft > bedAtCenter.groundY + 35, `Expected tall left canyon wall, got ${cliffLeft}`);
   assert.ok(cliffRight > bedAtCenter.groundY + 35, `Expected tall right canyon wall, got ${cliffRight}`);
 });
+
+test('spatial grid findNearestSampleIndex matches brute-force scan across all maps and terrainHeightAt matches sampleTerrainBiome', () => {
+  for (const mapId of MAP_IDS) {
+    const c = new CraterCircuit(480, mapId);
+    const { minX, maxX, minZ, maxZ } = c.bounds;
+    const spanX = maxX - minX + 1200;
+    const spanZ = maxZ - minZ + 1200;
+    for (let i = 0; i < 60; i++) {
+      const fx = ((i * 37) % 100) / 100;
+      const fz = ((i * 73 + 17) % 100) / 100;
+      const x = minX - 600 + fx * spanX;
+      const z = minZ - 600 + fz * spanZ;
+      const gridIdx = c.findNearestSampleIndex(x, z);
+      let bestDistSq = Infinity;
+      let bruteIdx = 0;
+      for (let s = 0; s < c.samples.length; s++) {
+        const p = c.samples[s].position;
+        const dSq = (x - p.x) ** 2 + (z - p.z) ** 2;
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bruteIdx = s;
+        }
+      }
+      assert.equal(gridIdx, bruteIdx, `${mapId} mismatch at (${x.toFixed(1)}, ${z.toFixed(1)})`);
+      const hFast = c.terrainHeightAt(x, z, gridIdx);
+      const hFull = c.sampleTerrainBiome(x, z, gridIdx, false).height;
+      assert.ok(Math.abs(hFast - hFull) < 1e-9, `${mapId} height mismatch ${hFast} vs ${hFull}`);
+    }
+  }
+});
