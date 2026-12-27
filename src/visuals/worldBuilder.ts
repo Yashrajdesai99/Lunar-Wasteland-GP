@@ -567,7 +567,6 @@ export function buildLunarWorld(
     uLwSunDir: { value: sunDirVec.clone() },
     uLwEarthDir: { value: earthDirVec.clone() },
   };
-  const weatherCacheId = { next: 0 };
 
   // Shared CSM-safe Lunar Weathering Hook (Upward dust settling + fwidth Edge Wear + Dual-Tone Fresnel Rimlight!)
   const applyLunarWeathering = (
@@ -585,7 +584,6 @@ export function buildLunarWorld(
       uLodFar: { value: number };
     }
   ) => {
-    const id = weatherCacheId.next++;
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uLwSunDir = lwSharedUniforms.uLwSunDir;
       shader.uniforms.uLwEarthDir = lwSharedUniforms.uLwEarthDir;
@@ -693,7 +691,7 @@ export function buildLunarWorld(
           totalEmissiveRadiance += lwRimCol * lwFres * uLwRimStr;`
         );
     };
-    mat.customProgramCacheKey = () => `lunar-weather-${opts.tag}-${opts.withRockLod ? 'lod' : 'std'}-v1-${id}`;
+    mat.customProgramCacheKey = () => `lunar-weather-${opts.withRockLod ? 'lod' : 'std'}-v1`;
   };
 
   // ── 1. Environment-Specific Sky Dome (Lunar Vacuum | Mars Dust Sky | Europa Cryo Sky) ──
