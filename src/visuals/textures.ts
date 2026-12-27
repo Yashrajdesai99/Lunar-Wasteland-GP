@@ -528,7 +528,14 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
 
   // 7. DYNAMIC FACTORY TEXTURES: colonySignMap, carNumberDecal, warFlagMap
   // ---------------------------------------------------------------------------
+  const colonySignCache = new Map<string, THREE.Texture>();
+  const carNumberCache = new Map<string, { map: THREE.Texture; roughnessMap: THREE.Texture }>();
+  const warFlagCache = new Map<string, THREE.Texture>();
+
   const colonySignMap = (label: string, accentHex = '#F2C200'): THREE.Texture => {
+    const cacheKey = `${label}|${accentHex}`;
+    const hit = colonySignCache.get(cacheKey);
+    if (hit) return hit;
     const W = 1024;
     const H = 256;
     const [c, ctx] = makeCanvas(W, H);
@@ -635,7 +642,7 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
     ctx.fillStyle = dust;
     ctx.fillRect(0, H * 0.55, W, H * 0.45);
 
-    return createConfiguredTexture(
+    const signTex = createConfiguredTexture(
       c,
       THREE.SRGBColorSpace,
       aniso,
@@ -645,9 +652,14 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
       1,
       disposables
     );
+    colonySignCache.set(cacheKey, signTex);
+    return signTex;
   };
 
   const carNumberDecal = (num: string, bgHex: string, accentHex: string) => {
+    const cacheKey = `${num}|${bgHex}|${accentHex}`;
+    const hit = carNumberCache.get(cacheKey);
+    if (hit) return hit;
     const W = 512;
     const H = 256;
     const [c, ctx] = makeCanvas(W, H);
@@ -797,10 +809,14 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
       1,
       disposables
     );
-    return { map, roughnessMap };
+    const pair = { map, roughnessMap };
+    carNumberCache.set(cacheKey, pair);
+    return pair;
   };
 
   const warFlagMap = (accentHex: string): THREE.Texture => {
+    const hit = warFlagCache.get(accentHex);
+    if (hit) return hit;
     const W = 512;
     const H = 256;
     const [c, ctx] = makeCanvas(W, H);
@@ -943,7 +959,7 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
     }
     ctx.restore();
 
-    return createConfiguredTexture(
+    const flagTex = createConfiguredTexture(
       c,
       THREE.SRGBColorSpace,
       aniso,
@@ -953,6 +969,8 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
       1,
       disposables
     );
+    warFlagCache.set(accentHex, flagTex);
+    return flagTex;
   };
 
 
