@@ -59,6 +59,7 @@ export class BotController implements OpponentController {
   private s = 0;
   private sampleHint = 0;
   private targetLane = 0; // meters from center
+  private smoothedLane = 0; // smoothly damped lane eliminates robotic side-snapping
   private laneTimer = 0;
   private revengeTimer = 0;
   private revengeTargetId: string | null = null;
@@ -109,6 +110,7 @@ export class BotController implements OpponentController {
     this.s = initialS;
     this.sampleHint = this.circuit.querySurface(position.x, position.z).sampleIndex;
     this.targetLane = this.profile.preferredLane * 7;
+    this.smoothedLane = this.targetLane;
     this.laneTimer = 0;
     this.revengeTimer = 0;
     this.revengeTargetId = null;
@@ -242,6 +244,7 @@ export class BotController implements OpponentController {
     // Rival awareness: aggressive ramming, proactive blocking, revenge hunting, & clean overtaking
     let desiredLane = this.targetLane + (this.mistakeTimer > 0 ? this.mistakeBias : 0);
     let ramLunge = false;
+    let tacticalIntercept = false;
     for (const r of ctx.rivals) {
       if (r.id === this.id) continue;
       const dx = r.position.x - this.pos.x;
@@ -265,6 +268,7 @@ export class BotController implements OpponentController {
         const slamLead = along > -3.5 && along < 6.5 ? Math.sign(side || 1) * 1.35 : 0;
         desiredLane = rivalLat + slamLead;
         ramLunge = along > 1.0 && along < 17 && Math.abs(side) < 4.8;
+        tacticalIntercept = true;
         break;
       }
 
@@ -281,6 +285,7 @@ export class BotController implements OpponentController {
           -surface.halfWidth * 0.68,
           surface.halfWidth * 0.68
         );
+        tacticalIntercept = true;
         break;
       }
 
@@ -295,13 +300,19 @@ export class BotController implements OpponentController {
     }
 
     desiredLane = clamp(desiredLane, -surface.halfWidth * 0.78, surface.halfWidth * 0.78);
+    // Smooth lane transitions during cruising; crisp immediate response during tactical blocks & revenge intercepts!
+    if (tacticalIntercept || ramLunge || this.revengeTimer > 0) {
+      this.smoothedLane = desiredLane;
+    } else {
+      this.smoothedLane += (desiredLane - this.smoothedLane) * (1 - Math.exp(-5.0 * dt));
+    }
 
     // Compute look-ahead spline target
     const lookDist = 20 + this.speedMs * 0.52;
     const ahead = this.circuit.getSampleAtS(this.s + lookDist);
     const farAhead = this.circuit.getSampleAtS(this.s + lookDist + 48);
-    const tx = ahead.position.x + ahead.right.x * desiredLane;
-    const tz = ahead.position.z + ahead.right.z * desiredLane;
+    const tx = ahead.position.x + ahead.right.x * this.smoothedLane;
+    const tz = ahead.position.z + ahead.right.z * this.smoothedLane;
 
     const desiredYaw = Math.atan2(-(tx - this.pos.x), -(tz - this.pos.z));
     const yawDiff = wrapAngle(desiredYaw - this.yaw);
@@ -309,7 +320,8 @@ export class BotController implements OpponentController {
     // Steer responsiveness depends on cornerSkill
     const maxSteerRate = 2.6 + this.profile.cornerSkill * 1.4;
     const turn = clamp(yawDiff * 3.1, -maxSteerRate, maxSteerRate);
-    this.steerAngle = clamp(yawDiff * 1.5, -0.55, 0.55);
+    const targetSteerVis = clamp(yawDiff * 1.5, -0.55, 0.55);
+    this.steerAngle += (targetSteerVis - this.steerAngle) * (1 - Math.exp(-10.5 * dt));
 
     if (!this.airborne) {
       this.yaw = wrapAngle(this.yaw + turn * dt);

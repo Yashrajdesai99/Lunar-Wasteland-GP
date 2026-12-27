@@ -247,6 +247,8 @@ export class LunarGameEngine {
   private camBlendLookAhead = 16.5;
   private camBlendLookHeight = 1.62;
   private camBlendHood = 0;
+  private camSmoothY = 2.6;
+  private camLookYaw = 0;
   private reducedMotion = false;
   private motionMediaQuery: MediaQueryList | null = null;
   private onMotionPrefChangeBound: ((e: MediaQueryListEvent) => void) | null = null;
@@ -1757,6 +1759,8 @@ export class LunarGameEngine {
       this.camCurrentLook
     );
     this.camRoll = 0;
+    this.camSmoothY = this.camDesiredPos.y;
+    this.camLookYaw = ps.yaw;
     this.camera.up.set(0, 1, 0);
     this.camera.position.copy(this.camDesiredPos);
     this.camera.lookAt(this.camCurrentLook);
@@ -1787,6 +1791,8 @@ export class LunarGameEngine {
     this.camBlendLookHeight = preset.lookHeight;
     this.camBlendHood = preset.hood;
     this.camRoll = 0;
+    this.camSmoothY = ps.pos.y + preset.height;
+    this.camLookYaw = ps.yaw;
     this.camera.up.set(0, 1, 0);
     const backX = Math.sin(ps.yaw) * preset.dist;
     const backZ = Math.cos(ps.yaw) * preset.dist;
@@ -2580,10 +2586,17 @@ export class LunarGameEngine {
     const ps = this.playerPhysics.state;
 
     if (ps.driftReleasedBoost) {
-      this.audio.playCheckpointBeep(false);
-      this.particles.emitSparks(ps.pos.x + Math.sin(ps.yaw) * 2.1, ps.pos.y + 0.35, ps.pos.z + Math.cos(ps.yaw) * 2.1, 10);
-      this.showToast('DRIFT SLINGSHOT +NITRO');
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.22);
+      const isSuper = ps.driftReleasedTier === 2;
+      this.audio.playCheckpointBeep(isSuper);
+      this.particles.emitSparks(
+        ps.pos.x + Math.sin(ps.yaw) * 2.1,
+        ps.pos.y + 0.35,
+        ps.pos.z + Math.cos(ps.yaw) * 2.1,
+        isSuper ? 18 : 10
+      );
+      this.showToast(isSuper ? 'SUPER SLINGSHOT +16 NITRO' : 'DRIFT SLINGSHOT +NITRO');
+      this.boostKick = Math.max(this.boostKick, isSuper ? 1.15 : 0.65);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + (isSuper ? 0.28 : 0.16));
     }
     if (ps.cleanLandingBonus) {
       this.showToast('CLEAN LANDING +22 NITRO');
@@ -3384,15 +3397,32 @@ export class LunarGameEngine {
     const slipShift = THREE.MathUtils.clamp(ps.driftSlipAngle * 4.4, -2.7, 2.7) * chaseWeight;
     const airLift = (ps.airborne ? 0.62 : 0) * chaseWeight;
 
+    // Velocity-blended apex look-ahead: glides eye smoothly into sweeping corners instead of snapping on steering taps
+    const speedBlend = THREE.MathUtils.clamp((ps.speedMs - 8) / 26, 0, 0.55) * chaseWeight;
+    const travelYaw = ps.speedMs > 5 ? Math.atan2(-ps.vel.x, -ps.vel.z) : ps.yaw;
+    let deltaTravel = travelYaw - ps.yaw;
+    while (deltaTravel > Math.PI) deltaTravel -= Math.PI * 2;
+    while (deltaTravel < -Math.PI) deltaTravel += Math.PI * 2;
+    const aheadSmp = this.circuit.getSampleAtS(ps.s + 38);
+    const curveYaw = Math.atan2(-aheadSmp.tangent.x, -aheadSmp.tangent.z);
+    let deltaCurve = curveYaw - ps.yaw;
+    while (deltaCurve > Math.PI) deltaCurve -= Math.PI * 2;
+    while (deltaCurve < -Math.PI) deltaCurve += Math.PI * 2;
+    const desiredLookYaw = ps.yaw + deltaTravel * speedBlend * 0.65 + THREE.MathUtils.clamp(deltaCurve, -0.45, 0.45) * 0.28 * speedBlend;
+    let dLookYaw = desiredLookYaw - this.camLookYaw;
+    while (dLookYaw > Math.PI) dLookYaw -= Math.PI * 2;
+    while (dLookYaw < -Math.PI) dLookYaw += Math.PI * 2;
+    this.camLookYaw += dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 20 : 8.5) * dt));
+
     this.camDesiredPos.set(
       ps.pos.x + backX * effDist + rightX * slipShift,
       ps.pos.y + this.camBlendHeight + airLift,
       ps.pos.z + backZ * effDist + rightZ * slipShift
     );
     this.camLookAt.set(
-      ps.pos.x - Math.sin(ps.yaw) * this.camBlendLookAhead,
+      ps.pos.x - Math.sin(this.camLookYaw) * this.camBlendLookAhead,
       ps.pos.y + this.camBlendLookHeight,
-      ps.pos.z - Math.cos(ps.yaw) * this.camBlendLookAhead
+      ps.pos.z - Math.cos(this.camLookYaw) * this.camBlendLookAhead
     );
 
     // Spring-damped vertical camera dip on heavy landing slam!
@@ -3407,19 +3437,26 @@ export class LunarGameEngine {
       this.camDesiredPos.y = camGround + 1.2;
     }
 
-    const followK = THREE.MathUtils.lerp(9.2, 28.0, this.camBlendHood);
-    const lookK = THREE.MathUtils.lerp(12.2, 28.0, this.camBlendHood);
-    this.camera.position.lerp(this.camDesiredPos, 1 - Math.exp(-followK * dt));
+    // Decoupled horizontal vs vertical damping eliminates horizon micro-jitter on regolith bumps
+    const followK = THREE.MathUtils.lerp(11.8, 28.0, this.camBlendHood);
+    const yFollowK = THREE.MathUtils.lerp(ps.airborne ? 8.8 : 6.2, 28.0, this.camBlendHood);
+    const lookK = THREE.MathUtils.lerp(14.0, 28.0, this.camBlendHood);
+    const kXZ = 1 - Math.exp(-followK * dt);
+    const kY = 1 - Math.exp(-yFollowK * dt);
+    this.camSmoothY += (this.camDesiredPos.y - this.camSmoothY) * kY;
+    this.camera.position.x += (this.camDesiredPos.x - this.camera.position.x) * kXZ;
+    this.camera.position.z += (this.camDesiredPos.z - this.camera.position.z) * kXZ;
+    this.camera.position.y = Math.max(camGround + 1.2, this.camSmoothY);
     this.camCurrentLook.lerp(this.camLookAt, 1 - Math.exp(-lookK * dt));
 
-    // Decaying trauma^2 directional impact shake + harmonic high-speed rumble + boost vibration
-    this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.45);
+    // Decaying trauma^2 directional impact shake + ultra-silky speed/boost vibration
+    this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.65);
     const speedNorm = Math.min(1, ps.speedKmh / 190);
     const traumaSq = this.cameraTrauma * this.cameraTrauma;
     const speedShake = ps.airborne
       ? 0
-      : Math.max(0, (ps.speedKmh - 82) / 110) * (ps.offTrack ? 0.14 : 0.055);
-    const totalShake = (traumaSq * 0.62 + speedShake + (ps.boosting ? 0.068 : 0)) * motionScale;
+      : Math.max(0, (ps.speedKmh - 92) / 115) * (ps.offTrack ? 0.12 : 0.036);
+    const totalShake = (traumaSq * 0.56 + speedShake + (ps.boosting ? 0.052 : 0)) * motionScale;
 
     this.tmpVec.copy(this.camCurrentLook);
     if (totalShake > 0.002) {

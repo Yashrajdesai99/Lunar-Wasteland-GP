@@ -20,6 +20,7 @@ export interface PlayerCarState {
   driftCharge: number; // 0..1 toward slingshot mini-turbo
   miniTurboTimer: number; // >0 while slingshot / boost-strip surge is active
   driftReleasedBoost: boolean; // true for 1 tick when slingshot fires
+  driftReleasedTier: 0 | 1 | 2; // 1 = quick snap boost, 2 = super slingshot
   cleanLandingBonus: boolean; // true for 1 tick on clean jump landing
   driftSlipAngle: number;
   airborne: boolean;
@@ -53,6 +54,7 @@ export class PlayerVehiclePhysics {
   private steerSmoothed = 0;
   private driftGraceTimer = 0;
   private gripBlend = 8.2;
+  private boostLatched = false;
 
   constructor(circuit: CraterCircuit) {
     this.circuit = circuit;
@@ -75,6 +77,7 @@ export class PlayerVehiclePhysics {
       driftCharge: 0,
       miniTurboTimer: 0,
       driftReleasedBoost: false,
+      driftReleasedTier: 0,
       cleanLandingBonus: false,
       driftSlipAngle: 0,
       airborne: false,
@@ -118,6 +121,7 @@ export class PlayerVehiclePhysics {
     s.driftCharge = 0;
     s.miniTurboTimer = 0;
     s.driftReleasedBoost = false;
+    s.driftReleasedTier = 0;
     s.cleanLandingBonus = false;
     s.driftSlipAngle = 0;
     s.airborne = false;
@@ -133,6 +137,7 @@ export class PlayerVehiclePhysics {
     this.steerSmoothed = 0;
     this.driftGraceTimer = 0;
     this.gripBlend = 8.2;
+    this.boostLatched = false;
     if (!keepDamage) {
       s.boost = 35;
       s.damagePoints = 0;
@@ -208,6 +213,7 @@ export class PlayerVehiclePhysics {
     s.landedImpact = 0;
     s.wallScrape = 0;
     s.driftReleasedBoost = false;
+    s.driftReleasedTier = 0;
     s.cleanLandingBonus = false;
     s.drafting = isDrafting && racingActive && !s.airborne;
 
@@ -250,14 +256,19 @@ export class PlayerVehiclePhysics {
     let fwdVel = s.vel.x * fwdX + s.vel.z * fwdZ;
     let latVel = s.vel.x * rightX + s.vel.z * rightZ;
 
-    // Nitro Boost consumption & mini-turbo surge
-    const canBoost = input.boost && s.boost > 1.5;
+    // Nitro Boost with latch hysteresis (eliminates flickering sputter when boost nears 0%)
+    if (input.boost && s.boost > (this.boostLatched ? 0.35 : 3.0)) {
+      this.boostLatched = true;
+    } else {
+      this.boostLatched = false;
+    }
+    const canBoost = this.boostLatched;
     s.boosting = canBoost || s.miniTurboTimer > 0;
     if (canBoost) {
-      s.boost = Math.max(0, s.boost - 32 * dt);
+      s.boost = Math.max(0, s.boost - 30 * dt);
     }
     if (s.drafting) {
-      s.boost = Math.min(100, s.boost + 11 * dt);
+      s.boost = Math.min(100, s.boost + 12 * dt);
     }
 
     // Speed caps (slipstream drafting & mini-turbo slingshot push past base speed!)
@@ -289,29 +300,38 @@ export class PlayerVehiclePhysics {
       (this.driftGraceTimer > 0 && Math.abs(latVel) > 2.6 && !s.airborne && fwdVel > 10) ||
       (Math.abs(latVel) > 4.9 && !s.airborne && fwdVel > 13.5);
 
-    // Track drift charge -> releasing a sustained drift fires SLINGSHOT MINI-TURBO!
+    // Track drift charge -> releasing fires tiered SLINGSHOT MINI-TURBO!
     if (s.drifting) {
-      s.driftCharge = Math.min(1, s.driftCharge + dt * (isHandbrake ? 1.22 : 0.96));
-    } else if (wasDrifting && s.driftCharge >= 0.65) {
+      s.driftCharge = Math.min(1, s.driftCharge + dt * (isHandbrake ? 1.28 : 1.02));
+    } else if (wasDrifting && s.driftCharge >= 0.42) {
       const onRoad = !s.offTrack;
-      s.miniTurboTimer = Math.max(s.miniTurboTimer, onRoad ? 0.95 : 0.55);
-      s.boost = Math.min(100, s.boost + (onRoad ? 12 : 6));
+      const isSuper = s.driftCharge >= 0.72;
+      s.miniTurboTimer = Math.max(
+        s.miniTurboTimer,
+        isSuper ? (onRoad ? 1.22 : 0.72) : (onRoad ? 0.65 : 0.38)
+      );
+      s.boost = Math.min(100, s.boost + (isSuper ? (onRoad ? 16 : 8) : (onRoad ? 8 : 4)));
       s.driftReleasedBoost = true;
-      fwdVel += onRoad ? 7.2 : 4.0;
+      s.driftReleasedTier = isSuper ? 2 : 1;
+      fwdVel += isSuper ? (onRoad ? 9.0 : 5.0) : (onRoad ? 5.2 : 2.8);
       s.driftCharge = 0;
     } else {
-      s.driftCharge = Math.max(0, s.driftCharge - dt * 2.2);
+      s.driftCharge = Math.max(0, s.driftCharge - dt * 1.15);
     }
 
-    // Dynamic counter-steer assist: steering opposite the slide holds sweeping drifts effortlessly
+    // Dynamic counter-steer assist + subtle weight-transfer turn-in bite on lift/brake
     const slipSign = latVel > 0.5 ? 1 : latVel < -0.5 ? -1 : 0;
     const isCounterSteering =
       s.drifting &&
       slipSign !== 0 &&
       Math.abs(this.steerSmoothed) > 0.08 &&
       Math.sign(this.steerSmoothed) === slipSign;
-    const baseTurnRate = s.drifting ? (isCounterSteering ? 1.55 : 2.62) : 1.96;
-    const airSteerScale = s.airborne ? 0.42 : 1.0;
+    const liftBrakeBite =
+      !s.drifting && !s.airborne && absFwd > 14 && (input.brake > 0.1 || input.throttle < 0.25)
+        ? 1.14
+        : 1.0;
+    const baseTurnRate = (s.drifting ? (isCounterSteering ? 1.48 : 2.66) : 2.02) * liftBrakeBite;
+    const airSteerScale = s.airborne ? 0.46 : 1.0;
     s.yaw -= this.steerSmoothed * baseTurnRate * lowSpeedRamp * speedStability * steerSign * airSteerScale * dt;
 
     // Gentle self-aligning angular pull when drifting straight to keep exits crisp
@@ -417,16 +437,18 @@ export class PlayerVehiclePhysics {
       s.pos.z -= surface.right.z * sign * overshoot;
       const intoWall = (s.vel.x * surface.right.x + s.vel.z * surface.right.z) * sign;
       if (intoWall > 0) {
-        s.vel.x -= surface.right.x * sign * intoWall * 1.12;
-        s.vel.z -= surface.right.z * sign * intoWall * 1.12;
+        const isGlance = intoWall < 5.5;
+        s.vel.x -= surface.right.x * sign * intoWall * (isGlance ? 1.04 : 1.12);
+        s.vel.z -= surface.right.z * sign * intoWall * (isGlance ? 1.04 : 1.12);
         // Guide velocity smoothly forward along track tangent so corner hits slide instead of wedging
         const flatTanLen = Math.max(0.01, Math.hypot(surface.tangent.x, surface.tangent.z));
         const tx = surface.tangent.x / flatTanLen;
         const tz = surface.tangent.z / flatTanLen;
         const tangentSpeed = Math.max(0, s.vel.x * tx + s.vel.z * tz);
-        const glideSpeed = Math.max(tangentSpeed * 0.28, Math.min(10, intoWall * 0.45));
-        s.vel.x = s.vel.x * 0.88 + tx * Math.min(12, glideSpeed);
-        s.vel.z = s.vel.z * 0.88 + tz * Math.min(12, glideSpeed);
+        const glideSpeed = Math.max(tangentSpeed * (isGlance ? 0.34 : 0.28), Math.min(10, intoWall * 0.45));
+        const retain = isGlance ? 0.94 : 0.88;
+        s.vel.x = s.vel.x * retain + tx * Math.min(12, glideSpeed);
+        s.vel.z = s.vel.z * retain + tz * Math.min(12, glideSpeed);
         s.wallScrape = Math.min(1, intoWall / 12);
         if (intoWall > 6) {
           s.damagePoints = Math.min(100, s.damagePoints + intoWall * 0.45);
@@ -578,7 +600,7 @@ export class PlayerVehiclePhysics {
     );
     const targetRoll = s.airborne ? -this.steerSmoothed * 0.045 : surface.right.y + cornerRoll;
 
-    const damp = 1 - Math.exp(-9.5 * dt);
+    const damp = 1 - Math.exp(-11.5 * dt);
     s.pitch += (targetPitch - s.pitch) * damp;
     s.roll += (targetRoll - s.roll) * damp;
 
