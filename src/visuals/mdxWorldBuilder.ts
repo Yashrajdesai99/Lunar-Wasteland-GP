@@ -200,8 +200,8 @@ export function buildMdxWorld(
     return item;
   };
 
+  // Cached across map switches (disposed on engine shutdown via disposeCachedMdxTextures)
   const mdxTex = createMdxTextures(isLight ? 2 : 6, isLight);
-  disposables.push(mdxTex);
 
   const crossing = circuit.config.streamCrossing ?? {
     x: 0,

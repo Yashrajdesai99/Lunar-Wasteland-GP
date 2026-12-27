@@ -352,14 +352,22 @@ async function main() {
       const sw = await cdp.eval(`
         new Promise((resolve) => {
           const t0 = performance.now();
-          window.__LUNAR_BENCH__.setMap(${JSON.stringify(mapId)});
-          window.__LUNAR_BENCH__.startRace(true);
-          window.__LUNAR_BENCH__.setBenchPose(0.02, 0);
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-              resolve({ switchMs: performance.now() - t0, longTasks: window.__BENCH_LT__.slice() });
-            });
-          });
+          const targetMap = ${JSON.stringify(mapId)};
+          window.__LUNAR_BENCH__.setMap(targetMap);
+          function waitReady() {
+            if (window.__LUNAR_BENCH__.getInfo().mapId === targetMap) {
+              window.__LUNAR_BENCH__.startRace(true);
+              window.__LUNAR_BENCH__.setBenchPose(0.02, 0);
+              requestAnimationFrame(() => {
+                requestAnimationFrame(() => {
+                  resolve({ switchMs: performance.now() - t0, longTasks: window.__BENCH_LT__.slice() });
+                });
+              });
+              return;
+            }
+            setTimeout(waitReady, 16);
+          }
+          waitReady();
         })
       `);
       const sweep = await measureSweep(cdp, { warmup: 16, frames: 90, startFrac: 0.02, spanFrac: 0.25 });

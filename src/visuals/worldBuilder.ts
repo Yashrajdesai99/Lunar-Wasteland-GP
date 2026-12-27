@@ -3018,7 +3018,7 @@ export function buildLunarWorld(
     h: number,
     accentHex: string,
     rotY = 0,
-    customTex?: THREE.CanvasTexture
+    customTex?: THREE.Texture
   ) => {
     const geo = trackGeom(new THREE.PlaneGeometry(w, h, 6, 3));
     const pos = geo.attributes.position as THREE.BufferAttribute;

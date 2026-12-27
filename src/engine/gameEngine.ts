@@ -41,7 +41,15 @@ import { PlayerVehiclePhysics, RapierCollisionWorld } from '../vehicle/playerPhy
 import { buildWarCar, type WarCarRig } from '../vehicle/warCarBuilder';
 import { disposeGlbCarCache, loadGlbWarCar } from '../vehicle/glbCarAdapter';
 import { TireTrackPool, WastelandParticlePool } from '../visuals/particles';
-import { createProceduralTextures, type ProceduralTexturePack } from '../visuals/textures';
+import {
+  createProceduralTexturesAsync,
+  type ProceduralTexturePack,
+} from '../visuals/textures';
+import {
+  disposeCachedMdxTextures,
+  getCachedMdxTextures,
+  preloadMdxTexturesAsync,
+} from '../visuals/mdxTextures';
 import {
   computeAdaptiveQualityTier,
   createCompressedAssetPipeline,
@@ -214,6 +222,7 @@ export class LunarGameEngine {
   private paintId: PlayerPaintId = 'rust';
   private vehicleId: PlayerVehicleId = 'war_rig';
   private vehicleSwapSeq = 0;
+  private mapSwapSeq = 0;
   private vehicleAbortController: AbortController | null = null;
   private playerCarIsGlb = false;
   private qualityMode: GraphicsPresetMode = 'auto';
@@ -563,14 +572,25 @@ export class LunarGameEngine {
       }
     }
 
-    // Procedural PBR textures
+    // Procedural PBR textures synthesized in parallel Web Workers (bit-identical output, zero UI freeze)
     this.emitBoot('GENERATING PBR TEXTURES', 26);
     await this.yieldBootFrame();
     if (this.destroyed) return;
-    this.textures = createProceduralTextures(this.handle.maxAnisotropy);
+    this.textures = await createProceduralTexturesAsync(this.handle.maxAnisotropy, (done, total) => {
+      this.emitBoot('GENERATING PBR TEXTURES', 26 + (done / total) * 20);
+    });
+    if (this.destroyed) {
+      this.textures.dispose();
+      return;
+    }
 
     // 3D lunar world (use lighter geometry/dust/star density on software & integrated GPUs)
     const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
+    if (this.circuit.config.environment === 'mdx' && !getCachedMdxTextures(useLightWorld)) {
+      this.emitBoot('GENERATING CANYON TEXTURES', 46);
+      await preloadMdxTexturesAsync(useLightWorld ? 2 : 6, useLightWorld);
+      if (this.destroyed) return;
+    }
     this.emitBoot('SCULPTING CRATER & TERRAIN', 48);
     await this.yieldBootFrame();
     if (this.destroyed) return;
@@ -1454,9 +1474,31 @@ export class LunarGameEngine {
   }
 
   public setMap(mapId: MapId): void {
+    const seq = ++this.mapSwapSeq;
     if (this.mapId === mapId && this.initialized) return;
+    if (!this.initialized || !this.scene || !this.textures || !this.handle) {
+      this.mapId = mapId;
+      return;
+    }
+    const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
+    if (mapId === 'mdx' && !getCachedMdxTextures(useLightWorld)) {
+      this.showToast('LOADING CANYON...');
+      void preloadMdxTexturesAsync(useLightWorld ? 2 : 6, useLightWorld)
+        .then(() => {
+          if (seq !== this.mapSwapSeq || this.destroyed) return;
+          this.applyMapSwap(mapId);
+        })
+        .catch(() => {
+          if (seq !== this.mapSwapSeq || this.destroyed) return;
+          this.applyMapSwap(mapId);
+        });
+      return;
+    }
+    this.applyMapSwap(mapId);
+  }
+
+  private applyMapSwap(mapId: MapId): void {
     this.mapId = mapId;
-    if (!this.initialized || !this.scene || !this.textures || !this.handle) return;
 
     this.circuit = new CraterCircuit(480, mapId);
     const pal = this.circuit.config.palette;
@@ -3910,6 +3952,7 @@ export class LunarGameEngine {
     this.world?.dispose();
     this.particles?.dispose();
     this.tireTracks?.dispose();
+    disposeCachedMdxTextures();
     this.textures?.dispose();
     this.assetPipeline?.dispose();
     this.assetPipeline = null;
