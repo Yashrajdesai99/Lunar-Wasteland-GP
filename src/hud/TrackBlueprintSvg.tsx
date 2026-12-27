@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { TrackSectionId } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
+import { getCircuitLandmarkPins, getTopoReliefDataUrl } from './topoMapCanvas';
 
 export interface BlueprintRacer {
   id: string;
@@ -63,6 +64,28 @@ export function TrackBlueprintSvg({
       sy: (z - minZ) * scale + oz,
     });
 
+    // Exact world-coordinate extents covered by SVG viewport so raster relief aligns 1:1!
+    const wMinX = minX - ox / scale;
+    const wMaxX = wMinX + viewW / scale;
+    const wMinZ = minZ - oz / scale;
+    const wMaxZ = wMinZ + viewH / scale;
+    const topoUrl =
+      variant === 'thumb'
+        ? getTopoReliefDataUrl(circuit, wMinX, wMaxX, wMinZ, wMaxZ, 96, 70)
+        : variant === 'tactical'
+          ? getTopoReliefDataUrl(circuit, wMinX, wMaxX, wMinZ, wMaxZ, 360, 212)
+          : getTopoReliefDataUrl(circuit, wMinX, wMaxX, wMinZ, wMaxZ, 192, 108);
+    const scaleBarPx = Math.max(24, Math.min(110, 500 * scale));
+    const landmarks =
+      variant === 'thumb'
+        ? []
+        : getCircuitLandmarkPins(circuit)
+            .map((l) => {
+              const p = toSvg(l.x, l.z);
+              return { ...l, sx: p.sx, sy: p.sy };
+            })
+            .filter((l) => l.sx >= 10 && l.sx <= viewW - 10 && l.sy >= 10 && l.sy <= viewH - 10);
+
     const step = variant === 'thumb' ? 6 : variant === 'tactical' ? 2 : 3;
     const pts = circuit.samples
       .filter((_, i) => i % step === 0)
@@ -94,12 +117,13 @@ export function TrackBlueprintSvg({
       }
       if (indices.length < 2) continue;
 
-      // Keep contiguous segments cleanly
+      // Keep contiguous segments cleanly (break across wrap-around seams so zero chord lines cross map!)
       const segParts: string[] = [];
       for (let k = 0; k < indices.length; k++) {
         const s = circuit.samples[indices[k]];
         const p = toSvg(s.position.x, s.position.z);
-        segParts.push(`${k === 0 ? 'M' : 'L'} ${p.sx.toFixed(1)} ${p.sy.toFixed(1)}`);
+        const isJump = k === 0 || indices[k] - indices[k - 1] > step * 2;
+        segParts.push(`${isJump ? 'M' : 'L'} ${p.sx.toFixed(1)} ${p.sy.toFixed(1)}`);
       }
 
       const midSample = circuit.samples[indices[Math.floor(indices.length * 0.5)]];
@@ -228,6 +252,9 @@ export function TrackBlueprintSvg({
     return {
       viewW,
       viewH,
+      topoUrl,
+      scaleBarPx,
+      landmarks,
       pts,
       toSvg,
       sectionPaths,
@@ -257,10 +284,83 @@ export function TrackBlueprintSvg({
     <div className={`flex flex-col ${className}`}>
       <svg
         viewBox={`0 0 ${data.viewW} ${data.viewH}`}
-        className="w-full h-auto overflow-visible select-none"
+        className="w-full h-auto overflow-hidden select-none rounded-[2px] border border-[#EFE6D4]/12"
         role="img"
         aria-label={`${circuit.config.name} track map`}
       >
+        {/* NASA/Mars-Surveyor hillshaded topographic contour terrain raster */}
+        {data.topoUrl && (
+          <image
+            href={data.topoUrl}
+            x="0"
+            y="0"
+            width={data.viewW}
+            height={data.viewH}
+            preserveAspectRatio="none"
+          />
+        )}
+
+        {/* Solid landmark pins (domes, cooling towers, cranes, landers, reactors, rock arches) */}
+        {data.landmarks.map((l) => (
+          <g key={l.key} transform={`translate(${l.sx.toFixed(1)}, ${l.sy.toFixed(1)})`} aria-hidden="true">
+            {l.kind === 'dome' && (
+              <circle
+                r={variant === 'tactical' ? '5.2' : '3.2'}
+                fill="#0D0A08"
+                fillOpacity="0.72"
+                stroke="#EFE6D4"
+                strokeOpacity="0.75"
+                strokeWidth="0.9"
+              />
+            )}
+            {l.kind === 'tower' && (
+              <rect
+                x={variant === 'tactical' ? '-4' : '-2.5'}
+                y={variant === 'tactical' ? '-4' : '-2.5'}
+                width={variant === 'tactical' ? '8' : '5'}
+                height={variant === 'tactical' ? '8' : '5'}
+                fill="#C75B21"
+                stroke="#0D0A08"
+                strokeWidth="0.8"
+              />
+            )}
+            {l.kind === 'crane' && (
+              <path
+                d={variant === 'tactical' ? 'M-4,3 L0,-4 L4,3' : 'M-2.5,2 L0,-2.5 L2.5,2'}
+                fill="none"
+                stroke="#F2C200"
+                strokeWidth="1.05"
+              />
+            )}
+            {l.kind === 'reactor' && (
+              <polygon
+                points={variant === 'tactical' ? '0,-4.5 4.2,0 0,4.5 -4.2,0' : '0,-2.8 2.6,0 0,2.8 -2.6,0'}
+                fill="#F2C200"
+                stroke="#0D0A08"
+                strokeWidth="0.75"
+              />
+            )}
+            {l.kind === 'arch' && (
+              <path
+                d={variant === 'tactical' ? 'M-6,2 Q0,-6 6,2' : 'M-3.8,1.5 Q0,-3.8 3.8,1.5'}
+                fill="none"
+                stroke="#EFE6D4"
+                strokeOpacity="0.82"
+                strokeWidth={variant === 'tactical' ? '1.8' : '1.2'}
+              />
+            )}
+            {l.kind === 'lander' && (
+              <polygon
+                points={variant === 'tactical' ? '0,-3.6 3.4,2.8 -3.4,2.8' : '0,-2.2 2.2,1.8 -2.2,1.8'}
+                fill="#EFE6D4"
+                fillOpacity="0.82"
+                stroke="#0D0A08"
+                strokeWidth="0.6"
+              />
+            )}
+          </g>
+        ))}
+
         {/* Subtle Apollo coordinate grid on preview / tactical views */}
         {variant !== 'thumb' && (
           <g stroke="#EFE6D4" strokeOpacity={variant === 'tactical' ? 0.08 : 0.055} strokeWidth="0.7" aria-hidden="true">
@@ -413,23 +513,44 @@ export function TrackBlueprintSvg({
           />
         </g>
 
-        {/* Horizon Planet / Moon Orientation Marker */}
+        {/* Horizon Planet / Moon Orientation Marker + Tactical Scale Bar */}
         {variant === 'tactical' && (
-          <g transform={`translate(${data.viewW - 44}, 20)`} aria-hidden="true">
-            <polygon points="0,-7 -5,3 5,3" fill={accent} />
-            <text
-              x="0"
-              y="14"
-              textAnchor="middle"
-              fill={accent}
-              fontFamily="'JetBrains Mono', ui-monospace, monospace"
-              fontSize="8.5"
-              fontWeight="700"
-              letterSpacing="1.4"
-            >
-              {circuit.config.horizonLabel ?? 'EARTH'}
-            </text>
-          </g>
+          <>
+            <g transform={`translate(${data.viewW - 44}, 20)`} aria-hidden="true">
+              <circle r="15" fill="#0D0A08" fillOpacity="0.62" stroke="#EFE6D4" strokeOpacity="0.24" strokeWidth="0.8" />
+              <polygon points="0,-10 -5,2 5,2" fill={accent} />
+              <text
+                x="0"
+                y="10.5"
+                textAnchor="middle"
+                fill="#EFE6D4"
+                fontFamily="'JetBrains Mono', ui-monospace, monospace"
+                fontSize="6.4"
+                fontWeight="700"
+                letterSpacing="1.1"
+              >
+                {circuit.config.horizonLabel ?? 'EARTH'}
+              </text>
+            </g>
+            {/* 500M Ground Scale Bar */}
+            <g transform={`translate(18, ${data.viewH - 18})`} aria-hidden="true">
+              <rect x="-6" y="-11" width={data.scaleBarPx + 48} height="17" fill="#0D0A08" fillOpacity="0.68" />
+              <line x1="0" y1="0" x2={data.scaleBarPx.toFixed(1)} y2="0" stroke="#EFE6D4" strokeWidth="2" />
+              <line x1="0" y1="-4" x2="0" y2="2" stroke="#EFE6D4" strokeWidth="1.4" />
+              <line x1={data.scaleBarPx.toFixed(1)} y1="-4" x2={data.scaleBarPx.toFixed(1)} y2="2" stroke="#EFE6D4" strokeWidth="1.4" />
+              <text
+                x={(data.scaleBarPx + 6).toFixed(1)}
+                y="2.5"
+                fill="#EFE6D4"
+                fontFamily="'JetBrains Mono', ui-monospace, monospace"
+                fontSize="8"
+                fontWeight="700"
+                letterSpacing="1"
+              >
+                500M
+              </text>
+            </g>
+          </>
         )}
 
         {/* Sector callout labels (tactical view) */}
@@ -463,13 +584,13 @@ export function TrackBlueprintSvg({
             </g>
           ))}
 
-        {/* Live rival markers */}
-        {racers
-          ?.filter((r) => !r.isPlayer)
-          .map((r) => {
-            const p = data.toSvg(r.x, r.z);
+        {/* Live rival markers (smart label decluttering prevents stacked overlapping text on starting grid!) */}
+        {(() => {
+          const rivals = (racers ?? []).filter((r) => !r.isPlayer).map((r) => ({ ...r, p: data.toSvg(r.x, r.z) }));
+          return rivals.map((r, idx) => {
+            const tooClose = rivals.some((other, oi) => oi < idx && Math.hypot(other.p.sx - r.p.sx, other.p.sy - r.p.sy) < 18);
             return (
-              <g key={r.id} transform={`translate(${p.sx.toFixed(1)}, ${p.sy.toFixed(1)})`}>
+              <g key={r.id} transform={`translate(${r.p.sx.toFixed(1)}, ${r.p.sy.toFixed(1)})`}>
                 <circle r={variant === 'tactical' ? '7.5' : '5'} fill="#0D0A08" fillOpacity="0.82" />
                 <circle
                   r={variant === 'tactical' ? '5' : '3.4'}
@@ -478,22 +599,26 @@ export function TrackBlueprintSvg({
                   strokeWidth="1"
                   strokeOpacity="0.8"
                 />
-                {variant === 'tactical' && r.name && (
+                {variant === 'tactical' && r.name && !tooClose && (
                   <text
                     x="10"
                     y="3"
                     fill="#EFE6D4"
-                    fillOpacity="0.82"
+                    fillOpacity="0.85"
                     fontFamily="'JetBrains Mono', ui-monospace, monospace"
-                    fontSize="8.5"
+                    fontSize="8.2"
                     fontWeight="600"
+                    stroke="#0D0A08"
+                    strokeWidth="2.5"
+                    paintOrder="stroke fill"
                   >
                     {r.name.replace('THE ', '')}
                   </text>
                 )}
               </g>
             );
-          })}
+          });
+        })()}
 
         {/* Live player marker with radar halo */}
         {racers

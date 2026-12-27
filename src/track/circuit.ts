@@ -818,6 +818,7 @@ export class CraterCircuit {
   public readonly basaltPockets: ReadonlyArray<[number, number, number]>;
   public readonly terrainCenterX: number;
   public readonly terrainCenterZ: number;
+  public readonly worldPlayableRadius: number;
 
   constructor(sampleCount = 480, mapId: MapId = 'crater_circuit') {
     this.mapId = mapId;
@@ -963,6 +964,8 @@ export class CraterCircuit {
     this.bounds = { minX, maxX, minZ, maxZ };
     this.terrainCenterX = (minX + maxX) * 0.5;
     this.terrainCenterZ = (minZ + maxZ) * 0.5;
+    const mapSpan = Math.max(maxX - minX, maxZ - minZ);
+    this.worldPlayableRadius = Math.max(1520, mapSpan * 1.12);
 
     // Build 8 ordered checkpoints evenly spaced by arc length
     this.checkpoints = [];
@@ -1124,7 +1127,8 @@ export class CraterCircuit {
 
     const absLat = Math.abs(lateral);
     const offTrack = absLat > halfWidth;
-    const extraMargin = smp.section === 'bone_pass' ? 3.5 : 10.0;
+    // Closed-circuit solid barrier clamp sits tightly against the concrete Jersey walls (zero open-world escape!)
+    const extraMargin = smp.section === 'bone_pass' ? 2.1 : 2.35;
     const hardWallClamp = halfWidth + extraMargin;
 
     // Ground height combines banked road surface + crater rim rise outside the track + jump canyon gap
@@ -1176,7 +1180,9 @@ export class CraterCircuit {
     const q = this.querySurface(x, z);
     const roadDist = Math.abs(q.lateralOffset);
     const trackEdge = this.samples[q.sampleIndex].halfWidth;
-    const bedY = q.groundY - 0.35;
+    // Depress underlying heightmap bed safely below the sculpted road ribbon so coarse terrain triangles
+    // can never poke upward through the starting grid, banking, or car wheels!
+    const bedY = q.groundY - 0.95;
 
     // Multi-octave fBm heightmap displacement + ridged lunar ridges
     const macroFbm = fbm2(x * 0.0042 + 11.3, z * 0.0042 - 7.1) * 16.5;
@@ -1253,9 +1259,33 @@ export class CraterCircuit {
     // Suppress basalt slightly beneath fresh pale ejecta aprons
     basalt = Math.max(0, Math.min(1, basalt - ejecta * 0.42));
 
-    // Subtle outer foothills transitioning smoothly into the dedicated 360° distant mountain ring
+    // Subtle outer foothills transitioning smoothly into colossal climbable alpine ridges & natural amphitheater walls!
     const loopDist = Math.hypot(x - this.terrainCenterX, z - this.terrainCenterZ);
-    const outerLift = loopDist > 700 ? Math.pow((loopDist - 700) / 340, 1.45) * 42 : 0;
+    let outerLift = 0;
+    if (loopDist > 640) {
+      const u = (loopDist - 640) / 960; // 0..1 across vast climbable mountain foothills!
+      const uClamped = Math.min(1.65, u);
+      const ang = Math.atan2(z - this.terrainCenterZ, x - this.terrainCenterX);
+      const ridgeSculpt =
+        0.55 +
+        0.45 * ridged2(x * 0.0028 + 3.1, z * 0.0028 - 5.4) +
+        0.22 * Math.sin(ang * 7.0 + 0.8) +
+        0.14 * Math.cos(ang * 13.0 - 1.4);
+      // Climbable rolling foothills (640m..1250m) ramping dramatically into towering alpine massif wall (>1250m)
+      outerLift = Math.pow(uClamped, 1.48) * 112 * ridgeSculpt;
+      if (loopDist > 1280) {
+        const wallU = Math.min(1.2, (loopDist - 1280) / 480);
+        outerLift += wallU * wallU * 145 * (0.7 + 0.5 * ridged2(x * 0.0052, z * 0.0052));
+      }
+      // Dramatic mountain massif relief in the outer off-road basin (still climbable!)
+      outerLift += Math.max(0, ridged2(x * 0.0038 - 6.2, z * 0.0038 + 4.3) - 0.32) * Math.min(1, u) * 58;
+    }
+
+    // Mid-basin rolling off-road hills & crater dunes (outside road blend corridor)
+    const midRidgeBoost =
+      loopDist > 340 && loopDist <= 1280
+        ? Math.max(0, ridged2(x * 0.0062 + 1.9, z * 0.0062 - 2.3) - 0.42) * 26
+        : 0;
 
     if (roadDist <= trackEdge + 4) {
       return { height: bedY, basalt: basalt * 0.35, ejecta: ejecta * 0.35, rimFactor: 0, roadDist, trackEdge };
@@ -1271,7 +1301,8 @@ export class CraterCircuit {
         ? Math.sin(((roadDist - trackEdge) / 46) * Math.PI) * (20 + ridged2(x * 0.032, z * 0.032) * 14)
         : 0;
 
-    const ambientY = -2.6 + macroFbm + midFbm + microFbm + ridgeUndulation + craterDelta + outerLift + wallBoost;
+    const ambientY =
+      -2.6 + macroFbm + midFbm + microFbm + ridgeUndulation + craterDelta + outerLift + midRidgeBoost + wallBoost;
     return {
       height: bedY * (1 - smooth) + ambientY * smooth,
       basalt: basalt * (0.32 + 0.68 * smooth),
@@ -1288,6 +1319,18 @@ export class CraterCircuit {
    */
   public terrainHeightAt(x: number, z: number): number {
     return this.sampleTerrainBiome(x, z).height;
+  }
+
+  /**
+   * Fast central finite-difference 3D unit surface normal of terrainHeightAt(x, z)
+   * for real mountain off-roading alignment, slope gravity, and topographic hillshading.
+   */
+  public terrainNormalAt(x: number, z: number, eps = 1.8): Vec3 {
+    const hL = this.terrainHeightAt(x - eps, z);
+    const hR = this.terrainHeightAt(x + eps, z);
+    const hD = this.terrainHeightAt(x, z - eps);
+    const hU = this.terrainHeightAt(x, z + eps);
+    return normalize3({ x: hL - hR, y: 2 * eps, z: hD - hU });
   }
 }
 

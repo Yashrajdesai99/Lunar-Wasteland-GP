@@ -471,7 +471,7 @@ export class LunarGameEngine {
     this.scene = new THREE.Scene();
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.35, 3800);
+    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.35, 6800);
 
     // Authentic Lunar Space PMREM Environment: pitch-black zenith space, blazing small Apollo
     // sun disc, luminous sapphire-blue Earthshine fill, and dim warm-ash regolith ground bounce
@@ -561,6 +561,9 @@ export class LunarGameEngine {
     await this.yieldBootFrame();
     if (this.destroyed) return;
     this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
+    this.playerPhysics.offRoadRoam = false;
+    this.playerPhysics.worldRadius = this.world.worldRadius;
+    this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
 
     // War rigs & pooled VFX
     this.emitBoot('BUILDING WAR RIGS & VFX', 66);
@@ -1354,6 +1357,9 @@ export class LunarGameEngine {
     this.world?.dispose();
     const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
     this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
+    this.playerPhysics.offRoadRoam = false;
+    this.playerPhysics.worldRadius = this.world.worldRadius;
+    this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
 
     // Sync CSM cascade lighting & re-patch new world materials
     if (this.csm) {
@@ -2783,14 +2789,12 @@ export class LunarGameEngine {
           op.clampToTrack();
         }
         const pSurf = this.circuit.querySurface(ps.pos.x, ps.pos.z, ps.sampleHint);
-        const pSafeWall = Math.max(2, pSurf.hardWallClamp - 0.25);
-        if (Math.abs(pSurf.lateralOffset) > pSafeWall) {
-          const sign = pSurf.lateralOffset > 0 ? 1 : -1;
-          const over = Math.abs(pSurf.lateralOffset) - pSafeWall;
-          ps.pos.x -= pSurf.right.x * sign * over;
-          ps.pos.z -= pSurf.right.z * sign * over;
-        }
-        ps.pos.y = Math.max(ps.pos.y, pSurf.groundY);
+        const roadDist = Math.abs(pSurf.lateralOffset);
+        const pFloor =
+          roadDist <= pSurf.halfWidth + 4.0
+            ? pSurf.groundY
+            : Math.max(pSurf.groundY * Math.max(0, 1 - (roadDist - (pSurf.halfWidth + 4.0)) / 10), this.circuit.terrainHeightAt(ps.pos.x, ps.pos.z) + 0.08);
+        ps.pos.y = Math.max(ps.pos.y, pFloor);
 
         const impactStrength = Math.max(4.5, Math.min(18, Math.abs(ps.speedMs - ost.speedMs) * 0.6 + 6.5));
         const isShunt = (ps.boosting && impactStrength > 7.2) || impactStrength > 10.5;
@@ -2865,6 +2869,18 @@ export class LunarGameEngine {
             Math.min(sa.position.y, sb.position.y)
           );
         }
+      }
+    }
+
+    // Bots vs solid world colliders (zero clipping into boulders, gantry legs, domes, spires, etc.)
+    const botHit = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
+    for (let i = 0; i < this.opponents.length; i++) {
+      const op = this.opponents[i];
+      if (!(op instanceof BotController)) continue;
+      const st = op.getState();
+      if (this.world.resolveSolidCollision(st.position.x, st.position.y, st.position.z, PHYSICS_CONSTANTS.carRadius, botHit)) {
+        op.nudgePosition(botHit.nx * botHit.push, botHit.nz * botHit.push);
+        op.applyImpact({ x: botHit.nx * 5.2, y: 0, z: botHit.nz * 5.2 }, 1.2);
       }
     }
   }
@@ -3424,7 +3440,8 @@ export class LunarGameEngine {
     this.camSmoothY += (this.camDesiredPos.y - this.camSmoothY) * kY;
     this.camera.position.x += (this.camDesiredPos.x - this.camera.position.x) * kXZ;
     this.camera.position.z += (this.camDesiredPos.z - this.camera.position.z) * kXZ;
-    this.camera.position.y = Math.max(camGround + 1.2, this.camSmoothY);
+    const actualCamGround = this.circuit.terrainHeightAt(this.camera.position.x, this.camera.position.z);
+    this.camera.position.y = Math.max(Math.max(camGround, actualCamGround) + 1.35, this.camSmoothY);
     this.camCurrentLook.lerp(this.camLookAt, 1 - Math.exp(-lookK * dt));
 
     // Decaying trauma^2 directional impact shake + ultra-silky speed/boost vibration

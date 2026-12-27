@@ -46,8 +46,28 @@ export interface PlayerCarState {
  * - Simulation gravity 5.5 m/s² -> ~2.0s airtime over The Jump
  * - Off-track regolith adds drag and kicks up heavy dust
  */
+export interface SolidCollisionOut {
+  hit: boolean;
+  nx: number;
+  nz: number;
+  push: number;
+  kind: string;
+}
+
+export type SolidColliderResolver = (
+  x: number,
+  y: number,
+  z: number,
+  radius: number,
+  out: SolidCollisionOut
+) => boolean;
+
 export class PlayerVehiclePhysics {
   public readonly state: PlayerCarState;
+  public offRoadRoam = false;
+  public worldRadius = 1520;
+  public solidResolver: SolidColliderResolver | null = null;
+  private readonly solidHit: SolidCollisionOut = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
   private circuit: CraterCircuit;
   private stuckTimer = 0;
   private gapStuckTimer = 0;
@@ -195,6 +215,44 @@ export class PlayerVehiclePhysics {
     this.state.suspensionVel += Math.min(2.2, Math.abs(impulse.y) * 0.25 + 0.8);
   }
 
+  private sampleGroundY(x: number, z: number, surface: ReturnType<CraterCircuit['querySurface']>): number {
+    if (!this.offRoadRoam) return surface.groundY;
+    const roadDist = Math.abs(surface.lateralOffset);
+    if (roadDist <= surface.halfWidth + 4.0) return surface.groundY;
+    const t = Math.min(1, (roadDist - (surface.halfWidth + 4.0)) / 10.0);
+    const smooth = t * t * (3 - 2 * t);
+    // Offset slightly (+0.08m) so tires ride cleanly atop the rendered regolith terrain mesh!
+    const terrY = this.circuit.terrainHeightAt(x, z) + 0.08;
+    return surface.groundY * (1 - smooth) + terrY * smooth;
+  }
+
+  private sampleSurfaceSlope(
+    x: number,
+    z: number,
+    fwdX: number,
+    fwdZ: number,
+    rightX: number,
+    rightZ: number,
+    surface: ReturnType<CraterCircuit['querySurface']>
+  ): { slopePitch: number; slopeRoll: number; normalY: number; nx: number; nz: number } {
+    if (!this.offRoadRoam || !surface.offTrack) {
+      const roadPitch = Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
+      return { slopePitch: roadPitch, slopeRoll: surface.right.y, normalY: surface.surfaceNormal.y, nx: surface.surfaceNormal.x, nz: surface.surfaceNormal.z };
+    }
+    const n = this.circuit.terrainNormalAt(x, z, 2.2);
+    // Upward tilt along car forward axis: climbing uphill -> positive slopePitch
+    const fwdClimb = -(fwdX * n.x + fwdZ * n.z);
+    // Roll tilt along car right axis: ground tilted up on left -> positive roll
+    const rightTilt = -(rightX * n.x + rightZ * n.z);
+    return {
+      slopePitch: Math.atan2(fwdClimb, Math.max(0.22, n.y)),
+      slopeRoll: Math.atan2(rightTilt, Math.max(0.22, n.y)),
+      normalY: n.y,
+      nx: n.x,
+      nz: n.z,
+    };
+  }
+
   public step(rawDt: number, input: InputState, racingActive: boolean, isDrafting = false): void {
     const dt = Math.min(0.05, Math.max(0.001, Number.isFinite(rawDt) ? rawDt : PHYSICS_CONSTANTS.fixedDt));
     const s = this.state;
@@ -220,14 +278,15 @@ export class PlayerVehiclePhysics {
     if (s.miniTurboTimer > 0) s.miniTurboTimer = Math.max(0, s.miniTurboTimer - dt);
 
     const surfacePre = this.circuit.querySurface(s.pos.x, s.pos.z, s.sampleHint);
+    const groundPreY = this.sampleGroundY(s.pos.x, s.pos.z, surfacePre);
     s.sampleHint = surfacePre.sampleIndex;
     s.s = surfacePre.s;
     s.offTrack = surfacePre.offTrack;
     s.bankRoll = surfacePre.right.y;
 
     if (!racingActive) {
-      s.pos.y = surfacePre.groundY;
-      s.groundY = surfacePre.groundY;
+      s.pos.y = groundPreY;
+      s.groundY = groundPreY;
       s.pitch = Math.atan2(surfacePre.tangent.y, Math.hypot(surfacePre.tangent.x, surfacePre.tangent.z));
       s.roll = s.bankRoll;
       s.boosting = false;
@@ -271,10 +330,12 @@ export class PlayerVehiclePhysics {
       s.boost = Math.min(100, s.boost + 12 * dt);
     }
 
-    // Speed caps (slipstream drafting & mini-turbo slingshot push past base speed!)
+    // Speed caps (slipstream drafting, mini-turbo slingshot, and off-road trophy-truck mountain pace!)
     const draftBonus = s.drafting ? 6.5 : 0;
     const maxFwd = s.offTrack
-      ? (s.boosting ? 44 : PHYSICS_CONSTANTS.offTrackMaxSpeed)
+      ? this.offRoadRoam
+        ? (s.boosting ? 50 : Math.max(PHYSICS_CONSTANTS.offTrackMaxSpeed, 38))
+        : (s.boosting ? 44 : PHYSICS_CONSTANTS.offTrackMaxSpeed)
       : (s.boosting ? PHYSICS_CONSTANTS.boostTopSpeed + (s.miniTurboTimer > 0 ? 3.5 : 0) : PHYSICS_CONSTANTS.baseTopSpeed + draftBonus);
 
     // Steering angular rate: smooth low-speed ramp + planted high-speed stability curve
@@ -368,13 +429,41 @@ export class PlayerVehiclePhysics {
         }
       }
 
-      // Subtle slope-aligned lunar gravity weight on uphill climbs & downhill drops
-      const slopePull = -surfacePre.tangent.y * PHYSICS_CONSTANTS.gravity * 0.52;
-      const alongSign = Math.sign(nFwdX * surfacePre.tangent.x + nFwdZ * surfacePre.tangent.z || 1);
+      // True 3D terrain slope physics (uphill crawl torque, downhill gravity surge, off-camber mountain pull!)
+      const slopePre = this.sampleSurfaceSlope(s.pos.x, s.pos.z, nFwdX, nFwdZ, nRightX, nRightZ, surfacePre);
+      if (this.offRoadRoam && s.offTrack) {
+        // Real gravity pull along heading & lateral mountain camber
+        const slopeAccel = -Math.sin(slopePre.slopePitch) * PHYSICS_CONSTANTS.gravity * 1.18;
+        const camberPull = Math.sin(slopePre.slopeRoll) * PHYSICS_CONSTANTS.gravity * 0.44;
+        // Trophy-truck low-end hill-climb torque so cars conquer mountains instead of stalling out
+        const climbAssist =
+          input.throttle > 0.2 && slopePre.slopePitch > 0.10 && slopePre.normalY >= 0.56
+            ? Math.min(18.0, slopePre.slopePitch * 22.0) * input.throttle
+            : 0;
+        accel += slopeAccel + climbAssist;
+        latVel += camberPull * dt;
+        // Extreme vertical cliff faces (>56°) gently push the vehicle downslope instead of scaling straight up
+        if (slopePre.normalY < 0.56) {
+          s.vel.x += slopePre.nx * 14.0 * dt;
+          s.vel.z += slopePre.nz * 14.0 * dt;
+          if (slopePre.slopePitch > 0.5) fwdVel *= Math.exp(-3.5 * dt);
+        }
+      } else {
+        // Subtle slope-aligned lunar gravity weight on uphill climbs & downhill drops
+        const slopePull = -surfacePre.tangent.y * PHYSICS_CONSTANTS.gravity * 0.52;
+        const alongSign = Math.sign(nFwdX * surfacePre.tangent.x + nFwdZ * surfacePre.tangent.z || 1);
+        accel += slopePull * alongSign;
+      }
 
       // Natural aerodynamic & regolith rolling drag (less scrub during clean drift!)
-      const drag = s.offTrack ? 1.85 : isHandbrake ? 0.34 : s.drifting ? 0.24 : 0.2;
-      fwdVel += (accel + slopePull * alongSign - fwdVel * drag) * dt;
+      const drag = s.offTrack
+        ? (this.offRoadRoam ? 0.92 : 1.85)
+        : isHandbrake
+          ? 0.34
+          : s.drifting
+            ? 0.24
+            : 0.2;
+      fwdVel += (accel - fwdVel * drag) * dt;
       fwdVel = Math.max(-PHYSICS_CONSTANTS.reverseMaxSpeed, Math.min(maxFwd, fwdVel));
 
       // Smoothed lateral grip transition eliminates abrupt snap on drift exit
@@ -424,41 +513,106 @@ export class PlayerVehiclePhysics {
     // Re-query surface after moving
     const surface = this.circuit.querySurface(s.pos.x, s.pos.z, s.sampleHint);
     s.sampleHint = surface.sampleIndex;
-    s.groundY = surface.groundY;
     s.offTrack = surface.offTrack;
     s.s = surface.s;
 
-    // Zero-loophole canyon wall containment with smooth tangential barrier slide (never pins car dead!)
+    // Resolve against 100% solid world colliders (domes, towers, cranes, rocks, spires, gantry/arch legs!)
+    if (this.solidResolver) {
+      for (let iter = 0; iter < 2; iter++) {
+        if (!this.solidResolver(s.pos.x, s.pos.y, s.pos.z, PHYSICS_CONSTANTS.carRadius, this.solidHit)) break;
+        s.pos.x += this.solidHit.nx * this.solidHit.push;
+        s.pos.z += this.solidHit.nz * this.solidHit.push;
+        const vn = s.vel.x * this.solidHit.nx + s.vel.z * this.solidHit.nz;
+        if (vn < 0) {
+          const hitSpeed = -vn;
+          const restitution = this.solidHit.kind === 'rock' || this.solidHit.kind === 'spire' ? 0.30 : 0.22;
+          s.vel.x -= this.solidHit.nx * vn * (1 + restitution);
+          s.vel.z -= this.solidHit.nz * vn * (1 + restitution);
+          // Tangential friction scrub on hard impact while letting shallow glances slide smoothly
+          const tx = -this.solidHit.nz;
+          const tz = this.solidHit.nx;
+          const vt = s.vel.x * tx + s.vel.z * tz;
+          const scrub = hitSpeed > 14 ? 0.84 : 0.94;
+          s.vel.x = (s.vel.x - tx * vt) + tx * vt * scrub;
+          s.vel.z = (s.vel.z - tz * vt) + tz * vt * scrub;
+          s.wallScrape = Math.max(s.wallScrape, Math.min(1, hitSpeed / 10));
+          if (hitSpeed > 5.5) {
+            s.damagePoints = Math.min(100, s.damagePoints + hitSpeed * 0.55);
+            s.damageStage = Math.min(3, Math.floor(s.damagePoints / 28));
+          }
+        }
+      }
+    }
+
+    const groundNowY = this.sampleGroundY(s.pos.x, s.pos.z, surface);
+    s.groundY = groundNowY;
+
+    // Track barrier clamp (test / classic track mode) OR vast outer alpine amphitheater containment (free-roam mode!)
     const safeWallLimit = Math.max(2, surface.hardWallClamp - 0.25);
-    if (Math.abs(surface.lateralOffset) > safeWallLimit) {
-      const sign = surface.lateralOffset > 0 ? 1 : -1;
-      const overshoot = Math.abs(surface.lateralOffset) - safeWallLimit;
-      s.pos.x -= surface.right.x * sign * overshoot;
-      s.pos.z -= surface.right.z * sign * overshoot;
-      const intoWall = (s.vel.x * surface.right.x + s.vel.z * surface.right.z) * sign;
-      if (intoWall > 0) {
-        const isGlance = intoWall < 5.5;
-        s.vel.x -= surface.right.x * sign * intoWall * (isGlance ? 1.04 : 1.12);
-        s.vel.z -= surface.right.z * sign * intoWall * (isGlance ? 1.04 : 1.12);
-        // Guide velocity smoothly forward along track tangent so corner hits slide instead of wedging
-        const flatTanLen = Math.max(0.01, Math.hypot(surface.tangent.x, surface.tangent.z));
-        const tx = surface.tangent.x / flatTanLen;
-        const tz = surface.tangent.z / flatTanLen;
-        const tangentSpeed = Math.max(0, s.vel.x * tx + s.vel.z * tz);
-        const glideSpeed = Math.max(tangentSpeed * (isGlance ? 0.34 : 0.28), Math.min(10, intoWall * 0.45));
-        const retain = isGlance ? 0.94 : 0.88;
-        s.vel.x = s.vel.x * retain + tx * Math.min(12, glideSpeed);
-        s.vel.z = s.vel.z * retain + tz * Math.min(12, glideSpeed);
-        s.wallScrape = Math.min(1, intoWall / 12);
-        if (intoWall > 6) {
-          s.damagePoints = Math.min(100, s.damagePoints + intoWall * 0.45);
-          s.damageStage = Math.min(3, Math.floor(s.damagePoints / 28));
+    if (!this.offRoadRoam) {
+      if (Math.abs(surface.lateralOffset) > safeWallLimit) {
+        const sign = surface.lateralOffset > 0 ? 1 : -1;
+        const overshoot = Math.abs(surface.lateralOffset) - safeWallLimit;
+        s.pos.x -= surface.right.x * sign * overshoot;
+        s.pos.z -= surface.right.z * sign * overshoot;
+        const intoWall = (s.vel.x * surface.right.x + s.vel.z * surface.right.z) * sign;
+        if (intoWall > 0) {
+          const isGlance = intoWall < 5.5;
+          const speedBefore = Math.hypot(s.vel.x, s.vel.z);
+          s.vel.x -= surface.right.x * sign * intoWall * (isGlance ? 1.05 : 1.16);
+          s.vel.z -= surface.right.z * sign * intoWall * (isGlance ? 1.05 : 1.16);
+          // Energy-conserving tangential barrier slide (never accelerates car past pre-impact speed!)
+          const flatTanLen = Math.max(0.01, Math.hypot(surface.tangent.x, surface.tangent.z));
+          const tx = surface.tangent.x / flatTanLen;
+          const tz = surface.tangent.z / flatTanLen;
+          const retain = isGlance ? 0.94 : 0.88;
+          const maxSlide = Math.min(46, Math.max(8, speedBefore * retain));
+          const curTan = s.vel.x * tx + s.vel.z * tz;
+          if (curTan < -1.0) {
+            // Preserve reverse if reversing intentionally
+            s.vel.x *= retain;
+            s.vel.z *= retain;
+          } else {
+            const minGlide = intoWall >= 4.0 ? Math.min(8.5, Math.max(4.5, intoWall * 0.45)) : 0;
+            const clampedTan = Math.min(maxSlide, Math.max(curTan * retain, minGlide));
+            const outNorm = s.vel.x * surface.right.x + s.vel.z * surface.right.z;
+            s.vel.x = tx * clampedTan + surface.right.x * outNorm * 0.82;
+            s.vel.z = tz * clampedTan + surface.right.z * outNorm * 0.82;
+            // Subtle glance deflection steers nose slightly away from the barrier wall so car never wedges
+            const tanYaw = Math.atan2(-tx, -tz);
+            let dyaw = tanYaw - s.yaw;
+            while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+            while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+            s.yaw += dyaw * Math.min(0.24, intoWall * 0.012);
+          }
+          s.wallScrape = Math.min(1, intoWall / 12);
+          if (intoWall > 6) {
+            s.damagePoints = Math.min(100, s.damagePoints + intoWall * 0.45);
+            s.damageStage = Math.min(3, Math.floor(s.damagePoints / 28));
+          }
+        }
+      }
+    } else {
+      // Natural outer mountain ring world boundary so cars never leave the sculpted terrain!
+      const rx = s.pos.x - this.circuit.terrainCenterX;
+      const rz = s.pos.z - this.circuit.terrainCenterZ;
+      const rDist = Math.hypot(rx, rz);
+      if (rDist > this.worldRadius) {
+        const nx = -rx / rDist;
+        const nz = -rz / rDist;
+        s.pos.x = this.circuit.terrainCenterX - nx * this.worldRadius;
+        s.pos.z = this.circuit.terrainCenterZ - nz * this.worldRadius;
+        const vn = s.vel.x * nx + s.vel.z * nz;
+        if (vn < 0) {
+          s.vel.x -= nx * vn * 1.18;
+          s.vel.z -= nz * vn * 1.18;
+          s.wallScrape = Math.max(s.wallScrape, Math.min(1, -vn / 12));
         }
       }
     }
 
     // Zero-hole trench trap escape: never trap or swallow a car dropped short inside The Jump gap!
-    if (surface.isGap && s.pos.y <= surface.groundY + 1.2) {
+    if (surface.isGap && (!this.offRoadRoam || !surface.offTrack) && s.pos.y <= s.groundY + 1.2) {
       this.gapStuckTimer += dt;
       if (this.gapStuckTimer > 0.32 || Math.hypot(s.vel.x, s.vel.z) < 12) {
         const flatTanLen = Math.max(0.01, Math.hypot(surface.tangent.x, surface.tangent.z));
@@ -479,9 +633,10 @@ export class PlayerVehiclePhysics {
       this.gapStuckTimer = 0;
     }
 
-    // Ground contact & low-gravity Jump launch / slam landing (strict anti-tunnel floor clamp!)
+    // Ground contact & low-gravity Jump / mountain crest launch / slam landing (strict anti-tunnel floor clamp!)
     const wasAirborne = s.airborne;
-    if (s.pos.y <= surface.groundY + 0.05) {
+    const slopeNow = this.sampleSurfaceSlope(s.pos.x, s.pos.z, nFwdX, nFwdZ, nRightX, nRightZ, surface);
+    if (s.pos.y <= s.groundY + 0.05) {
       if (wasAirborne && s.airTime > 0.32 && s.vel.y < -2.6) {
         s.landedImpact = Math.min(1.6, Math.abs(s.vel.y) / 9.2);
         s.suspensionVel += Math.min(6.4, Math.abs(s.vel.y) * 0.52);
@@ -494,11 +649,17 @@ export class PlayerVehiclePhysics {
           s.boost = Math.min(100, s.boost + 22);
         }
       }
-      s.pos.y = surface.groundY;
-      const flatTanLen = Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z));
-      const slopeRatio = surface.tangent.y / flatTanLen;
-      const alongSpeed = s.vel.x * surface.tangent.x + s.vel.z * surface.tangent.z;
-      const slopeVy = alongSpeed * slopeRatio;
+      s.pos.y = s.groundY;
+      let slopeVy = 0;
+      if (this.offRoadRoam && s.offTrack) {
+        // Real 3D terrain slope launch velocity so cresting mountain ridges catches real low-G air!
+        slopeVy = Math.tan(Math.max(-0.85, Math.min(0.85, slopeNow.slopePitch))) * Math.max(0, fwdVel);
+      } else {
+        const flatTanLen = Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z));
+        const slopeRatio = surface.tangent.y / flatTanLen;
+        const alongSpeed = s.vel.x * surface.tangent.x + s.vel.z * surface.tangent.z;
+        slopeVy = alongSpeed * slopeRatio;
+      }
       if (surface.isGap && s.vel.y > 0) {
         s.airborne = true;
       } else {
@@ -506,7 +667,7 @@ export class PlayerVehiclePhysics {
         s.airborne = false;
         s.airTime = 0;
       }
-    } else if (s.pos.y > surface.groundY + 0.85) {
+    } else if (s.pos.y > s.groundY + 0.85) {
       s.airborne = true;
       s.airTime += dt;
     }
@@ -520,8 +681,8 @@ export class PlayerVehiclePhysics {
 
     // Automatic anti-stuck watchdog: if actively pushing throttle/brake while pinned dead against a wall
     const tryingToMove = input.throttle > 0.35 || input.brake > 0.35;
-    const pinnedAtWall = Math.abs(surface.lateralOffset) >= safeWallLimit - 1.1;
-    if (tryingToMove && Math.hypot(s.vel.x, s.vel.z) < 2.2 && (pinnedAtWall || s.pos.y < surface.groundY - 0.15)) {
+    const pinnedAtWall = !this.offRoadRoam && Math.abs(surface.lateralOffset) >= safeWallLimit - 1.1;
+    if (tryingToMove && Math.hypot(s.vel.x, s.vel.z) < 2.2 && (pinnedAtWall || s.pos.y < s.groundY - 0.15)) {
       this.stuckTimer += dt;
       if (this.stuckTimer > 1.05) {
         const pullSign = surface.lateralOffset >= 0 ? -1 : 1;
@@ -586,10 +747,16 @@ export class PlayerVehiclePhysics {
       s.gearNum = 5;
     }
 
-    // Smooth visual chassis pitch & corner body roll (steering + lateral drift slip lean!)
+    // Smooth visual chassis pitch & corner body roll aligned directly to real 3D terrain slope when off-road!
+    const baseSlopePitch = this.offRoadRoam && s.offTrack
+      ? Math.max(-0.62, Math.min(0.62, slopeNow.slopePitch))
+      : Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
+    const baseSlopeRoll = this.offRoadRoam && s.offTrack
+      ? Math.max(-0.56, Math.min(0.56, slopeNow.slopeRoll))
+      : surface.right.y;
     const targetPitch = s.airborne
-      ? Math.max(-0.22, Math.min(0.26, s.vel.y * 0.032))
-      : Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z))) +
+      ? Math.max(-0.28, Math.min(0.32, s.vel.y * 0.032))
+      : baseSlopePitch +
         (s.boosting ? 0.068 : input.throttle * 0.022) -
         input.brake * 0.052;
     const rollSpeedScale = Math.min(1.25, s.speedMs / 28);
@@ -598,15 +765,16 @@ export class PlayerVehiclePhysics {
       -0.18,
       Math.min(0.18, -this.steerSmoothed * 0.135 * rollSpeedScale + slipLean)
     );
-    const targetRoll = s.airborne ? -this.steerSmoothed * 0.045 : surface.right.y + cornerRoll;
+    const targetRoll = s.airborne ? -this.steerSmoothed * 0.045 : baseSlopeRoll + cornerRoll;
 
     const damp = 1 - Math.exp(-11.5 * dt);
     s.pitch += (targetPitch - s.pitch) * damp;
     s.roll += (targetRoll - s.roll) * damp;
 
-    // Wrong-way check
+    // Wrong-way check (stay quiet when intentionally exploring far off-road on mountains!)
     const dot = nFwdX * surface.tangent.x + nFwdZ * surface.tangent.z;
-    s.wrongWay = s.speedMs > 3.0 && dot < -0.35;
+    const exploringMountains = this.offRoadRoam && Math.abs(surface.lateralOffset) > surface.halfWidth + 28;
+    s.wrongWay = !exploringMountains && s.speedMs > 3.0 && dot < -0.35;
   }
 }
 
