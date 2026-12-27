@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { LunarGameEngine } from './engine/gameEngine';
+import type { TransitionStatus } from './engine/transitionPipeline';
 import { loadSettings, saveSettings } from './game/storage';
 import {
   type BootProgress,
@@ -91,6 +92,13 @@ export default function App() {
     progress: number;
     error: string | null;
   }>({ loading: false, progress: 0, error: null });
+  const [transition, setTransition] = useState<TransitionStatus>({
+    active: false,
+    kind: 'boot',
+    label: '',
+    pct: 0,
+    error: null,
+  });
   const [boot, setBoot] = useState<BootProgress>({
     stage: 'INITIALIZING SYSTEMS',
     pct: 0,
@@ -125,6 +133,9 @@ export default function App() {
       },
       onVehicleStatus: (status) => {
         setVehicleStatus(status);
+      },
+      onTransitionStatus: (status) => {
+        setTransition(status);
       },
       onBootProgress: (progress) => {
         setBoot(progress);
@@ -326,6 +337,43 @@ export default function App() {
       )}
 
       {showLoading && !bootError && <LoadingScreen progress={boot} />}
+
+      {!showLoading && !bootError && (transition.active || transition.error) && (
+        <div
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-40 w-[min(92vw,340px)] pointer-events-none"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="border border-[#C75B21]/80 bg-[#0D0A08]/92 px-3 py-2 shadow-lg pointer-events-auto">
+            <div className="flex items-center justify-between gap-2 text-[10px] font-mono tracking-[0.18em] text-[#EFE6D4] uppercase">
+              <span className={transition.error ? 'text-[#FF7A45]' : ''}>
+                {transition.error ? `FAILED · ${transition.label}` : transition.label}
+              </span>
+              {transition.error ? (
+                <button
+                  type="button"
+                  onClick={() => setTransition((prev) => ({ ...prev, error: null }))}
+                  className="text-[#C75B21] hover:text-[#EFE6D4] font-bold"
+                >
+                  DISMISS
+                </button>
+              ) : (
+                <span className="tabular-nums text-[#F2C200]">{transition.pct}%</span>
+              )}
+            </div>
+            {transition.error ? (
+              <p className="mt-1 text-[11px] font-mono text-[#EFE6D4]/80">{transition.error}</p>
+            ) : (
+              <div className="mt-1.5 h-1 w-full bg-[#EFE6D4]/15 overflow-hidden">
+                <div
+                  className="h-full bg-[#C75B21] transition-[width] duration-100"
+                  style={{ width: `${Math.max(4, transition.pct)}%` }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {phase === 'title' && boot.done && !bootError && (
         <TitleOverlay

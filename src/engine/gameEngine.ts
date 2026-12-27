@@ -62,6 +62,22 @@ import {
   type CompressedAssetPipeline,
 } from '../visuals/assetPipeline';
 import { buildLunarWorld, type WorldHandles } from '../visuals/worldBuilder';
+import {
+  clearGeometryBufferCache,
+  generateLunarTerrainBuffersAsync,
+  generateMdxFloorBuffersAsync,
+} from '../visuals/geometryWorkerPool';
+import {
+  TransitionController,
+  collectRenderableMeshes,
+  compileObjectsAsyncChunked,
+  disposeInSlices,
+  initTexturesGradually,
+  throwIfAborted,
+  yieldToMainThread,
+  type TransitionKind,
+  type TransitionStatus,
+} from './transitionPipeline';
 import { createAdaptiveRenderer, type RendererHandle } from './rendererFactory';
 
 export interface GameEngineCallbacks {
@@ -70,6 +86,7 @@ export interface GameEngineCallbacks {
   onResults: (results: RaceResultsSnapshot) => void;
   onBestRecord: (raceTime: number | null, lapTime: number | null, mapId: MapId) => void;
   onVehicleStatus?: (status: { loading: boolean; progress: number; error: string | null }) => void;
+  onTransitionStatus?: (status: TransitionStatus) => void;
   onBootProgress?: (p: BootProgress) => void;
   onResolvedQuality?: (tier: QualityTier, graphics: GraphicsSettings) => void;
   onContextLoss?: (lost: boolean) => void;
@@ -201,15 +218,19 @@ export class LunarGameEngine {
   private hemiLight: THREE.HemisphereLight | null = null;
   private earthRimLight: THREE.DirectionalLight | null = null;
   private envTarget: THREE.WebGLCubeRenderTarget | null = null;
+  private readonly envCache = new Map<string, THREE.WebGLCubeRenderTarget>();
   private showroomKey: THREE.SpotLight | null = null;
   private showroomRim: THREE.PointLight | null = null;
   private showroomCoolFill: THREE.PointLight | null = null;
   private showroomAccent: THREE.PointLight | null = null;
+  private gantryLights: THREE.PointLight[] = [];
   private showroomFade = 0;
   private paintSwapPulse = 0;
   private readonly paintPulseColor = new THREE.Color(0xf2c200);
   private csm: CSM | null = null;
   private readonly csmPatchedMats = new WeakSet<THREE.Material>();
+  private warmedMatsRt = new WeakSet<THREE.Material>();
+  private warmedMatsDirect = new WeakSet<THREE.Material>();
   private readonly sunOffset = new THREE.Vector3(210, 50, -145);
 
   private playerCar!: WarCarRig;
@@ -267,6 +288,23 @@ export class LunarGameEngine {
   private benchDrawCalls = 0;
   private benchTriangles = 0;
   private benchWorkMs = 0;
+  private benchLastTimings: Record<string, number> = {};
+  private benchVehicleLoading = false;
+  private benchVehicleError: string | null = null;
+  private readonly transition: TransitionController;
+  private activeTransitionKind: TransitionKind | null = null;
+  private lastTransitionStatus: TransitionStatus = {
+    active: false,
+    kind: 'boot',
+    label: '',
+    pct: 0,
+    error: null,
+  };
+  private idlePreloadTimer: number | null = null;
+  private idlePreloadAbort: AbortController | null = null;
+  private idlePreloadCursor = 0;
+  private idlePreloadBytesUsed = 0;
+  private readonly idlePreloadBudgetBytes = 96 * 1024 * 1024;
   private reducedMotion = false;
   private motionMediaQuery: MediaQueryList | null = null;
   private onMotionPrefChangeBound: ((e: MediaQueryListEvent) => void) | null = null;
@@ -401,6 +439,11 @@ export class LunarGameEngine {
   constructor(container: HTMLElement, callbacks: GameEngineCallbacks) {
     this.container = container;
     this.callbacks = callbacks;
+    this.transition = new TransitionController((status) => {
+      this.lastTransitionStatus = status;
+      if (!status.active) this.activeTransitionKind = null;
+      this.callbacks.onTransitionStatus?.(status);
+    });
 
     this.onKeyDownBound = this.handleKeyDown.bind(this);
     this.onKeyUpBound = this.handleKeyUp.bind(this);
@@ -538,29 +581,39 @@ export class LunarGameEngine {
     this.earthRimLight = earthRim;
     this.scene.add(earthRim);
 
-    // Garage showcase key/rim rig (discrete GPUs only — keeps 0 dynamic Point/SpotLights on integrated GPUs
-    // so every PBR material compiles leaner and avoids race-start shader stalls!)
+    // Garage showcase key/rim rig (discrete GPUs only — permanently visible with intensity 0
+    // when inactive so NUM_POINT_LIGHTS/NUM_SPOT_LIGHTS never change and trigger shader recompiles!)
     if (!this.handle.isSoftwareGl && !this.handle.isIntegratedGpu) {
       this.showroomKey = new THREE.SpotLight(0xffd8ad, 0, 26, Math.PI / 4.8, 0.84, 1.7);
       this.showroomKey.castShadow = false;
-      this.showroomKey.visible = false;
+      this.showroomKey.visible = true;
       this.scene.add(this.showroomKey);
       this.scene.add(this.showroomKey.target);
 
       this.showroomRim = new THREE.PointLight(0xe66d2e, 0, 19, 1.9);
       this.showroomRim.castShadow = false;
-      this.showroomRim.visible = false;
+      this.showroomRim.visible = true;
       this.scene.add(this.showroomRim);
 
       this.showroomCoolFill = new THREE.PointLight(0x6ea6f0, 0, 22, 1.8);
       this.showroomCoolFill.castShadow = false;
-      this.showroomCoolFill.visible = false;
+      this.showroomCoolFill.visible = true;
       this.scene.add(this.showroomCoolFill);
 
       this.showroomAccent = new THREE.PointLight(0xf2c200, 0, 16, 1.95);
       this.showroomAccent.castShadow = false;
-      this.showroomAccent.visible = false;
+      this.showroomAccent.visible = true;
       this.scene.add(this.showroomAccent);
+
+      // Persistent finish-gantry fill lights (always visible so MDX <-> Lunar/Mars/Europa
+      // never changes NUM_POINT_LIGHTS and triggers PBR shader recompilations!)
+      for (let i = 0; i < 2; i++) {
+        const gl = new THREE.PointLight(0xff822c, 0, 52, 1.6);
+        gl.castShadow = false;
+        gl.visible = true;
+        this.scene.add(gl);
+        this.gantryLights.push(gl);
+      }
     }
 
     // KTX2Loader + MeshoptDecoder runtime pipeline (detects ASTC / BC7 / ETC2 / DXT)
@@ -594,7 +647,21 @@ export class LunarGameEngine {
     this.emitBoot('SCULPTING CRATER & TERRAIN', 48);
     await this.yieldBootFrame();
     if (this.destroyed) return;
-    this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
+    const isMdxBoot = this.circuit.config.environment === 'mdx';
+    const [bootLunarTerrain, bootMdxFloor] = isMdxBoot
+      ? [null, await generateMdxFloorBuffersAsync(this.mapId, useLightWorld)]
+      : [await generateLunarTerrainBuffersAsync(this.mapId, useLightWorld), null];
+    if (this.destroyed) return;
+    this.world = await buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld, {
+      precomputedTerrain: bootLunarTerrain,
+      precomputedMdxFloor: bootMdxFloor,
+      yieldToMain: yieldToMainThread,
+    });
+    if (this.destroyed) {
+      this.world.dispose();
+      return;
+    }
+    this.syncGantryLights(this.world.gantryLightAnchors);
     this.playerPhysics.offRoadRoam = false;
     this.playerPhysics.worldRadius = this.world.worldRadius;
     this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
@@ -621,7 +688,8 @@ export class LunarGameEngine {
 
     // Build Player War Car + 5 distinct OpponentController bots
     this.buildPlayerCar();
-    this.initOpponents();
+    await this.initOpponentsAsync();
+    if (this.destroyed) return;
     this.rivalInView.length = this.opponents.length;
     this.rivalInView.fill(true);
 
@@ -666,9 +734,12 @@ export class LunarGameEngine {
           cl.shadow.radius = cascadeRadii[k];
         }
         this.csm.updateFrustums();
-        // Mute redundant single directional light so CSM cascades are the sole crisp solar light
+        // Mute redundant single directional light by default; applyGraphicsSettings() sets its
+        // intensity to match any disabled CSM cascade lights so every preset matches HEAD lighting
+        // while keeping NUM_DIR_LIGHTS and NUM_DIR_LIGHT_SHADOWS constant (zero shader recompiles!)
         this.sunLight.intensity = 0;
         this.sunLight.castShadow = false;
+        this.sunLight.visible = true;
         this.registerObjectForCsm(this.scene);
       } catch {
         this.csm = null;
@@ -678,9 +749,8 @@ export class LunarGameEngine {
     // Place grid for initial title vista
     this.resetGridPositions();
 
-    // Cinematic post-processing pipeline: skip allocating heavy HalfFloat render targets
-    // & DepthTextures on boot when starting in SMOOTH (created lazily if enabled later).
-    if (this.graphicsNeedsPostPipeline()) {
+    // Create post-processing pipeline early on WebGL2 so Smooth -> Extreme never allocates RTs mid-frame
+    if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
       this.ensurePostPipeline();
     }
 
@@ -745,28 +815,38 @@ export class LunarGameEngine {
       this.emitHud();
     }
 
-    // Pre-compile GPU shaders asynchronously with a tight timeout so D3D11/ANGLE/SwiftShader never stalls at 94%
-    this.emitBoot('PRE-COMPILING GPU SHADERS', 94);
+    // Pre-upload textures gradually + pre-compile scene, race VFX & post passes offscreen before GRID READY
+    this.emitBoot('PREPARING GPU RESOURCES', 91);
     await this.yieldBootFrame();
     if (this.destroyed) return;
-    if (!this.handle.isSoftwareGl && this.handle.backend === 'webgl2') {
-      const r = this.handle.renderer as THREE.WebGLRenderer & {
-        compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<unknown>;
-      };
-      try {
-        if (typeof r.compileAsync === 'function') {
-          let compileTimer = 0;
-          await Promise.race([
-            r.compileAsync(this.scene, this.camera),
-            new Promise<void>((resolve) => {
-              compileTimer = window.setTimeout(resolve, 1500);
-            }),
-          ]).finally(() => {
-            if (compileTimer) window.clearTimeout(compileTimer);
-          });
+    this.applyGraphicsSettings();
+    if (!this.handle.isSoftwareGl && this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
+      const wr = this.handle.renderer;
+      await initTexturesGradually(wr, this.scene, {
+        budgetMs: 6,
+        onProgress: (done, total) => this.emitBoot('UPLOADING TEXTURES', 91 + (done / total) * 3),
+      });
+      if (this.destroyed) return;
+      this.emitBoot('PRE-COMPILING GPU SHADERS', 94);
+      await this.yieldBootFrame();
+      if (this.destroyed) return;
+      await this.warmSceneAndEffectsAsync(wr, undefined, (done, total) => {
+        this.emitBoot('PRE-COMPILING GPU SHADERS', 94 + (done / total) * 5);
+      });
+      if (this.destroyed) return;
+      if (this.postPipeline) {
+        await this.postPipeline.warmupAsync(wr);
+      }
+      if (this.destroyed) return;
+      // Prime shadow maps once offscreen so disabled cascades on SMOOTH still have valid sampler textures
+      if (this.csm) {
+        const prevShadowUpdate = wr.shadowMap.autoUpdate;
+        for (let i = 0; i < this.csm.lights.length; i++) {
+          this.csm.lights[i].shadow.autoUpdate = false;
+          this.csm.lights[i].shadow.needsUpdate = true;
         }
-      } catch {
-        // Ignore shader compile guard
+        wr.shadowMap.needsUpdate = true;
+        wr.shadowMap.autoUpdate = prevShadowUpdate;
       }
     }
     if (this.destroyed) return;
@@ -809,10 +889,12 @@ export class LunarGameEngine {
     window.addEventListener('resize', this.onResizeBound);
 
     this.applyQualityTier(this.activeQuality);
-    this.scheduleAsyncShaderPrewarm();
     this.installBenchHook();
     this.initialized = true;
     this.emitBoot('GRID READY', 100, true);
+    if (this.phase === 'title' || this.phase === 'select') {
+      this.scheduleIdlePreload();
+    }
 
     this.lastTimeMs = performance.now();
     this.loop();
@@ -848,16 +930,48 @@ export class LunarGameEngine {
           workMs: Number(engine.benchWorkMs.toFixed(2)),
           geometries: info?.memory.geometries ?? 0,
           textures: info?.memory.textures ?? 0,
+          programs: info?.programs?.length ?? 0,
           fps: Math.round(engine.currentFps),
           totalLength: engine.circuit.totalLength,
           streamFrac,
+          vehicleLoading: engine.benchVehicleLoading,
+          vehicleError: engine.benchVehicleError,
+          transitionActive: engine.lastTransitionStatus.active,
+          transitionKind: engine.lastTransitionStatus.kind,
+          transitionPct: engine.lastTransitionStatus.pct,
+          transitionError: engine.lastTransitionStatus.error,
+          timings: { ...engine.benchLastTimings },
         };
+      },
+      resetTimings: () => {
+        engine.benchLastTimings = {};
       },
       setQuality: (mode: GraphicsPresetMode) => engine.setQuality(mode),
       setMap: (mapId: MapId) => engine.setMap(mapId),
       setPaint: (paintId: PlayerPaintId) => engine.setPaint(paintId),
       setVehicle: (vehicleId: PlayerVehicleId) => engine.setVehicle(vehicleId),
       startRace: (skip = true) => engine.startRace(skip),
+      togglePause: () => engine.togglePause(),
+      setBoost: (on: boolean) => {
+        engine.touchInput.throttle = on ? 1 : 0;
+        engine.touchInput.boost = on;
+        if (on && engine.playerPhysics.state.boost < 50) {
+          engine.playerPhysics.state.boost = 100;
+        }
+      },
+      triggerCollision: () => {
+        const ps = engine.playerPhysics.state;
+        engine.audio.playImpactCrunch(1.1);
+        engine.particles.emitSparks(ps.pos.x, ps.pos.y + 0.7, ps.pos.z, 42, 0.7, 0.7, ps.groundY);
+        engine.impactFlash = 0.95;
+        engine.cameraTrauma = 0.55;
+      },
+      triggerLanding: () => {
+        const ps = engine.playerPhysics.state;
+        engine.audio.playLandingThud(1.3);
+        engine.particles.emitLandingExplosion(ps.pos.x, ps.pos.y, ps.pos.z, 34, 1.3);
+        engine.cameraTrauma = 0.45;
+      },
       setBenchPose: (sFrac: number, speedMs = 38) => {
         engine.benchPose = { sFrac: ((sFrac % 1) + 1) % 1, speedMs };
         engine.applyBenchPose();
@@ -915,6 +1029,15 @@ export class LunarGameEngine {
   }
 
   private buildLunarEnvironment(renderer: THREE.WebGLRenderer): void {
+    const worldEnv = this.circuit.config.environment;
+    const pal = this.circuit.config.palette;
+    const envKey = `${worldEnv}|${this.sunOffset.x.toFixed(1)},${this.sunOffset.y.toFixed(1)},${this.sunOffset.z.toFixed(1)}|${pal.earthRimHex}`;
+    const cached = this.envCache.get(envKey);
+    if (cached) {
+      this.envTarget = cached;
+      this.scene.environment = cached.texture;
+      return;
+    }
     const disposables: Array<{ dispose: () => void }> = [];
     const track = <T extends { dispose: () => void }>(item: T): T => {
       disposables.push(item);
@@ -1162,7 +1285,7 @@ export class LunarGameEngine {
 
       pmrem = new THREE.PMREMGenerator(renderer);
       const target = pmrem.fromScene(envScene, 0.02, 0.1, 100, { size: 256 });
-      this.envTarget?.dispose();
+      this.envCache.set(envKey, target);
       this.envTarget = target;
       this.scene.environment = target.texture;
       this.scene.environmentIntensity = 0.88;
@@ -1231,10 +1354,11 @@ export class LunarGameEngine {
     }
 
     const active = this.showroomFade > 0.004 || this.paintSwapPulse > 0.004;
-    key.visible = active;
-    rim.visible = active;
-    cool.visible = active;
-    accent.visible = this.paintSwapPulse > 0.004;
+    // Keep all showroom lights permanently visible so toggling Garage/Race/Swap never recompiles PBR shaders
+    key.visible = true;
+    rim.visible = true;
+    cool.visible = true;
+    accent.visible = true;
 
     if (!active) {
       key.intensity = 0;
@@ -1264,7 +1388,7 @@ export class LunarGameEngine {
     cool.position.set(ps.pos.x + Math.sin(coolAngle) * 7.9, ps.pos.y + 2.85, ps.pos.z + Math.cos(coolAngle) * 7.9);
     cool.intensity = 11 * f;
 
-    if (accent.visible) {
+    if (accent.intensity >= 0 && this.paintSwapPulse > 0.004) {
       const pSq = this.paintSwapPulse * this.paintSwapPulse;
       accent.color.copy(this.paintPulseColor);
       accent.position.set(
@@ -1275,6 +1399,19 @@ export class LunarGameEngine {
       accent.intensity = 20 * pSq;
     } else {
       accent.intensity = 0;
+    }
+  }
+
+  private syncGantryLights(anchors?: Array<{ x: number; y: number; z: number }>): void {
+    for (let i = 0; i < this.gantryLights.length; i++) {
+      const gl = this.gantryLights[i];
+      const a = anchors?.[i];
+      if (a) {
+        gl.position.set(a.x, a.y, a.z);
+        gl.intensity = 34;
+      } else {
+        gl.intensity = 0;
+      }
     }
   }
 
@@ -1393,9 +1530,11 @@ export class LunarGameEngine {
     }
   }
 
-  private initOpponents(): void {
+  private async initOpponentsAsync(): Promise<void> {
     const diff = DIFFICULTIES[this.difficultyId];
+    let sliceStart = performance.now();
     for (const profile of BOT_PROFILES) {
+      if (this.destroyed) return;
       const bot = new BotController(profile, this.circuit, diff);
       this.opponents.push(bot);
       const rig = buildWarCar({
@@ -1408,6 +1547,10 @@ export class LunarGameEngine {
       });
       this.opponentCars.set(bot.id, rig);
       this.scene.add(rig.root);
+      if (performance.now() - sliceStart >= 6) {
+        await yieldToMainThread();
+        sliceStart = performance.now();
+      }
     }
   }
 
@@ -1497,197 +1640,387 @@ export class LunarGameEngine {
 
   public setMap(mapId: MapId): void {
     const seq = ++this.mapSwapSeq;
-    if (this.mapId === mapId && this.initialized) return;
+    if (this.mapId === mapId && this.initialized && !this.transition.isActive) return;
     if (!this.initialized || !this.scene || !this.textures || !this.handle) {
       this.mapId = mapId;
       return;
     }
-    const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
-    if (mapId === 'mdx' && !getCachedMdxTextures(useLightWorld)) {
-      this.showToast('LOADING CANYON...');
-      void preloadMdxTexturesAsync(useLightWorld ? 2 : 6, useLightWorld)
-        .then(() => {
-          if (seq !== this.mapSwapSeq || this.destroyed) return;
-          this.applyMapSwap(mapId);
-        })
-        .catch(() => {
-          if (seq !== this.mapSwapSeq || this.destroyed) return;
-          this.applyMapSwap(mapId);
-        });
-      return;
-    }
-    this.applyMapSwap(mapId);
+    this.cancelIdlePreload();
+    this.activeTransitionKind = 'map';
+    const label = `LOADING ${mapId.replace(/_/g, ' ').toUpperCase()}`;
+    const handle = this.transition.begin('map', label);
+    void this.runMapTransitionAsync(mapId, seq, handle.seq, handle.signal, label);
   }
 
-  private applyMapSwap(mapId: MapId): void {
-    this.mapId = mapId;
-
-    this.circuit = new CraterCircuit(480, mapId);
-    const pal = this.circuit.config.palette;
-    this.sunOffset.set(
-      this.circuit.config.sunOffset.x,
-      this.circuit.config.sunOffset.y,
-      this.circuit.config.sunOffset.z
-    );
-
-    if (this.hemiLight) {
-      this.hemiLight.color.setHex(this.circuit.config.hemiSkyHex ?? 0x6496d8);
-      this.hemiLight.groundColor.setHex(this.circuit.config.hemiGroundHex ?? 0x16110e);
-      this.hemiLight.intensity = this.circuit.config.hemiIntensity ?? 0.24;
-    }
-    if (this.sunLight) {
-      this.sunLight.color.setHex(pal.sunColorHex);
-      if (!this.csm) {
-        this.sunLight.intensity = pal.sunIntensity;
-      }
-      this.sunLight.position.copy(this.sunOffset);
-    }
-    if (this.particles) {
-      this.particles.setTheme({
-        dustLitHex: pal.dustLitHex,
-        dustShadowHex: pal.dustShadowHex,
-        sunDir: this.sunOffset,
-      });
-    }
-    if (this.earthRimLight) {
-      this.earthRimLight.color.setHex(pal.earthRimHex);
-      this.earthRimLight.intensity = pal.earthRimIntensity;
-    }
-
-    // Dispose old map world & prune stale CSM material references so old world closures GC immediately
-    this.world?.dispose();
-    this.pruneCsmShaders();
+  private async runMapTransitionAsync(
+    mapId: MapId,
+    mapSeq: number,
+    trSeq: number,
+    signal: AbortSignal,
+    label: string
+  ): Promise<void> {
+    const t0 = this.benchMode ? performance.now() : 0;
     const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
-    this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
-    this.playerPhysics.offRoadRoam = false;
-    this.playerPhysics.worldRadius = this.world.worldRadius;
-    this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
-
-    // Sync CSM cascade lighting & re-patch new world materials
-    if (this.csm) {
-      const isMdx = this.circuit.config.environment === 'mdx';
-      this.csm.maxFar = isMdx ? 210 : 360;
-      const lightDir = this.sunOffset.clone().negate().normalize();
-      this.csm.lightDirection.copy(lightDir);
-      for (let i = 0; i < this.csm.lights.length; i++) {
-        this.csm.lights[i].color.setHex(pal.sunColorHex);
-        this.csm.lights[i].intensity = pal.sunIntensity;
-        if (isMdx && i >= 2) this.csm.lights[i].castShadow = false;
+    let nextWorld: WorldHandles | null = null;
+    try {
+      // 1. Textures (worker / IndexedDB cache)
+      if (mapId === 'mdx' && !getCachedMdxTextures(useLightWorld)) {
+        this.transition.progress(trSeq, 'map', label, 10);
+        await preloadMdxTexturesAsync(useLightWorld ? 2 : 6, useLightWorld);
       }
-      this.registerObjectForCsm(this.scene);
-      this.csm.updateFrustums();
-    }
+      throwIfAborted(signal);
+      if (mapSeq !== this.mapSwapSeq || this.destroyed) return;
 
-    // Rebuild PMREM environment map for updated sun angle & palette reflections
-    if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
-      this.buildLunarEnvironment(this.handle.renderer);
-    }
+      // 2. Heavy terrain / canyon floor geometry in Web Worker
+      this.transition.progress(trSeq, 'map', label, 28);
+      const nextCircuit = new CraterCircuit(480, mapId);
+      const isMdx = nextCircuit.config.environment === 'mdx';
+      const [preTerrain, preMdxFloor] = isMdx
+        ? [null, await generateMdxFloorBuffersAsync(mapId, useLightWorld, signal)]
+        : [await generateLunarTerrainBuffersAsync(mapId, useLightWorld, signal), null];
+      const tGeo = this.benchMode ? performance.now() : 0;
+      throwIfAborted(signal);
+      if (mapSeq !== this.mapSwapSeq || this.destroyed) return;
 
-    // Swap circuit inside physics & rebuild OpponentControllers reusing existing 3D rigs
-    this.playerPhysics.setCircuit(this.circuit);
-    const diff = DIFFICULTIES[this.difficultyId];
-    this.opponents.length = 0;
-    for (const profile of BOT_PROFILES) {
-      this.opponents.push(new BotController(profile, this.circuit, diff));
-    }
+      // 3. Build detached world hierarchy offscreen (old world remains visible & responsive!)
+      this.transition.progress(trSeq, 'map', label, 52);
+      await yieldToMainThread();
+      throwIfAborted(signal);
+      nextWorld = await buildLunarWorld(this.scene, nextCircuit, this.textures, useLightWorld, {
+        attachToScene: false,
+        precomputedTerrain: preTerrain,
+        precomputedMdxFloor: preMdxFloor,
+        yieldToMain: yieldToMainThread,
+        signal,
+      });
+      const tWorld = this.benchMode ? performance.now() : 0;
+      if (nextWorld.root) {
+        this.registerObjectForCsm(nextWorld.root);
+      }
 
-    this.resetGridPositions();
-    if (this.phase === 'title') {
-      this.snapTitleCamera();
+      // 4. Gradually upload textures + compile shaders against final scene lights/fog/shadows
+      const wr =
+        !this.handle.isSoftwareGl &&
+        this.handle.backend === 'webgl2' &&
+        this.handle.renderer instanceof THREE.WebGLRenderer
+          ? this.handle.renderer
+          : null;
+      if (wr && nextWorld.root) {
+        this.transition.progress(trSeq, 'map', label, 64);
+        await initTexturesGradually(wr, nextWorld.root, {
+          budgetMs: 6,
+          signal,
+          onProgress: (done, total) =>
+            this.transition.progress(trSeq, 'map', label, 64 + (done / total) * 16),
+        });
+        throwIfAborted(signal);
+        this.transition.progress(trSeq, 'map', label, 80);
+        const meshes = collectRenderableMeshes(nextWorld.root);
+        const activeRt = this.getActiveRenderTarget();
+        await compileObjectsAsyncChunked(wr, meshes, this.camera, this.scene, {
+          chunkSize: 3,
+          signal,
+          targetRenderTarget: activeRt,
+          skipMaterials: activeRt ? this.warmedMatsRt : this.warmedMatsDirect,
+          onProgress: (done, total) =>
+            this.transition.progress(trSeq, 'map', label, 80 + (done / total) * 16),
+        });
+      }
+      throwIfAborted(signal);
+      if (mapSeq !== this.mapSwapSeq || this.destroyed) {
+        nextWorld.dispose();
+        return;
+      }
+      const tCompile = this.benchMode ? performance.now() : 0;
+
+      // 5. Atomic swap (only once everything is uploaded & compiled!)
+      const oldWorld = this.world;
+      this.mapId = mapId;
+      this.circuit = nextCircuit;
+      const pal = this.circuit.config.palette;
+      this.sunOffset.set(
+        this.circuit.config.sunOffset.x,
+        this.circuit.config.sunOffset.y,
+        this.circuit.config.sunOffset.z
+      );
+      if (this.hemiLight) {
+        this.hemiLight.color.setHex(this.circuit.config.hemiSkyHex ?? 0x6496d8);
+        this.hemiLight.groundColor.setHex(this.circuit.config.hemiGroundHex ?? 0x16110e);
+        this.hemiLight.intensity = this.circuit.config.hemiIntensity ?? 0.24;
+      }
+      if (this.sunLight) {
+        this.sunLight.color.setHex(pal.sunColorHex);
+        if (!this.csm) this.sunLight.intensity = pal.sunIntensity;
+        this.sunLight.position.copy(this.sunOffset);
+      }
+      if (this.particles) {
+        this.particles.setTheme({
+          dustLitHex: pal.dustLitHex,
+          dustShadowHex: pal.dustShadowHex,
+          sunDir: this.sunOffset,
+        });
+      }
+      if (this.earthRimLight) {
+        this.earthRimLight.color.setHex(pal.earthRimHex);
+        this.earthRimLight.intensity = pal.earthRimIntensity;
+      }
+
+      if (oldWorld?.root) this.scene.remove(oldWorld.root);
+      if (nextWorld.root) this.scene.add(nextWorld.root);
+      if (nextWorld.backgroundHex !== undefined) {
+        this.scene.background = new THREE.Color(nextWorld.backgroundHex);
+      }
+      if (nextWorld.fog) {
+        if (this.scene.fog instanceof THREE.FogExp2) {
+          this.scene.fog.color.setHex(nextWorld.fog.hex);
+          this.scene.fog.density = nextWorld.fog.density;
+        } else {
+          this.scene.fog = new THREE.FogExp2(nextWorld.fog.hex, nextWorld.fog.density);
+        }
+      }
+      this.world = nextWorld;
+      this.syncGantryLights(nextWorld.gantryLightAnchors);
+      nextWorld = null;
+      this.playerPhysics.offRoadRoam = false;
+      this.playerPhysics.worldRadius = this.world.worldRadius;
+      this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
+
+      if (this.csm) {
+        this.csm.maxFar = isMdx ? 210 : 360;
+        const lightDir = this.sunOffset.clone().negate().normalize();
+        this.csm.lightDirection.copy(lightDir);
+        for (let i = 0; i < this.csm.lights.length; i++) {
+          this.csm.lights[i].color.setHex(pal.sunColorHex);
+          this.csm.lights[i].intensity = pal.sunIntensity;
+        }
+        this.csm.updateFrustums();
+      }
+
+      if (wr) {
+        this.buildLunarEnvironment(wr);
+      }
+      const tPmrem = this.benchMode ? performance.now() : 0;
+
+      this.playerPhysics.setCircuit(this.circuit);
+      const diff = DIFFICULTIES[this.difficultyId];
+      this.opponents.length = 0;
+      for (const profile of BOT_PROFILES) {
+        this.opponents.push(new BotController(profile, this.circuit, diff));
+      }
+
+      this.resetGridPositions();
+      if (this.phase === 'title') this.snapTitleCamera();
+      this.applyGraphicsSettings();
+      this.triggerSwapPulse(this.circuit.config.accentHex);
+      this.world.update(
+        this.simTime,
+        this.camera.position,
+        getDrawDistanceScale(this.graphicsSettings.drawDistance),
+        this.camera
+      );
+      this.emitHud();
+      this.showToast(`TRACK: ${this.circuit.config.name}`);
+
+      if (this.benchMode) {
+        this.benchLastTimings = {
+          ...this.benchLastTimings,
+          geoWorkerMs: Number((tGeo - t0).toFixed(1)),
+          worldBuildMs: Number((tWorld - tGeo).toFixed(1)),
+          compileWarmMs: Number((tCompile - tWorld).toFixed(1)),
+          pmremMs: Number((tPmrem - tCompile).toFixed(1)),
+          applyMapTotalMs: Number((performance.now() - t0).toFixed(1)),
+        };
+      }
+
+      this.transition.complete(trSeq, 'map', label);
+
+      // Process queued startRace() if user launched next map from Results
+      if (this.pendingStart !== null) {
+        const skip = this.pendingStart;
+        this.pendingStart = null;
+        this.startRace(skip);
+      }
+
+      // 6. Dispose old world in ~6ms idle slices so tearing down never spikes the swap frame
+      if (oldWorld) {
+        if (oldWorld.disposables && oldWorld.disposables.length > 0) {
+          void disposeInSlices(oldWorld.disposables, 6).then(() => {
+            if (!this.destroyed) this.pruneCsmShaders();
+          });
+        } else {
+          oldWorld.dispose();
+          this.pruneCsmShaders();
+        }
+      }
+
+      if (this.phase === 'title' || this.phase === 'select') {
+        this.scheduleIdlePreload();
+      }
+    } catch (err: unknown) {
+      if (nextWorld) {
+        try { nextWorld.dispose(); } catch {}
+      }
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (mapSeq !== this.mapSwapSeq || this.destroyed) return;
+      const msg = err instanceof Error ? err.message : 'Unable to switch circuit.';
+      this.transition.fail(trSeq, 'map', label, msg);
     }
-    this.applyGraphicsSettings();
-    this.scheduleAsyncShaderPrewarm();
-    this.triggerSwapPulse(this.circuit.config.accentHex);
-    this.showToast(`TRACK: ${this.circuit.config.name}`);
-    this.world.update(
-      this.simTime,
-      this.camera.position,
-      getDrawDistanceScale(this.graphicsSettings.drawDistance),
-      this.camera
-    );
-    this.emitHud();
   }
 
   public setVehicle(id: PlayerVehicleId): void {
     const seq = ++this.vehicleSwapSeq;
     this.vehicleAbortController?.abort();
     this.vehicleAbortController = null;
-    this.vehicleId = id;
-    if (!this.initialized || !this.scene || !this.textures) return;
+    if (!this.initialized || !this.scene || !this.textures) {
+      this.vehicleId = id;
+      return;
+    }
 
     const opt = PLAYER_VEHICLES.find((v) => v.id === id) ?? PLAYER_VEHICLES[0];
     const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
-
-    // Keep player's standing label/number synced with the selected vehicle
-    if (this.racersProgress[0]) {
-      this.racersProgress[0].name = opt.label;
-      this.racersProgress[0].number = opt.number;
-      this.racersProgress[0].archetypeLabel = opt.source === 'glb' ? opt.shortLabel : paint.label;
-    }
-
-    if (opt.source === 'procedural') {
-      const next = buildWarCar({
-        bodyHex: paint.bodyHex,
-        accentHex: paint.accentHex,
-        number: opt.number,
-        archetype: opt.archetype ?? 'player',
-        textures: this.textures,
-        isPlayer: true,
-        enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
-        lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
-      });
-      this.swapPlayerCarRig(next, false);
-      this.triggerSwapPulse(paint.accentHex);
-      this.callbacks.onVehicleStatus?.({ loading: false, progress: 100, error: null });
-      return;
-    }
-
-    if (!opt.modelUrl) {
-      this.callbacks.onVehicleStatus?.({
-        loading: false,
-        progress: 0,
-        error: 'Missing 3D model URL.',
-      });
-      return;
-    }
-
     const abortCtrl = new AbortController();
     this.vehicleAbortController = abortCtrl;
+    this.cancelIdlePreload();
+    this.activeTransitionKind = 'vehicle';
+    const label = `LOADING ${opt.label.toUpperCase()}`;
+    const tr = this.transition.begin('vehicle', label);
+    this.benchVehicleLoading = true;
+    this.benchVehicleError = null;
     this.callbacks.onVehicleStatus?.({ loading: true, progress: 0, error: null });
-    void loadGlbWarCar({
-      url: opt.modelUrl,
-      targetLength: opt.targetLength ?? PHYSICS_CONSTANTS.carLength,
-      defaultYaw: opt.defaultYaw ?? 0,
-      textures: this.textures,
-      isPlayer: true,
-      enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
-      bodyHex: paint.bodyHex,
-      accentHex: paint.accentHex,
-      fallbackSizeMb: opt.sizeMb,
-      signal: abortCtrl.signal,
-      timeoutMs: 15000,
-      onProgress: (pct) => {
-        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
-        this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
-      },
-    })
-      .then((next) => {
-        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
-        this.swapPlayerCarRig(next, true);
+
+    const onAbortCombine = () => abortCtrl.abort();
+    tr.signal.addEventListener('abort', onAbortCombine, { once: true });
+
+    void (async () => {
+      let nextRig: WarCarRig | null = null;
+      const t0 = this.benchMode ? performance.now() : 0;
+      try {
+        if (opt.source === 'procedural') {
+          this.transition.progress(tr.seq, 'vehicle', label, 20);
+          await yieldToMainThread();
+          throwIfAborted(abortCtrl.signal);
+          if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+          nextRig = buildWarCar({
+            bodyHex: paint.bodyHex,
+            accentHex: paint.accentHex,
+            number: opt.number,
+            archetype: opt.archetype ?? 'player',
+            textures: this.textures,
+            isPlayer: true,
+            enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
+            lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
+          });
+        } else {
+          if (!opt.modelUrl) throw new Error('Missing 3D model URL.');
+          nextRig = await loadGlbWarCar({
+            url: opt.modelUrl,
+            targetLength: opt.targetLength ?? PHYSICS_CONSTANTS.carLength,
+            defaultYaw: opt.defaultYaw ?? 0,
+            textures: this.textures,
+            isPlayer: true,
+            enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
+            bodyHex: paint.bodyHex,
+            accentHex: paint.accentHex,
+            fallbackSizeMb: opt.sizeMb,
+            signal: abortCtrl.signal,
+            timeoutMs: 15000,
+            onProgress: (pct) => {
+              if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+              this.transition.progress(tr.seq, 'vehicle', label, (pct / 100) * 58);
+              this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
+            },
+          });
+        }
+        const tBuild = this.benchMode ? performance.now() : 0;
+        throwIfAborted(abortCtrl.signal);
+        if (seq !== this.vehicleSwapSeq || this.destroyed) {
+          nextRig.dispose?.();
+          return;
+        }
+
+        // Pre-patch CSM, gradually upload textures & compile chunked offscreen BEFORE swapping
+        this.registerObjectForCsm(nextRig.root);
+        const wr =
+          !this.handle.isSoftwareGl &&
+          this.handle.backend === 'webgl2' &&
+          this.handle.renderer instanceof THREE.WebGLRenderer
+            ? this.handle.renderer
+            : null;
+        if (wr) {
+          this.transition.progress(tr.seq, 'vehicle', label, 64);
+          await initTexturesGradually(wr, nextRig.root, {
+            budgetMs: 6,
+            signal: abortCtrl.signal,
+            onProgress: (done, total) =>
+              this.transition.progress(tr.seq, 'vehicle', label, 64 + (done / total) * 14),
+          });
+          throwIfAborted(abortCtrl.signal);
+          const meshes = collectRenderableMeshes(nextRig.root);
+          // Hide staged boostLight during compileAsync against this.scene so Three.js doesn't
+          // double-count oldPlayerCar.boostLight + nextRig.boostLight (which forces a recompile on swap!)
+          const stagedBoostLight = nextRig.boostLight;
+          const prevBoostVis = stagedBoostLight?.visible ?? true;
+          if (stagedBoostLight) stagedBoostLight.visible = false;
+          try {
+            const activeRt = this.getActiveRenderTarget();
+            await compileObjectsAsyncChunked(wr, meshes, this.camera, this.scene, {
+              chunkSize: 6,
+              signal: abortCtrl.signal,
+              targetRenderTarget: activeRt,
+              skipMaterials: activeRt ? this.warmedMatsRt : this.warmedMatsDirect,
+              onProgress: (done, total) =>
+                this.transition.progress(tr.seq, 'vehicle', label, 78 + (done / total) * 20),
+            });
+          } finally {
+            if (stagedBoostLight) stagedBoostLight.visible = prevBoostVis;
+          }
+        }
+        throwIfAborted(abortCtrl.signal);
+        if (seq !== this.vehicleSwapSeq || this.destroyed) {
+          nextRig.dispose?.();
+          return;
+        }
+
+        const tSwap = this.benchMode ? performance.now() : 0;
+        this.vehicleId = id;
+        if (this.racersProgress[0]) {
+          this.racersProgress[0].name = opt.label;
+          this.racersProgress[0].number = opt.number;
+          this.racersProgress[0].archetypeLabel = opt.source === 'glb' ? opt.shortLabel : paint.label;
+        }
+        const staged = nextRig;
+        nextRig = null;
+        this.swapPlayerCarRig(staged, opt.source === 'glb');
+        if (this.benchMode) {
+          this.benchLastTimings = {
+            ...this.benchLastTimings,
+            buildCarMs: Number((tBuild - t0).toFixed(1)),
+            compileCarMs: Number((tSwap - tBuild).toFixed(1)),
+            swapCarMs: Number((performance.now() - tSwap).toFixed(1)),
+          };
+        }
         this.triggerSwapPulse(paint.accentHex);
+        this.benchVehicleLoading = false;
+        this.benchVehicleError = null;
         this.callbacks.onVehicleStatus?.({ loading: false, progress: 100, error: null });
-      })
-      .catch((err: unknown) => {
-        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+        this.transition.complete(tr.seq, 'vehicle', label);
+        if (this.phase === 'title' || this.phase === 'select') this.scheduleIdlePreload();
+      } catch (err: unknown) {
+        if (nextRig) nextRig.dispose?.();
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (seq !== this.vehicleSwapSeq || this.destroyed) return;
         const msg = err instanceof Error ? err.message : 'Unable to load 3D vehicle.';
+        this.benchVehicleLoading = false;
+        this.benchVehicleError = msg;
         this.callbacks.onVehicleStatus?.({ loading: false, progress: 0, error: msg });
-      })
-      .finally(() => {
+        this.transition.fail(tr.seq, 'vehicle', label, msg);
+      } finally {
+        tr.signal.removeEventListener('abort', onAbortCombine);
         if (this.vehicleAbortController === abortCtrl) {
           this.vehicleAbortController = null;
         }
-      });
+      }
+    })();
   }
 
   public setPaint(id: PlayerPaintId): void {
@@ -1704,8 +2037,7 @@ export class LunarGameEngine {
     this.triggerSwapPulse(paint.accentHex);
   }
 
-  private graphicsNeedsPostPipeline(): boolean {
-    const g = this.graphicsSettings;
+  private graphicsNeedsPostPipeline(g: GraphicsSettings = this.graphicsSettings): boolean {
     return (
       g.ambientOcclusion ||
       (g.bloom && g.bloomIntensity > 0.01) ||
@@ -1721,12 +2053,17 @@ export class LunarGameEngine {
     );
   }
 
+  private getActiveRenderTarget(g: GraphicsSettings = this.graphicsSettings): THREE.WebGLRenderTarget | null {
+    return this.graphicsNeedsPostPipeline(g) ? (this.postPipeline?.composer.readBuffer ?? null) : null;
+  }
+
   private ensurePostPipeline(): CinematicPostPipeline | null {
     if (this.postPipeline) return this.postPipeline;
     if (!this.handle || this.handle.backend !== 'webgl2' || !(this.handle.renderer instanceof THREE.WebGLRenderer)) {
       return null;
     }
     try {
+      const t0 = this.benchMode ? performance.now() : 0;
       const w = Math.max(1, this.container.clientWidth || window.innerWidth);
       const h = Math.max(1, this.container.clientHeight || window.innerHeight);
       this.postPipeline = createCinematicPostPipeline(
@@ -1746,6 +2083,12 @@ export class LunarGameEngine {
         this.graphicsSettings.resolutionScale
       );
       this.postPipeline.setPixelRatio(ratio);
+      if (this.benchMode) {
+        this.benchLastTimings = {
+          ...this.benchLastTimings,
+          postPipelineCreateMs: Number((performance.now() - t0).toFixed(1)),
+        };
+      }
     } catch {
       this.postPipeline = null;
     }
@@ -1759,29 +2102,84 @@ export class LunarGameEngine {
 
   public setQuality(mode: GraphicsPresetMode, graphics?: GraphicsSettings): void {
     this.qualityMode = mode;
-    if (graphics) {
-      this.graphicsSettings = { ...graphics };
-    } else if (mode !== 'auto' && mode !== 'custom') {
-      this.graphicsSettings = {
-        ...GRAPHICS_PRESETS[mode],
-        showFps: this.graphicsSettings.showFps,
-        fpsCap: this.graphicsSettings.fpsCap,
-      };
+    const nextGraphics = graphics
+      ? { ...graphics }
+      : mode !== 'auto' && mode !== 'custom'
+        ? {
+            ...GRAPHICS_PRESETS[mode],
+            showFps: this.graphicsSettings.showFps,
+            fpsCap: this.graphicsSettings.fpsCap,
+          }
+        : mode === 'auto'
+          ? {
+              ...GRAPHICS_PRESETS[this.getAutoStartTier()],
+              showFps: this.graphicsSettings.showFps,
+              fpsCap: this.graphicsSettings.fpsCap,
+            }
+          : { ...this.graphicsSettings };
+    const nextTier: QualityTier =
+      mode === 'auto' ? this.getAutoStartTier() : mode === 'custom' ? this.activeQuality : mode;
+
+    if (!this.handle) {
+      this.graphicsSettings = nextGraphics;
+      this.activeQuality = nextTier;
+      return;
     }
-    if (!this.handle) return;
-    if (mode === 'auto') {
-      const tier = this.getAutoStartTier();
-      this.graphicsSettings = {
-        ...GRAPHICS_PRESETS[tier],
-        showFps: this.graphicsSettings.showFps,
-        fpsCap: this.graphicsSettings.fpsCap,
-      };
-      this.applyQualityTier(tier);
-    } else if (mode === 'custom') {
-      this.applyGraphicsSettings();
-    } else {
-      this.applyQualityTier(mode);
+
+    if (!this.initialized) {
+      this.graphicsSettings = nextGraphics;
+      this.applyQualityTier(nextTier);
+      return;
     }
+
+    this.cancelIdlePreload();
+    this.activeTransitionKind = 'quality';
+    const label = `QUALITY · ${nextTier.toUpperCase()}`;
+    const tr = this.transition.begin('quality', label);
+    void (async () => {
+      try {
+        this.transition.progress(tr.seq, 'quality', label, 25);
+        await yieldToMainThread();
+        throwIfAborted(tr.signal);
+        const prevNeedsPost = this.graphicsNeedsPostPipeline();
+        const nextNeedsPost = this.graphicsNeedsPostPipeline(nextGraphics);
+        if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
+          const wr = this.handle.renderer;
+          if (!this.postPipeline) {
+            const pp = this.ensurePostPipeline();
+            if (pp) {
+              this.transition.progress(tr.seq, 'quality', label, 45);
+              await pp.warmupAsync(wr, tr.signal);
+            }
+          }
+          // Pre-compile & warm program uniforms offscreen whenever switching between
+          // EffectComposer readBuffer (NoToneMapping/Linear) and direct canvas (ACES/sRGB)
+          // so presets like SMOOTH never stall on ACTIVE_UNIFORMS during the first draw!
+          if (!this.handle.isSoftwareGl && nextNeedsPost !== prevNeedsPost) {
+            const targetRT = this.getActiveRenderTarget(nextGraphics);
+            this.transition.progress(tr.seq, 'quality', label, 55);
+            await this.warmSceneAndEffectsAsync(
+              wr,
+              tr.signal,
+              (done, total) =>
+                this.transition.progress(tr.seq, 'quality', label, 55 + (done / total) * 32),
+              targetRT
+            );
+          }
+        }
+        throwIfAborted(tr.signal);
+        this.graphicsSettings = nextGraphics;
+        this.applyQualityTier(nextTier);
+        this.transition.progress(tr.seq, 'quality', label, 92);
+        await yieldToMainThread();
+        this.transition.complete(tr.seq, 'quality', label);
+        if (this.phase === 'title' || this.phase === 'select') this.scheduleIdlePreload();
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const msg = err instanceof Error ? err.message : 'Unable to switch quality preset.';
+        this.transition.fail(tr.seq, 'quality', label, msg);
+      }
+    })();
   }
 
   public setGraphicsSettings(graphics: GraphicsSettings, mode: GraphicsPresetMode = 'custom'): void {
@@ -1825,6 +2223,144 @@ export class LunarGameEngine {
     });
   }
 
+  private async warmSceneAndEffectsAsync(
+    renderer: THREE.WebGLRenderer,
+    signal?: AbortSignal,
+    onProgress?: (done: number, total: number) => void,
+    targetRenderTarget?: THREE.WebGLRenderTarget | null
+  ): Promise<void> {
+    if (!this.scene || !this.camera) return;
+    // Temporarily reveal pooled VFX & car flames strictly during compileAsync so zero race-start hitches happen
+    const restore: Array<{ obj: THREE.Object3D; vis: boolean; count?: number }> = [];
+    const forceVis = (obj: THREE.Object3D | null | undefined) => {
+      if (!obj) return;
+      const inst = obj as THREE.InstancedMesh;
+      if (inst.isInstancedMesh) {
+        restore.push({ obj, vis: obj.visible, count: inst.count });
+        inst.count = Math.max(1, inst.count);
+      } else {
+        restore.push({ obj, vis: obj.visible });
+      }
+      obj.visible = true;
+    };
+    const targets: THREE.Object3D[] = [];
+      if (this.particles) {
+        forceVis(this.particles.dustPoints);
+        forceVis(this.particles.sparkLines);
+        targets.push(this.particles.dustPoints, this.particles.sparkLines);
+        this.particles.shockwaveObject.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh || (child as THREE.Points).isPoints) {
+            forceVis(child);
+            targets.push(child);
+          }
+        });
+      }
+    if (this.tireTracks) {
+      forceVis(this.tireTracks.object);
+      targets.push(this.tireTracks.object);
+    }
+    if (this.playerCar) {
+      for (const fl of this.playerCar.exhaustFlames) {
+        forceVis(fl);
+        targets.push(fl);
+      }
+      for (const tf of this.playerCar.thrusterFlames) {
+        forceVis(tf);
+        targets.push(tf);
+      }
+    }
+    const allObjs = [...collectRenderableMeshes(this.scene), ...targets];
+    try {
+      const finalRt =
+        targetRenderTarget !== undefined ? targetRenderTarget : this.getActiveRenderTarget();
+      await compileObjectsAsyncChunked(renderer, allObjs, this.camera, this.scene, {
+        chunkSize: 4,
+        signal,
+        targetRenderTarget: finalRt,
+        skipMaterials: finalRt ? this.warmedMatsRt : this.warmedMatsDirect,
+        onProgress,
+      });
+    } finally {
+      for (let i = 0; i < restore.length; i++) {
+        restore[i].obj.visible = restore[i].vis;
+        if (restore[i].count !== undefined) {
+          (restore[i].obj as THREE.InstancedMesh).count = restore[i].count!;
+        }
+      }
+    }
+  }
+
+  private scheduleIdlePreload(): void {
+    if (this.destroyed || this.phase !== 'title' && this.phase !== 'select') return;
+    if (this.transition.isActive || this.idlePreloadTimer !== null) return;
+    const useLightWorld = this.handle?.isSoftwareGl || this.handle?.isIntegratedGpu;
+    const queue: Array<() => Promise<number>> = [];
+    if (this.mapId !== 'mdx' && !getCachedMdxTextures(useLightWorld)) {
+      queue.push(async () => {
+        await preloadMdxTexturesAsync(useLightWorld ? 2 : 6, useLightWorld);
+        return 18 * 1024 * 1024;
+      });
+    }
+    for (const candidate of ['mare_canyon', 'mars_dustbowl'] as MapId[]) {
+      if (candidate !== this.mapId) {
+        queue.push(async () => {
+          await generateLunarTerrainBuffersAsync(
+            candidate,
+            useLightWorld,
+            this.idlePreloadAbort?.signal
+          );
+          return 4 * 1024 * 1024;
+        });
+      }
+    }
+    if (this.idlePreloadCursor >= queue.length || this.idlePreloadBytesUsed >= this.idlePreloadBudgetBytes) {
+      return;
+    }
+    const runNext = () => {
+      this.idlePreloadTimer = null;
+      if (
+        this.destroyed ||
+        (this.phase !== 'title' && this.phase !== 'select') ||
+        this.transition.isActive ||
+        this.idlePreloadCursor >= queue.length ||
+        this.idlePreloadBytesUsed >= this.idlePreloadBudgetBytes
+      ) {
+        return;
+      }
+      this.idlePreloadAbort = new AbortController();
+      const job = queue[this.idlePreloadCursor++];
+      void job()
+        .then((bytes) => {
+          this.idlePreloadBytesUsed += bytes;
+          if (!this.destroyed && (this.phase === 'title' || this.phase === 'select')) {
+            this.scheduleIdlePreload();
+          }
+        })
+        .catch(() => {
+          // Non-fatal idle preload failure
+        })
+        .finally(() => {
+          this.idlePreloadAbort = null;
+        });
+    };
+    const ric = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    this.idlePreloadTimer =
+      typeof ric === 'function'
+        ? ric(runNext, { timeout: 1800 })
+        : window.setTimeout(runNext, 900);
+  }
+
+  private cancelIdlePreload(): void {
+    if (this.idlePreloadTimer !== null) {
+      const cic = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+      if (typeof cic === 'function') cic(this.idlePreloadTimer);
+      else window.clearTimeout(this.idlePreloadTimer);
+      this.idlePreloadTimer = null;
+    }
+    this.idlePreloadAbort?.abort();
+    this.idlePreloadAbort = null;
+  }
+
   private computeEffectivePixelRatio(): number {
     const baseRatio = getCappedPixelRatio(
       this.activeQuality,
@@ -1859,8 +2395,9 @@ export class LunarGameEngine {
 
     const shadowsOn = !this.handle.isSoftwareGl && g.shadows && g.shadowQuality !== 'off';
     if (r instanceof THREE.WebGLRenderer) {
-      r.shadowMap.enabled = shadowsOn;
-      // Integrated GPUs manually refresh shadows every 2nd-3rd frame to prevent stalls
+      // Keep shadowMap.enabled true when CSM is active so Smooth <-> Extreme never flips
+      // USE_SHADOWMAP / NUM_DIR_LIGHT_SHADOWS and stalls the main thread with shader recompiles!
+      r.shadowMap.enabled = this.csm ? !this.handle.isSoftwareGl : shadowsOn;
       r.shadowMap.autoUpdate = shadowsOn && !this.handle.isIntegratedGpu;
       if (shadowsOn && this.handle.isIntegratedGpu) r.shadowMap.needsUpdate = true;
     }
@@ -1886,12 +2423,27 @@ export class LunarGameEngine {
               ? 1.25
               : 1.5;
       const baseRadii = [0.22, 0.32, 0.45, 0.65];
+      const activeCount = shadowsOn ? shadowMaxActiveCascades : 0;
       for (let i = 0; i < this.csm.lights.length; i++) {
         const cl = this.csm.lights[i];
-        cl.castShadow = shadowsOn && i < shadowMaxActiveCascades;
+        const active = i < activeCount;
+        cl.castShadow = true; // constant NUM_DIR_LIGHT_SHADOWS across all tiers = 0 shader recompiles
+        cl.shadow.autoUpdate = active;
+        cl.shadow.needsUpdate = active && r instanceof THREE.WebGLRenderer && !r.shadowMap.autoUpdate;
+        cl.shadow.intensity = active ? 1.0 : 0.0;
         cl.shadow.radius = baseRadii[Math.min(i, baseRadii.length - 1)] * radiusScale;
       }
-      if (this.sunLight) this.sunLight.castShadow = false;
+      if (this.sunLight) {
+        // Reproduce HEAD's exact CSMShader lighting parity: inactive cascades in HEAD fell into the
+        // unshadowed directional-light loop (adding sunIntensity per disabled cascade). Keeping
+        // sunLight permanently visible with that exact fill keeps visuals identical AND avoids recompiles.
+        const inactiveCascades = Math.max(0, this.csm.lights.length - activeCount);
+        this.sunLight.visible = true;
+        this.sunLight.castShadow = false;
+        this.sunLight.color.setHex(this.circuit.config.palette.sunColorHex);
+        this.sunLight.intensity = inactiveCascades * this.circuit.config.palette.sunIntensity;
+        this.sunLight.position.copy(this.sunOffset);
+      }
     } else if (this.sunLight) {
       this.sunLight.castShadow = shadowsOn;
     }
@@ -1999,16 +2551,19 @@ export class LunarGameEngine {
   }
 
   public startRace(skipCountdown = false): void {
+    const t0 = this.benchMode ? performance.now() : 0;
     this.audio.unlock();
+    const tAudio = this.benchMode ? performance.now() : 0;
     this.keys.clear();
     this.touchInput = {};
     this.orbitDragging = false;
     this.orbitPointerId = -1;
-    if (!this.initialized || this.destroyed) {
-      // Queue start until async renderer + car rigs finish initializing
+    if (!this.initialized || this.destroyed || this.activeTransitionKind === 'map') {
+      // Queue start until async renderer / map transition finishes initializing
       this.pendingStart = skipCountdown;
       return;
     }
+    this.cancelIdlePreload();
     this.resetGridPositions();
 
     // Snap chase camera cleanly behind player car facing down Scrap Colony Start toward Earthrise!
@@ -2046,6 +2601,13 @@ export class LunarGameEngine {
       this.countdownTimer = 3.2;
       this.lastCountdownShown = 4;
       this.setPhase('countdown');
+    }
+    if (this.benchMode) {
+      this.benchLastTimings = {
+        ...this.benchLastTimings,
+        audioUnlockMs: Number((tAudio - t0).toFixed(1)),
+        startRaceMs: Number((performance.now() - t0).toFixed(1)),
+      };
     }
     this.emitHud();
   }
@@ -2094,6 +2656,11 @@ export class LunarGameEngine {
 
   private setPhase(next: GamePhase): void {
     this.phase = next;
+    if (next === 'title' || next === 'select') {
+      if (this.initialized) this.scheduleIdlePreload();
+    } else {
+      this.cancelIdlePreload();
+    }
     // Sync pointer interaction cue for the live 3D garage turntable
     if (this.handle?.renderer?.domElement) {
       const el = this.handle.renderer.domElement;
@@ -2367,6 +2934,8 @@ export class LunarGameEngine {
     this.contextLost = false;
     this.postPipeline?.dispose();
     this.postPipeline = null;
+    this.warmedMatsRt = new WeakSet<THREE.Material>();
+    this.warmedMatsDirect = new WeakSet<THREE.Material>();
     if (this.handle?.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
       this.buildLunarEnvironment(this.handle.renderer);
     }
@@ -3951,6 +4520,9 @@ export class LunarGameEngine {
       domEl.style.cursor = '';
       domEl.style.touchAction = '';
     }
+    this.transition.cancel();
+    this.cancelIdlePreload();
+    clearGeometryBufferCache();
     this.audio.dispose();
     this.csm?.remove();
     this.csm?.dispose();
@@ -3986,8 +4558,14 @@ export class LunarGameEngine {
       this.showroomAccent.dispose();
       this.showroomAccent = null;
     }
+    for (const gl of this.gantryLights) {
+      this.scene?.remove(gl);
+      gl.dispose();
+    }
+    this.gantryLights.length = 0;
     if (this.scene) this.scene.environment = null;
-    this.envTarget?.dispose();
+    for (const rt of this.envCache.values()) rt.dispose();
+    this.envCache.clear();
     this.envTarget = null;
     this.world?.dispose();
     this.playerCar?.dispose?.();
