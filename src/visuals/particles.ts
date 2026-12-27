@@ -253,8 +253,10 @@ export class WastelandParticlePool {
       uniforms: {
         uMap: { value: textures.dustSprite },
         uDensity: { value: 1.0 },
-        uScale: { value: 590.0 },
+        uScale: { value: 620.0 },
         uSunDir: { value: DEFAULT_SUN_DIR.clone() },
+        uCarPos: { value: new THREE.Vector3(0, -9999, 0) },
+        uCamPos: { value: new THREE.Vector3(0, 4, 16) },
       },
       vertexShader: `
         attribute vec3 aColor;
@@ -266,6 +268,8 @@ export class WastelandParticlePool {
         attribute float aHeat;
         uniform float uScale;
         uniform vec3 uSunDir;
+        uniform vec3 uCarPos;
+        uniform vec3 uCamPos;
         varying vec3 vColor;
         varying float vAlpha;
         varying float vRot;
@@ -296,7 +300,7 @@ export class WastelandParticlePool {
             return;
           }
           float dist = max(0.5, -mvPosition.z);
-          float ptSize = clamp(aSize * (uScale / dist), 1.5, 236.0);
+          float ptSize = clamp(aSize * (uScale / dist), 1.5, 256.0);
           vec4 clipPos = projectionMatrix * mvPosition;
           float invW = 1.0 / max(0.001, clipPos.w);
           vec2 ndc = clipPos.xy * invW;
@@ -308,7 +312,24 @@ export class WastelandParticlePool {
             return;
           }
 
-          vNearFade = smoothstep(1.8, 5.6, dist);
+          // Camera-to-car sightline corridor: smoke billows thickly AROUND & BEYOND the car
+          // while softly parting right in front of paint/tail-lights so the car stays 100% razor-sharp!
+          float carClear = 1.0;
+          vec3 seg = uCarPos - uCamPos;
+          float segLen = length(seg);
+          if (segLen > 1.5) {
+            vec3 segDir = seg / segLen;
+            vec3 toP = position - uCamPos;
+            float proj = dot(toP, segDir);
+            if (proj > 0.0 && proj < segLen + 1.0) {
+              float latDist = length(toP - segDir * proj);
+              float coreMask = smoothstep(1.85, 4.2, latDist);
+              float depthMask = smoothstep(segLen + 1.0, segLen - 0.55, proj);
+              carClear = mix(1.0, 0.16 + 0.84 * coreMask, depthMask);
+            }
+          }
+
+          vNearFade = smoothstep(1.6, 5.2, dist) * carClear;
 
           // Henyey-Greenstein Mie forward-scattering phase toward grazing Apollo sun
           vec3 sunView = normalize((viewMatrix * vec4(uSunDir, 0.0)).xyz);
@@ -358,42 +379,42 @@ export class WastelandParticlePool {
           float litNear = texture2D(uMap, clamp(uv + sunUvDir * 0.055, 0.0, 1.0)).a;
           float litFar  = texture2D(uMap, clamp(uv + sunUvDir * 0.14, 0.0, 1.0)).a;
 
-          float slope = (tex.a - litNear) * 1.45 + (tex.a - litFar) * 0.85;
+          float slope = (tex.a - litNear) * 1.85 + (tex.a - litFar) * 1.05;
           float sunDot = dot(c, vSun2d);
-          float crest = clamp(0.42 + slope + sunDot * 1.32 + sphereZ * 0.22, 0.0, 1.25);
+          float crest = clamp(0.36 + slope + sunDot * 1.48 + sphereZ * 0.28, 0.0, 1.35);
 
-          // Depth-softened billowing feather + turbulent erosion dissolve (wispy, never chalky)
-          float edgeSoft = smoothstep(0.5, 0.05, r);
-          edgeSoft *= edgeSoft * 0.42 + 0.58;
+          // Depth-softened billowing volumetric feather + turbulent erosion dissolve
+          float edgeSoft = smoothstep(0.5, 0.06, r);
+          edgeSoft *= edgeSoft * 0.45 + 0.55;
           float bottomSoft = smoothstep(0.54, 0.0, c.y);
-          float erodeMin = mix(0.04, 0.28, smoothstep(0.48, 1.0, vAge));
-          float eroded = smoothstep(erodeMin, erodeMin + 0.46, tex.a);
-          float maxAlpha = mix(0.35, 0.55, vSmoke);
-          float alpha = min(maxAlpha, mix(tex.a, eroded, 0.50) * edgeSoft * (0.45 + 0.55 * bottomSoft) * effAlpha * uDensity);
+          float erodeMin = mix(0.03, 0.24, smoothstep(0.52, 1.0, vAge));
+          float eroded = smoothstep(erodeMin, erodeMin + 0.44, tex.a);
+          float maxAlpha = mix(0.46, 0.66, vSmoke);
+          float alpha = min(maxAlpha, mix(tex.a, eroded, 0.46) * edgeSoft * (0.48 + 0.52 * bottomSoft) * effAlpha * uDensity);
           if (alpha <= 0.006) discard;
 
-          // Deep obsidian-umber shadow belly vs sculpted warm bone sunlit crest
-          vec3 dustShadow = vColor * vec3(0.22, 0.18, 0.15);
-          vec3 dustLit    = vColor * vec3(0.95, 0.88, 0.77);
-          vec3 sootShadow = vColor * vec3(0.15, 0.13, 0.12);
-          vec3 sootLit    = vColor * vec3(0.92, 0.76, 0.62);
+          // Rich sculpted volumetric contrast: deep obsidian-umber belly vs sunlit bone-gold billow crests
+          vec3 dustShadow = vColor * vec3(0.16, 0.13, 0.12);
+          vec3 dustLit    = vColor * vec3(1.02, 0.94, 0.82);
+          vec3 sootShadow = vColor * vec3(0.10, 0.09, 0.10);
+          vec3 sootLit    = vColor * vec3(0.96, 0.80, 0.66);
 
           vec3 shadowTint = mix(dustShadow, sootShadow, vSmoke);
           vec3 litTint    = mix(dustLit, sootLit, vSmoke);
           vec3 col = mix(shadowTint, litTint, clamp(crest, 0.0, 1.0));
 
-          // Grazing Apollo Mie forward-scattering veil & restrained backlit rim halo
-          float rimMask = smoothstep(0.20, 0.46, r) * (1.0 - smoothstep(0.46, 0.5, r));
-          float backlit = clamp(0.28 + sunDot * 1.15, 0.0, 1.0);
-          vec3 rimHue = mix(vec3(0.15, 0.12, 0.08), vec3(0.05, 0.03, 0.02), vSmoke);
-          col += rimHue * rimMask * (backlit * 0.62 + vMie * 0.88);
-          col += mix(vec3(0.14, 0.10, 0.06), vec3(0.04, 0.025, 0.015), vSmoke) * vMie * (0.4 + 0.6 * (1.0 - sphereZ * 0.55));
+          // Crisp cinema silver-lining backlit rim & grazing Apollo Mie forward scatter
+          float rimMask = smoothstep(0.18, 0.45, r) * (1.0 - smoothstep(0.45, 0.5, r));
+          float backlit = clamp(0.32 + sunDot * 1.25, 0.0, 1.0);
+          vec3 rimHue = mix(vec3(0.24, 0.19, 0.13), vec3(0.11, 0.075, 0.055), vSmoke);
+          col += rimHue * rimMask * (backlit * 0.82 + vMie * 1.05);
+          col += mix(vec3(0.16, 0.12, 0.07), vec3(0.06, 0.038, 0.022), vSmoke) * vMie * (0.45 + 0.55 * (1.0 - sphereZ * 0.55));
 
-          // Ember-lit warm under-glow when exhaust soot or ejecta overlaps boost flames / impacts
+          // Stronger warm ember under-glow when exhaust soot or ejecta sweeps past boost flames
           if (vHeat > 0.004) {
-            float bellyMask = clamp(0.45 - c.y * 0.9 + (0.5 - r) * 0.8, 0.15, 1.0);
-            vec3 emberCol = mix(vec3(0.86, 0.27, 0.04), vec3(1.18, 0.72, 0.14), clamp(vHeat * 0.9, 0.0, 1.0));
-            col += emberCol * (vHeat * bellyMask * (0.35 + 0.65 * vSmoke) * (0.55 + 0.45 * tex.a));
+            float bellyMask = clamp(0.48 - c.y * 0.95 + (0.5 - r) * 0.85, 0.18, 1.0);
+            vec3 emberCol = mix(vec3(0.95, 0.30, 0.05), vec3(1.25, 0.78, 0.18), clamp(vHeat * 0.95, 0.0, 1.0));
+            col += emberCol * (vHeat * bellyMask * (0.42 + 0.72 * vSmoke) * (0.55 + 0.45 * tex.a));
           }
 
           gl_FragColor = vec4(col * (0.76 + 0.24 * tex.rgb), alpha);
@@ -856,14 +877,14 @@ export class WastelandParticlePool {
     slot.swirlPhase = Math.random() * Math.PI * 2;
 
     if (kind === 'hoodSmoke') {
-      slot.baseSize = 2.5 + Math.random() * 1.15;
-      slot.grow = 9.2;
-      slot.baseAlpha = 0.46;
+      slot.baseSize = 2.8 + Math.random() * 1.25;
+      slot.grow = 10.6;
+      slot.baseAlpha = 0.56;
       slot.gravity = -2.6;
       slot.drag = 0.78;
       slot.swirlAmp = 3.2;
       slot.isDarkSmoke = 1.0;
-      slot.heatInit = Math.random() > 0.52 ? 0.52 : 0.12;
+      slot.heatInit = Math.random() > 0.52 ? 0.58 : 0.16;
       slot.heatDecay = 3.2;
       const tone = 0.11 + Math.random() * 0.07;
       this.dustColors[idx * 3] = tone * 1.08;
@@ -871,37 +892,37 @@ export class WastelandParticlePool {
       this.dustColors[idx * 3 + 2] = tone * 0.9;
     } else if (kind === 'exhaust') {
       const fastBoost = Math.hypot(vx, vz) > 6.5;
-      slot.baseSize = 1.7 + Math.random() * 0.85;
-      slot.grow = 5.9;
-      slot.baseAlpha = 0.34;
+      slot.baseSize = 2.15 + Math.random() * 1.05;
+      slot.grow = 7.4;
+      slot.baseAlpha = 0.46;
       slot.gravity = -1.6;
-      slot.drag = 1.42;
-      slot.swirlAmp = 2.4;
-      slot.isDarkSmoke = 0.94;
-      slot.heatInit = fastBoost ? 0.85 : 0.34;
-      slot.heatDecay = fastBoost ? 3.4 : 4.2;
-      const tone = 0.14 + Math.random() * 0.11;
+      slot.drag = 1.38;
+      slot.swirlAmp = 2.8;
+      slot.isDarkSmoke = 0.92;
+      slot.heatInit = fastBoost ? 0.92 : 0.42;
+      slot.heatDecay = fastBoost ? 3.2 : 4.0;
+      const tone = 0.15 + Math.random() * 0.12;
       this.dustColors[idx * 3] = tone * 1.12;
-      this.dustColors[idx * 3 + 1] = tone * 0.95;
-      this.dustColors[idx * 3 + 2] = tone * 0.84;
+      this.dustColors[idx * 3 + 1] = tone * 0.96;
+      this.dustColors[idx * 3 + 2] = tone * 0.85;
     } else if (kind === 'rooster') {
-      slot.baseSize = 3.9 + Math.random() * 1.85;
-      slot.grow = 11.8;
-      slot.baseAlpha = 0.31;
-      slot.gravity = 2.25;
-      slot.drag = 0.94;
-      slot.swirlAmp = 3.1;
+      slot.baseSize = 4.2 + Math.random() * 1.95;
+      slot.grow = 13.4;
+      slot.baseAlpha = 0.42;
+      slot.gravity = 2.15;
+      slot.drag = 0.92;
+      slot.swirlAmp = 3.4;
       slot.isDarkSmoke = 0.0;
-      slot.heatInit = Math.hypot(vx, vz) > 15 ? 0.22 : 0.0;
-      slot.heatDecay = 4.5;
-      const bright = 0.82 + Math.random() * 0.14;
+      slot.heatInit = Math.hypot(vx, vz) > 15 ? 0.28 : 0.0;
+      slot.heatDecay = 4.2;
+      const bright = 0.84 + Math.random() * 0.14;
       this.dustColors[idx * 3] = bright * 0.96;
       this.dustColors[idx * 3 + 1] = bright * 0.91;
       this.dustColors[idx * 3 + 2] = bright * 0.81;
     } else if (kind === 'ejecta') {
-      slot.baseSize = 4.4 + Math.random() * 2.1;
-      slot.grow = 13.2;
-      slot.baseAlpha = 0.38;
+      slot.baseSize = 4.6 + Math.random() * 2.2;
+      slot.grow = 13.8;
+      slot.baseAlpha = 0.44;
       slot.gravity = 2.75;
       slot.drag = 0.86;
       slot.swirlAmp = 3.5;
@@ -913,16 +934,16 @@ export class WastelandParticlePool {
       this.dustColors[idx * 3 + 1] = bright * 0.88;
       this.dustColors[idx * 3 + 2] = bright * 0.78;
     } else {
-      slot.baseSize = 2.75 + Math.random() * 1.25;
-      slot.grow = 8.1;
-      slot.baseAlpha = 0.24;
-      slot.gravity = 1.72;
-      slot.drag = 1.18;
-      slot.swirlAmp = 1.9;
+      slot.baseSize = 3.15 + Math.random() * 1.4;
+      slot.grow = 9.4;
+      slot.baseAlpha = 0.34;
+      slot.gravity = 1.65;
+      slot.drag = 1.15;
+      slot.swirlAmp = 2.2;
       slot.isDarkSmoke = 0.0;
       slot.heatInit = 0.0;
       slot.heatDecay = 4.0;
-      const bright = 0.85 + Math.random() * 0.15;
+      const bright = 0.86 + Math.random() * 0.14;
       this.dustColors[idx * 3] = bright * 0.96;
       this.dustColors[idx * 3 + 1] = bright * 0.91;
       this.dustColors[idx * 3 + 2] = bright * 0.81;
@@ -1395,6 +1416,15 @@ export class WastelandParticlePool {
     if (anyDebrisDirty) {
       this.debrisMesh.instanceMatrix.needsUpdate = true;
     }
+  }
+
+  /**
+   * Updates camera-to-car sightline corridor uniforms so billowing volumetric smoke
+   * frames both sides of the car without burying paint, wheels, or tail lights.
+   */
+  public setPlayerSightline(carX: number, carY: number, carZ: number, camPos: THREE.Vector3): void {
+    (this.dustMat.uniforms.uCarPos.value as THREE.Vector3).set(carX, carY + 0.95, carZ);
+    (this.dustMat.uniforms.uCamPos.value as THREE.Vector3).copy(camPos);
   }
 
   public setDensityScale(scale: number): void {

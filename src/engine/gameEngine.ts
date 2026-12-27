@@ -2252,6 +2252,8 @@ export class LunarGameEngine {
       this.graphicsSettings.particles &&
       this.graphicsSettings.particleQuality !== 'off'
     ) {
+      const pSt = this.playerPhysics.state;
+      this.particles.setPlayerSightline(pSt.pos.x, pSt.pos.y, pSt.pos.z, this.camera.position);
       (this.particles.update as ParticleUpdateWithCamera)(frameDt, this.camera);
     }
     this.updateCarRigsAndDust(frameDt);
@@ -3023,18 +3025,18 @@ export class LunarGameEngine {
               : Math.random() > 0.45;
         if (emitExhaust) {
           for (const side of [-1, 1]) {
-            const ex = ps.pos.x + rightX * (side * 1.52) + backX * 1.65;
-            const ey = ps.pos.y + 0.58;
-            const ez = ps.pos.z + rightZ * (side * 1.52) + backZ * 1.65;
-            const puffSpd = 2.8 + (ps.boosting ? 5.2 : input.throttle * 2.6);
+            const ex = ps.pos.x + rightX * (side * 1.78) + backX * 2.15;
+            const ey = ps.pos.y + 0.56;
+            const ez = ps.pos.z + rightZ * (side * 1.78) + backZ * 2.15;
+            const puffSpd = 3.2 + (ps.boosting ? 5.6 : input.throttle * 2.8);
             this.particles.emitDust(
               ex,
               ey,
               ez,
-              backX * puffSpd + rightX * (side * 1.55) + (Math.random() - 0.5) * 1.25,
-              1.35 + Math.random() * 1.75,
-              backZ * puffSpd + rightZ * (side * 1.55) + (Math.random() - 0.5) * 1.25,
-              ps.boosting ? 1.05 : this.phase === 'title' ? 0.8 : 0.72,
+              backX * puffSpd + rightX * (side * 2.55) + (Math.random() - 0.5) * 1.25,
+              1.45 + Math.random() * 1.85,
+              backZ * puffSpd + rightZ * (side * 2.55) + (Math.random() - 0.5) * 1.25,
+              ps.boosting ? 1.22 : this.phase === 'title' ? 0.92 : 0.85,
               true,
               'exhaust'
             );
@@ -3071,23 +3073,23 @@ export class LunarGameEngine {
               wx,
               wy + 0.14,
               wz,
-              backX * tailSpd + rightX * (sideOut * 4.2 + slipPush) + (Math.random() - 0.5) * 2.4,
-              3.8 + Math.random() * 4.2 + ps.driftCharge * 3.1,
-              backZ * tailSpd + rightZ * (sideOut * 4.2 + slipPush) + (Math.random() - 0.5) * 2.4,
-              1.4 + Math.random() * 0.55,
+              backX * tailSpd + rightX * (sideOut * 5.2 + slipPush) + (Math.random() - 0.5) * 2.4,
+              4.0 + Math.random() * 4.4 + ps.driftCharge * 3.1,
+              backZ * tailSpd + rightZ * (sideOut * 5.2 + slipPush) + (Math.random() - 0.5) * 2.4,
+              1.5 + Math.random() * 0.55,
               false,
               'rooster'
             );
           } else {
-            const spraySpd = (w.isRear ? 4.6 : 2.3) + spdRatio * (w.isRear ? 6.2 : 2.9);
+            const spraySpd = (w.isRear ? 4.8 : 2.3) + spdRatio * (w.isRear ? 6.5 : 2.9);
             this.particles.emitDust(
               wx,
               wy,
               wz,
-              backX * spraySpd + rightX * (sideOut * (w.isRear ? 1.85 : 1.05)) + (Math.random() - 0.5) * 1.6,
-              (w.isRear ? 1.9 : 1.1) + Math.random() * (w.isRear ? 2.8 : 1.35) + (ps.offTrack ? 1.6 : 0),
-              backZ * spraySpd + rightZ * (sideOut * (w.isRear ? 1.85 : 1.05)) + (Math.random() - 0.5) * 1.6,
-              ps.offTrack ? 1.5 : w.isRear ? 1.18 : 0.78,
+              backX * spraySpd + rightX * (sideOut * (w.isRear ? 2.75 : 1.35)) + (Math.random() - 0.5) * 1.6,
+              (w.isRear ? 2.0 : 1.15) + Math.random() * (w.isRear ? 2.9 : 1.35) + (ps.offTrack ? 1.6 : 0),
+              backZ * spraySpd + rightZ * (sideOut * (w.isRear ? 2.75 : 1.35)) + (Math.random() - 0.5) * 1.6,
+              ps.offTrack ? 1.58 : w.isRear ? 1.28 : 0.85,
               false,
               ps.offTrack && w.isRear ? 'rooster' : 'wheel'
             );
