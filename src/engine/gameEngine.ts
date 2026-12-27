@@ -1332,6 +1332,27 @@ export class LunarGameEngine {
     this.swapPlayerCarRig(next, false);
   }
 
+  private pruneCsmShaders(): void {
+    const csm = this.csm;
+    if (!csm || !this.scene) return;
+    const liveMats = new Set<THREE.Material>();
+    this.scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      if (Array.isArray(mesh.material)) {
+        for (let i = 0; i < mesh.material.length; i++) liveMats.add(mesh.material[i]);
+      } else {
+        liveMats.add(mesh.material);
+      }
+    });
+    const shaders = csm.shaders as Map<THREE.Material, unknown>;
+    for (const mat of shaders.keys()) {
+      if (!liveMats.has(mat)) {
+        shaders.delete(mat);
+      }
+    }
+  }
+
   private swapPlayerCarRig(next: WarCarRig, isGlb: boolean): void {
     if (this.playerCar) {
       next.root.position.copy(this.playerCar.root.position);
@@ -1339,6 +1360,7 @@ export class LunarGameEngine {
       next.root.scale.copy(this.playerCar.root.scale);
       this.scene.remove(this.playerCar.root);
       this.playerCar.dispose?.();
+      this.pruneCsmShaders();
     }
     this.playerCar = next;
     this.playerCarIsGlb = isGlb;
@@ -1533,8 +1555,9 @@ export class LunarGameEngine {
       this.earthRimLight.intensity = pal.earthRimIntensity;
     }
 
-    // Dispose old map world & construct fresh themed circuit world cleanly
+    // Dispose old map world & prune stale CSM material references so old world closures GC immediately
     this.world?.dispose();
+    this.pruneCsmShaders();
     const useLightWorld = this.handle.isSoftwareGl || this.handle.isIntegratedGpu;
     this.world = buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld);
     this.playerPhysics.offRoadRoam = false;
