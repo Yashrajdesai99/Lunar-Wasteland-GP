@@ -21,13 +21,13 @@ export const WASTELAND_PALETTE_RGB = {
 } as const;
 
 export const POST_PROCESS_DEFAULTS = {
-  /** High HDR threshold so grazing headlights & terrain stay sharp while plasma, sun, sparks & rotors sing. */
-  bloomThreshold: 1.34,
-  bloomStrength: 0.25,
-  bloomRadius: 0.4,
+  /** High HDR threshold so car paint, headlights & terrain stay razor sharp while plasma, sun & sparks accent cleanly. */
+  bloomThreshold: 1.65,
+  bloomStrength: 0.15,
+  bloomRadius: 0.32,
   /** Luminance-strict Panavision horizontal anamorphic streak flare threshold & subtle gain. */
-  anamorphicThreshold: 2.42,
-  anamorphicStrength: 0.072,
+  anamorphicThreshold: 2.85,
+  anamorphicStrength: 0.042,
   /** Half-res single-pass depth-aware micro-contact AO strength (hardware WebGL2 only). */
   aoStrength: 0.68,
   /** Optical edge vignette anchored in obsidian (#0D0A08). */
@@ -505,8 +505,11 @@ class AnamorphicStreakPass extends Pass {
         void main() {
           vec3 base = texture2D(tDiffuse, vUv).rgb;
           vec3 streak = texture2D(tStreak, vUv).rgb;
-          vec3 tint = vec3(1.08, 0.95, 0.78);
-          float gain = uStrength * (1.0 + uBoost * 0.35);
+          // Shift cinema Panavision flare from warm Apollo amber-gold -> electric plasma cyan during overdrive nitro!
+          vec3 warmTint = vec3(1.12, 0.94, 0.72);
+          vec3 plasmaTint = vec3(0.55, 1.18, 1.55);
+          vec3 tint = mix(warmTint, plasmaTint, clamp(uBoost * 0.85, 0.0, 1.0));
+          float gain = uStrength * (1.28 + uBoost * 1.15);
           gl_FragColor = vec4(base + streak * tint * gain, 1.0);
         }
       `,
@@ -539,13 +542,14 @@ class AnamorphicStreakPass extends Pass {
     this.quad.render(renderer);
 
     this.blurMat.uniforms.tDiffuse.value = this.rtA.texture;
-    this.blurMat.uniforms.uStepX.value = 1.25 / rw;
+    this.blurMat.uniforms.uStepX.value = 1.75 / rw;
     this.quad.material = this.blurMat;
     renderer.setRenderTarget(this.rtB);
     this.quad.render(renderer);
 
+    // Wide horizon-spanning Panavision flare pass in just 2 separable blurs (33% fewer passes!)
     this.blurMat.uniforms.tDiffuse.value = this.rtB.texture;
-    this.blurMat.uniforms.uStepX.value = 2.85 / rw;
+    this.blurMat.uniforms.uStepX.value = 4.6 / rw;
     renderer.setRenderTarget(this.rtA);
     this.quad.render(renderer);
 
@@ -563,6 +567,225 @@ class AnamorphicStreakPass extends Pass {
     this.extractMat.dispose();
     this.blurMat.dispose();
     this.compositeMat.dispose();
+  }
+}
+
+const HALTON_2_3: ReadonlyArray<readonly [number, number]> = [
+  [0.5 - 0.5, 0.333333 - 0.5],
+  [0.25 - 0.5, 0.666667 - 0.5],
+  [0.75 - 0.5, 0.111111 - 0.5],
+  [0.125 - 0.5, 0.444444 - 0.5],
+  [0.625 - 0.5, 0.777778 - 0.5],
+  [0.375 - 0.5, 0.222222 - 0.5],
+  [0.875 - 0.5, 0.555556 - 0.5],
+  [0.0625 - 0.5, 0.888889 - 0.5],
+];
+
+/**
+ * Lightweight zero-velocity-buffer Temporal Anti-Aliasing (TAA) pass operating in linear HDR
+ * right before OutputPass. Uses YCoCg 3x3 neighborhood color clamping + camera-cut / resize
+ * history invalidation so moving edges stabilize crisply without ghosting smears.
+ * Allocates its HalfFloat history target lazily so `smooth` / disabled presets pay zero VRAM.
+ */
+class TemporalAAPass extends Pass {
+  private historyRT: THREE.WebGLRenderTarget | null = null;
+  private width: number;
+  private height: number;
+  private readonly resolveMat: THREE.ShaderMaterial;
+  private readonly copyMat: THREE.ShaderMaterial;
+  private readonly quad: FullScreenQuad;
+  private historyValid = false;
+  private haltonIdx = 0;
+  private savedProj0 = 0;
+  private savedProj5 = 0;
+  private savedProj8 = 0;
+  private savedProj9 = 0;
+  private jitterApplied = false;
+  public feedback = 0.82;
+
+  constructor(width: number, height: number) {
+    super();
+    this.needsSwap = true;
+    this.width = Math.max(1, width);
+    this.height = Math.max(1, height);
+
+    const vtx = `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `;
+
+    this.resolveMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tCurrent: { value: null },
+        tHistory: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / this.width, 1 / this.height) },
+        uFeedback: { value: 0.82 },
+        uHistoryValid: { value: 0.0 },
+      },
+      vertexShader: vtx,
+      fragmentShader: `
+        uniform sampler2D tCurrent;
+        uniform sampler2D tHistory;
+        uniform vec2 uTexel;
+        uniform float uFeedback;
+        uniform float uHistoryValid;
+        varying vec2 vUv;
+
+        vec3 rgbToYCoCg(vec3 c) {
+          float y = dot(c, vec3(0.25, 0.5, 0.25));
+          float co = dot(c, vec3(0.5, 0.0, -0.5));
+          float cg = dot(c, vec3(-0.25, 0.5, -0.25));
+          return vec3(y, co, cg);
+        }
+
+        vec3 yCoCgToRgb(vec3 c) {
+          float t = c.x - c.z;
+          return max(vec3(0.0), vec3(t + c.y, c.x + c.z, t - c.y));
+        }
+
+        void main() {
+          vec3 curr = texture2D(tCurrent, vUv).rgb;
+          if (uHistoryValid < 0.5) {
+            gl_FragColor = vec4(curr, 1.0);
+            return;
+          }
+          vec3 hist = texture2D(tHistory, vUv).rgb;
+
+          // 3x3 cross+corner YCoCg neighborhood min/max clamp eliminates ghosting trails!
+          vec3 c0 = rgbToYCoCg(curr);
+          vec3 nMin = c0;
+          vec3 nMax = c0;
+          vec2 offs[4];
+          offs[0] = vec2( uTexel.x, 0.0);
+          offs[1] = vec2(-uTexel.x, 0.0);
+          offs[2] = vec2(0.0,  uTexel.y);
+          offs[3] = vec2(0.0, -uTexel.y);
+          for (int i = 0; i < 4; i++) {
+            vec3 s = rgbToYCoCg(texture2D(tCurrent, clamp(vUv + offs[i], 0.001, 0.999)).rgb);
+            nMin = min(nMin, s);
+            nMax = max(nMax, s);
+          }
+          vec3 hY = clamp(rgbToYCoCg(hist), nMin, nMax);
+          vec3 clampedHist = yCoCgToRgb(hY);
+
+          // Automatically dial back history weight when luminance changes rapidly (motion edges / flashes)
+          float currL = c0.x;
+          float histL = rgbToYCoCg(hist).x;
+          float diff = abs(currL - histL) / max(0.05, max(currL, histL));
+          float adaptiveFb = uFeedback * (1.0 - smoothstep(0.08, 0.45, diff) * 0.72);
+          gl_FragColor = vec4(mix(curr, clampedHist, adaptiveFb), 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.copyMat = new THREE.ShaderMaterial({
+      uniforms: {
+        tDiffuse: { value: null },
+      },
+      vertexShader: vtx,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        varying vec2 vUv;
+        void main() {
+          gl_FragColor = texture2D(tDiffuse, vUv);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false,
+    });
+
+    this.quad = new FullScreenQuad(this.resolveMat);
+  }
+
+  public applyJitter(camera: THREE.Camera): void {
+    if (!this.enabled || !(camera instanceof THREE.PerspectiveCamera)) return;
+    const e = camera.projectionMatrix.elements;
+    this.savedProj0 = e[0];
+    this.savedProj5 = e[5];
+    this.savedProj8 = e[8];
+    this.savedProj9 = e[9];
+    const [jx, jy] = HALTON_2_3[this.haltonIdx];
+    this.haltonIdx = (this.haltonIdx + 1) & 7;
+    e[8] += (jx * 2.0) / Math.max(1, this.width);
+    e[9] += (jy * 2.0) / Math.max(1, this.height);
+    this.jitterApplied = true;
+  }
+
+  public restoreJitter(camera: THREE.Camera): void {
+    if (!this.jitterApplied || !(camera instanceof THREE.PerspectiveCamera)) return;
+    const e = camera.projectionMatrix.elements;
+    e[0] = this.savedProj0;
+    e[5] = this.savedProj5;
+    e[8] = this.savedProj8;
+    e[9] = this.savedProj9;
+    this.jitterApplied = false;
+  }
+
+  public resetHistory(): void {
+    this.historyValid = false;
+  }
+
+  private ensureHistory(): THREE.WebGLRenderTarget {
+    if (!this.historyRT) {
+      this.historyRT = new THREE.WebGLRenderTarget(this.width, this.height, {
+        type: THREE.HalfFloatType,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false,
+      });
+      this.historyValid = false;
+    }
+    return this.historyRT;
+  }
+
+  public override setSize(width: number, height: number): void {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    if (w === this.width && h === this.height) return;
+    this.width = w;
+    this.height = h;
+    this.resolveMat.uniforms.uTexel.value.set(1 / w, 1 / h);
+    if (this.historyRT) {
+      this.historyRT.setSize(w, h);
+    }
+    this.historyValid = false;
+  }
+
+  public override render(
+    renderer: THREE.WebGLRenderer,
+    writeBuffer: THREE.WebGLRenderTarget,
+    readBuffer: THREE.WebGLRenderTarget
+  ): void {
+    const histRT = this.ensureHistory();
+    this.resolveMat.uniforms.tCurrent.value = readBuffer.texture;
+    this.resolveMat.uniforms.tHistory.value = histRT.texture;
+    this.resolveMat.uniforms.uFeedback.value = this.feedback;
+    this.resolveMat.uniforms.uHistoryValid.value = this.historyValid ? 1.0 : 0.0;
+
+    this.quad.material = this.resolveMat;
+    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+    this.quad.render(renderer);
+
+    if (!this.renderToScreen) {
+      this.copyMat.uniforms.tDiffuse.value = writeBuffer.texture;
+      this.quad.material = this.copyMat;
+      renderer.setRenderTarget(histRT);
+      this.quad.render(renderer);
+      this.historyValid = true;
+    }
+  }
+
+  public override dispose(): void {
+    this.historyRT?.dispose();
+    this.historyRT = null;
+    this.resolveMat.dispose();
+    this.copyMat.dispose();
   }
 }
 
@@ -586,8 +809,12 @@ export interface CinematicPostPipeline {
     vignetteEnabled?: boolean;
     colorGradingEnabled?: boolean;
     contrast?: number;
-    gradeProfile?: 'wasteland' | 'mdx';
+    gradeProfile?: 'wasteland' | 'mdx' | 'frontier';
+    energyPulse?: number;
+    taaEnabled?: boolean;
+    taaReset?: boolean;
   }) => void;
+  renderFrame: (camera?: THREE.Camera) => void;
   setSize: (width: number, height: number) => void;
   setPixelRatio: (ratio: number) => void;
   dispose: () => void;
@@ -747,8 +974,8 @@ export function createCinematicPostPipeline(
               float t = uTime * 19.0 + float(i) * 2.1;
               float rx = sin(vUv.y * 92.0 - t + sin(vUv.x * 46.0 + uTime * 6.5) * 1.4);
               float ry = cos(vUv.x * 84.0 + uTime * 9.0 - vUv.y * 62.0);
-              float amp = env * src.w * uHeat * 0.0038;
-              heatOff += vec2(rx / aspect, ry * 0.55) * amp;
+              float amp = env * src.w * uHeat * 0.0014;
+              heatOff += vec2(rx / aspect, ry * 0.45) * amp;
             }
           }
           uv = clamp(uv + heatOff, 0.001, 0.999);
@@ -775,7 +1002,7 @@ export function createCinematicPostPipeline(
 
         vec2 dir = uv - uCenter;
         float dist = length(dir);
-        float edgeMask = smoothstep(0.20, 0.76, dist);
+        float edgeMask = smoothstep(0.28, 0.80, dist);
         vec2 stepVec = dir * (uStrength * edgeMask * 0.015);
         vec4 acc = texture2D(tDiffuse, uv) * 0.20;
         acc += texture2D(tDiffuse, clamp(uv - stepVec * 0.24, 0.001, 0.999)) * 0.17;
@@ -791,6 +1018,11 @@ export function createCinematicPostPipeline(
   };
   const motionHeatShockPass = new ShaderPass(motionHeatShockShader);
   composer.addPass(motionHeatShockPass);
+
+  // 5b. Lightweight linear-HDR Temporal Anti-Aliasing (lazy HalfFloat history RT, disabled on smooth/iGPU!)
+  const taaPass = new TemporalAAPass(composer.readBuffer.width, composer.readBuffer.height);
+  taaPass.enabled = false;
+  composer.addPass(taaPass);
 
   // 6. Single ACES Filmic tone mapping + linear -> sRGB display space (zero double-tonemapping)
   const outputPass = new OutputPass();
@@ -810,6 +1042,7 @@ export function createCinematicPostPipeline(
       uGradeMix: { value: 1.0 },
       uMdxMix: { value: 0.0 },
       uImpact: { value: 0.0 },
+      uEnergyPulse: { value: 0.0 },
       uObsidian: {
         value: new THREE.Color(
           WASTELAND_PALETTE_RGB.obsidian.r,
@@ -858,6 +1091,7 @@ export function createCinematicPostPipeline(
       uniform float uGradeMix;
       uniform float uMdxMix;
       uniform float uImpact;
+      uniform float uEnergyPulse;
       uniform vec3 uObsidian;
       uniform vec3 uBone;
       uniform vec3 uRust;
@@ -876,8 +1110,8 @@ export function createCinematicPostPipeline(
         vec2 vigCoord = vec2(centered.x * aspect * 0.78, centered.y * 1.02);
         float r2 = dot(centered, centered);
 
-        float breathe = 1.0 + uBoost * 0.10 * sin(uTime * 11.5);
-        vec2 caOffset = centered * (uChroma * breathe * (0.38 + 4.15 * r2) * (1.0 + uImpact * 1.85));
+        float breathe = 1.0 + uBoost * 0.14 * sin(uTime * 12.5);
+        vec2 caOffset = centered * (uChroma * breathe * (0.38 + 4.35 * r2) * (1.0 + uImpact * 2.15 + uEnergyPulse * 1.45));
         float rCh = texture2D(tDiffuse, clamp(vUv + caOffset, 0.001, 0.999)).r;
         float gCh = texture2D(tDiffuse, vUv).g;
         float bCh = texture2D(tDiffuse, clamp(vUv - caOffset, 0.001, 0.999)).b;
@@ -968,11 +1202,16 @@ export function createCinematicPostPipeline(
         float cAmt = 1.0 + (uContrast - 1.0) * nonBlack;
         col = clamp((col - 0.5) * cAmt + 0.5, 0.0, 1.0);
 
-        // 7. Optical elliptical vignette anchored in Obsidian (#0D0A08)
+        // 7. Optical elliptical vignette anchored in Obsidian (#0D0A08) + subtle electric overdrive edge pulse
         if (uVignette > 0.001) {
           float vigDist = length(vigCoord);
           float vig = smoothstep(0.46, 1.18, vigDist) * uVignette;
           col = mix(col, uObsidian * 0.42, vig);
+          float edgeEnergy = smoothstep(0.56, 1.16, vigDist) * clamp(uBoost * 0.22 + uEnergyPulse * 0.34, 0.0, 0.42);
+          if (edgeEnergy > 0.002) {
+            vec3 energyCol = mix(vec3(0.08, 0.56, 1.0), vec3(1.0, 0.72, 0.18), uEnergyPulse * 0.45);
+            col += energyCol * edgeEnergy * 0.34;
+          }
         }
 
         // 8. Animated dual-scale silver-halide film grain
@@ -1013,7 +1252,15 @@ export function createCinematicPostPipeline(
       colorGradingEnabled = true,
       contrast = POST_PROCESS_DEFAULTS.contrast,
       gradeProfile = 'wasteland',
+      energyPulse = 0,
+      taaEnabled = false,
+      taaReset = false,
     }) {
+      const allowTaa = !skipAo && taaEnabled;
+      taaPass.enabled = allowTaa;
+      if (taaReset || !allowTaa) {
+        taaPass.resetHistory();
+      }
       const targetAo = skipAo ? 0 : (aoStrength ?? POST_PROCESS_DEFAULTS.aoStrength);
       microAoPass.strength = targetAo;
       microAoPass.enabled = !skipAo && targetAo > 0.01;
@@ -1054,11 +1301,24 @@ export function createCinematicPostPipeline(
         : 0;
       gradePass.uniforms.uGrain.value = filmGrainEnabled ? POST_PROCESS_DEFAULTS.grainStrength : 0;
       gradePass.uniforms.uVignette.value = vignetteEnabled ? POST_PROCESS_DEFAULTS.vignetteStrength : 0;
-      const isMdx = gradeProfile === 'mdx';
+      const isMdx = gradeProfile === 'mdx' || gradeProfile === 'frontier';
       gradePass.uniforms.uGradeMix.value = colorGradingEnabled && !isMdx ? 1.0 : 0.0;
       gradePass.uniforms.uMdxMix.value = colorGradingEnabled && isMdx ? 1.0 : 0.0;
       gradePass.uniforms.uContrast.value = contrast;
       gradePass.uniforms.uImpact.value = impactFlash;
+      gradePass.uniforms.uEnergyPulse.value = energyPulse;
+    },
+    renderFrame(cam) {
+      if (cam && taaPass.enabled) {
+        taaPass.applyJitter(cam);
+        try {
+          composer.render();
+        } finally {
+          taaPass.restoreJitter(cam);
+        }
+      } else {
+        composer.render();
+      }
     },
     setSize(w, h) {
       composer.setSize(w, h);
@@ -1067,6 +1327,7 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
+      taaPass.setSize(pw, ph);
       bloomPass.setSize(
         Math.max(1, Math.floor(w * bloomScale)),
         Math.max(1, Math.floor(h * bloomScale))
@@ -1083,6 +1344,7 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
+      taaPass.setSize(pw, ph);
       bloomPass.setSize(
         Math.max(1, Math.floor(pw * bloomScale)),
         Math.max(1, Math.floor(ph * bloomScale))
@@ -1096,6 +1358,7 @@ export function createCinematicPostPipeline(
       microAoPass.dispose();
       bloomPass.dispose();
       anamorphicPass.dispose();
+      taaPass.dispose();
       motionHeatShockPass.material.dispose();
       outputPass.dispose();
       gradePass.material.dispose();

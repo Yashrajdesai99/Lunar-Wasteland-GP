@@ -62,9 +62,15 @@ test('grid spawns are behind start line with clear spacing', () => {
 });
 
 test('all 6 selectable maps form valid closed loops with unique sections, distinct worlds, clearance, and safe spawns', () => {
-  assert.equal(MAP_IDS.length, 6);
+  assert.equal(MAP_IDS.length, 7);
   const envs = new Set(TRACK_MAPS.map((m) => m.environment));
-  assert.ok(envs.has('lunar') && envs.has('mars') && envs.has('europa') && envs.has('mdx'));
+  assert.ok(
+    envs.has('lunar') &&
+      envs.has('mars') &&
+      envs.has('europa') &&
+      envs.has('mdx') &&
+      envs.has('frontier')
+  );
   const seenLabels = new Set<string>();
 
   for (const mapId of MAP_IDS) {
@@ -72,8 +78,10 @@ test('all 6 selectable maps form valid closed loops with unique sections, distin
     const circuit = new CraterCircuit(480, mapId);
 
     assert.equal(circuit.mapId, mapId);
+    const maxLen = mapId === 'frontier' ? 6800 : 3800;
+    const minLen = mapId === 'frontier' ? 4800 : 2500;
     assert.ok(
-      circuit.totalLength >= 2500 && circuit.totalLength <= 3800,
+      circuit.totalLength >= minLen && circuit.totalLength <= maxLen,
       `${mapId} unexpected length: ${circuit.totalLength}`
     );
     assert.equal(circuit.checkpoints.length, 8);
@@ -151,4 +159,25 @@ test('MDX canyon map includes one shallow water crossing dipped below waterY wit
   const cliffRight = mdx.terrainHeightAt(crossing.x + 52, crossing.z);
   assert.ok(cliffLeft > bedAtCenter.groundY + 35, `Expected tall left canyon wall, got ${cliffLeft}`);
   assert.ok(cliffRight > bedAtCenter.groundY + 35, `Expected tall right canyon wall, got ${cliffRight}`);
+});
+
+test('FRONTIER expanded grand circuit includes interior bunker tunnel, oasis stream, and wide open playable radius', () => {
+  const frontier = new CraterCircuit(480, 'frontier');
+  assert.ok(frontier.totalLength >= 4800, `Expected extended frontier track >= 4800m, got ${frontier.totalLength}`);
+  assert.ok(frontier.worldPlayableRadius >= 1500, `Expected wide playable radius >= 1500m, got ${frontier.worldPlayableRadius}`);
+  assert.ok(frontier.config.tunnelRanges && frontier.config.tunnelRanges.length >= 1, 'Expected interior bunker tunnel range');
+  const crossing = frontier.config.streamCrossing;
+  assert.ok(crossing, 'Expected Alkali Oasis streamCrossing');
+  const bed = frontier.querySurface(crossing.x, crossing.z);
+  assert.ok(bed.groundY < crossing.waterY - 0.15, `Expected submerged stream bed below ${crossing.waterY}, got ${bed.groundY}`);
+  // Ensure no non-adjacent self-overlap anywhere on extended loop
+  let minSep = Infinity;
+  for (let i = 0; i < frontier.samples.length; i += 2) {
+    for (let j = i + 28; j < frontier.samples.length - 28; j += 2) {
+      const a = frontier.samples[i].position;
+      const b = frontier.samples[j].position;
+      minSep = Math.min(minSep, Math.hypot(a.x - b.x, a.z - b.z));
+    }
+  }
+  assert.ok(minSep > 45, `Expected clean track separation > 45m, got ${minSep.toFixed(1)}m`);
 });

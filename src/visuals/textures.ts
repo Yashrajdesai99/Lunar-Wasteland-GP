@@ -299,16 +299,19 @@ export interface ProceduralTexturePack {
   dispose: () => void;
 }
 
-export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePack {
+export function createProceduralTextures(
+  maxAnisotropy = 4,
+  compact = false
+): ProceduralTexturePack {
   const disposables: THREE.Texture[] = [];
   const aniso = Math.min(16, Math.max(1, maxAnisotropy));
 
   // ---------------------------------------------------------------------------
-  // 1. SEAMLESS LUNAR REGOLITH PBR SUITE (1024x1024 toroidal)
+  // 1. SEAMLESS LUNAR REGOLITH PBR SUITE (1024x1024 desktop / 512x512 compact)
   //    Multi-scale overlapping craters + bright ejecta rays + crisp rille shadows
   //    + micro-basalt breccia fragments + high dusty roughness vs glassy glints
   // ---------------------------------------------------------------------------
-  const REG_SIZE = 1024;
+  const REG_SIZE = compact ? 512 : 1024;
   const REG_MASK = REG_SIZE - 1;
   const regLen = REG_SIZE * REG_SIZE;
   const regHeight = new Float32Array(regLen);
@@ -631,7 +634,7 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   //    Deep dual-rutted compacted lunar tarmac/regolith tire grooves + aggregate
   //    + oil drips + heat-scorched boost-strip burns + weathered bone/cadmium dashes
   // ---------------------------------------------------------------------------
-  const TR_SIZE = 1024;
+  const TR_SIZE = compact ? 512 : 1024;
   const trRng = mulberry32(6143);
   const tg8 = makeGrid(8, trRng);
   const tg16 = makeGrid(16, trRng);
@@ -858,18 +861,19 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   // Re-apply subtle outer alpha feather safety pass so oil/drips never touch X borders
   tctx.save();
   tctx.globalCompositeOperation = 'destination-out';
-  const fadeL = tctx.createLinearGradient(0, 0, 120, 0);
+  const trScale = TR_SIZE / 1024;
+  const fadeL = tctx.createLinearGradient(0, 0, Math.round(120 * trScale), 0);
   fadeL.addColorStop(0, 'rgba(0,0,0,1)');
   fadeL.addColorStop(0.45, 'rgba(0,0,0,0.45)');
   fadeL.addColorStop(1, 'rgba(0,0,0,0)');
   tctx.fillStyle = fadeL;
-  tctx.fillRect(0, 0, 124, TR_SIZE);
-  const fadeR = tctx.createLinearGradient(TR_SIZE, 0, TR_SIZE - 120, 0);
+  tctx.fillRect(0, 0, Math.round(124 * trScale), TR_SIZE);
+  const fadeR = tctx.createLinearGradient(TR_SIZE, 0, TR_SIZE - Math.round(120 * trScale), 0);
   fadeR.addColorStop(0, 'rgba(0,0,0,1)');
   fadeR.addColorStop(0.45, 'rgba(0,0,0,0.45)');
   fadeR.addColorStop(1, 'rgba(0,0,0,0)');
   tctx.fillStyle = fadeR;
-  tctx.fillRect(TR_SIZE - 124, 0, 124, TR_SIZE);
+  tctx.fillRect(TR_SIZE - Math.round(124 * trScale), 0, Math.round(124 * trScale), TR_SIZE);
   tctx.restore();
 
   const trackMap = createConfiguredTexture(
@@ -896,8 +900,8 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   // ---------------------------------------------------------------------------
   // 3. ORBITAL PHOTOGRAPHY EARTH & CORIOLIS CYCLONE CLOUDS (1024x512 spherical)
   // ---------------------------------------------------------------------------
-  const EW = 1024;
-  const EH = 512;
+  const EW = compact ? 512 : 1024;
+  const EH = compact ? 256 : 512;
   const [eCanvas, ectx] = makeCanvas(EW, EH);
   const eImg = ectx.createImageData(EW, EH);
   const [ecCanvas, ecctx] = makeCanvas(EW, EH);
@@ -1927,7 +1931,7 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   paintWearAO.channel = 0;
 
   // ---------------------------------------------------------------------------
-  // 6c. HEAT-BLUED / VIOLET / STRAW TITANIUM EXHAUST SUITE (512x512)
+  // 6c. HEAT-BLUED / COPPER / STRAW TITANIUM EXHAUST SUITE (512x512)
   // ---------------------------------------------------------------------------
   const [beCanvas, bectx] = makeCanvas(PSIZE, PSIZE);
   const [berCanvas, berctx] = makeCanvas(PSIZE, PSIZE);
@@ -1939,7 +1943,7 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   beGrad.addColorStop(0.0, '#120E0D'); // carbon soot mouth
   beGrad.addColorStop(0.14, '#1B1A22'); // heat-charred dark slate
   beGrad.addColorStop(0.28, '#233868'); // electric cobalt heat-blue
-  beGrad.addColorStop(0.42, '#532864'); // iridescent violet-magenta temper
+  beGrad.addColorStop(0.42, '#345078'); // tempered steel-blue sheen
   beGrad.addColorStop(0.56, '#9B481E'); // burnt copper-rust
   beGrad.addColorStop(0.72, '#C89B4E'); // heat-straw gold
   beGrad.addColorStop(0.88, '#918A80'); // brushed titanium
@@ -2564,9 +2568,9 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   //    Horizontal U wraps seamlessly; V is ClampToEdge (band 0 at v=0..0.125).
   //    Per-band clamped Sobel normal prevents cross-band bleeding.
   // ---------------------------------------------------------------------------
-  const TS = 1024;
+  const TS = compact ? 512 : 1024;
   const TS_MASK = TS - 1;
-  const BAND_H = 128;
+  const BAND_H = TS >> 3;
   const trimHeight = new Float32Array(TS * TS);
   const [tsMapC, tsMapCtx] = makeCanvas(TS, TS);
   const tsMapImg = tsMapCtx.createImageData(TS, TS);

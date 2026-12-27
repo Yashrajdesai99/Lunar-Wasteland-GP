@@ -109,6 +109,7 @@ export interface TrackMapConfig {
   accentHex: string;
   secondaryHex: string;
   streamCrossing?: StreamCrossingDef;
+  tunnelRanges?: ReadonlyArray<{ startFrac: number; endFrac: number; label: string }>;
   fogHex?: number;
   fogDensity?: number;
   hemiSkyHex?: number;
@@ -323,7 +324,50 @@ export const SECTION_LABELS: Record<TrackSectionId, string> = {
 
 export const EARTH_DIRECTION: Vec3 = { x: 0, y: 0.145, z: -0.989 };
 
-export const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
+export const FRONTIER_POINTS: readonly ControlPoint[] = [
+  // 1. Alkali Oasis Start (wide cracked salt-flat straight heading -Z through mirror water crossing & Canyon Arch #1!)
+  { x: 0, y: 0, z: 0, halfWidth: 16.5, bankAngle: 0, section: 'scrap_colony_start' },
+  { x: 0, y: 0, z: -68, halfWidth: 16.5, bankAngle: 0, section: 'scrap_colony_start' },
+  { x: 0, y: -0.36, z: -118, halfWidth: 17.8, bankAngle: 0, section: 'scrap_colony_start' }, // Alkali Oasis mirror stream
+  { x: 0, y: 0, z: -168, halfWidth: 16.5, bankAngle: 0, section: 'scrap_colony_start' },
+  { x: 18, y: 1.5, z: -305, halfWidth: 16.2, bankAngle: -0.05, section: 'scrap_colony_start' },
+  { x: 82, y: 4.5, z: -495, halfWidth: 16.8, bankAngle: -0.14, section: 'scrap_colony_start' },
+
+  // 2. Refinery Bowl (sweeping high-banked northern desert amphitheater orbiting the colossal Burning Refinery!)
+  { x: 245, y: 11.5, z: -655, halfWidth: 18.2, bankAngle: -0.28, section: 'crater_bowl' },
+  { x: 485, y: 18.5, z: -715, halfWidth: 18.8, bankAngle: -0.35, section: 'crater_bowl' },
+  { x: 725, y: 17.0, z: -610, halfWidth: 18.2, bankAngle: -0.32, section: 'crater_bowl' },
+  { x: 855, y: 11.0, z: -405, halfWidth: 17.2, bankAngle: -0.25, section: 'crater_bowl' },
+  { x: 825, y: 6.5, z: -185, halfWidth: 16.2, bankAngle: -0.18, section: 'crater_bowl' },
+  { x: 695, y: 4.8, z: 5, halfWidth: 15.8, bankAngle: -0.08, section: 'crater_bowl' },
+
+  // 3. Interior Bunker Tunnel -> Black Canyon -> Iron Graveyard!
+  { x: 565, y: 3.2, z: 145, halfWidth: 11.4, bankAngle: 0.08, section: 'bone_pass' }, // Bunker portal entry
+  { x: 505, y: 4.5, z: 295, halfWidth: 11.2, bankAngle: 0.04, section: 'bone_pass' }, // Interior bunker skylight run
+  { x: 525, y: 5.0, z: 455, halfWidth: 11.2, bankAngle: -0.05, section: 'bone_pass' }, // Bunker exit into gorge
+  { x: 655, y: 6.8, z: 580, halfWidth: 12.6, bankAngle: -0.14, section: 'bone_pass' }, // Black Canyon under Bridge Ruin
+  { x: 750, y: 9.0, z: 735, halfWidth: 13.4, bankAngle: -0.20, section: 'bone_pass' }, // Iron Graveyard outer bend
+  { x: 590, y: 7.4, z: 860, halfWidth: 13.8, bankAngle: -0.22, section: 'bone_pass' }, // Container yard sweep
+  { x: 375, y: 5.8, z: 830, halfWidth: 14.2, bankAngle: -0.10, section: 'bone_pass' },
+
+  // 4. Scrapyard Leap (massive launch -X past Giant Scrapyard Tower & glowing amber beacon!)
+  { x: 205, y: 7.5, z: 755, halfWidth: 15.2, bankAngle: 0, section: 'the_jump' },
+  { x: 82, y: 24.0, z: 755, halfWidth: 15.8, bankAngle: 0, section: 'the_jump' }, // High launch lip
+  { x: -30, y: 14.5, z: 755, halfWidth: 17.5, bankAngle: 0, section: 'the_jump' }, // Ravine airspace
+  { x: -162, y: 3.5, z: 755, halfWidth: 19.2, bankAngle: 0, section: 'the_jump' }, // Broad landing bowl
+
+  // 5. Scarred Dunes Run (blistering extended dune sprint past buried tanker & radar dish back to Alkali Oasis!)
+  { x: -375, y: 5.0, z: 735, halfWidth: 17.8, bankAngle: -0.20, section: 'earthrise_straight' },
+  { x: -615, y: 11.5, z: 575, halfWidth: 18.0, bankAngle: -0.28, section: 'earthrise_straight' },
+  { x: -665, y: 13.5, z: 325, halfWidth: 17.5, bankAngle: -0.22, section: 'earthrise_straight' },
+  { x: -535, y: 8.0, z: 95, halfWidth: 17.0, bankAngle: -0.14, section: 'earthrise_straight' },
+  { x: -315, y: 3.2, z: 135, halfWidth: 16.8, bankAngle: 0.12, section: 'earthrise_straight' },
+  { x: -135, y: 1.0, z: 245, halfWidth: 17.0, bankAngle: 0.04, section: 'earthrise_straight' },
+  { x: 0, y: 0, z: 195, halfWidth: 16.5, bankAngle: 0, section: 'earthrise_straight' },
+  { x: 0, y: 0, z: 105, halfWidth: 16.5, bankAngle: 0, section: 'earthrise_straight' },
+] as const;
+
+const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
   crater_circuit: {
     id: 'crater_circuit',
     environment: 'lunar',
@@ -715,9 +759,9 @@ export const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
       earthRimHex: 0xf2b26b,
       earthRimIntensity: 0.72,
       boostPrimaryHex: 0x38bdf8,
-      boostSecondaryHex: 0xf472b6,
-      boostPadRgbA: [0.95, 0.28, 0.68],
-      boostPadRgbB: [0.22, 0.86, 1.0],
+      boostSecondaryHex: 0xe6f4ff,
+      boostPadRgbA: [0.12, 0.56, 0.92],
+      boostPadRgbB: [0.76, 0.94, 1.0],
       dustLitHex: 0xd8f0ff,
       dustShadowHex: 0x1c3f63,
       dustBankLitRgb: [0.76, 0.90, 1.0],
@@ -741,7 +785,7 @@ export const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
     mtnCrestRgb: [0.58, 0.78, 0.94],
     horizonLabel: 'JUPITER',
     accentHex: '#38BDF8',
-    secondaryHex: '#F472B6',
+    secondaryHex: '#D4ECFC',
   },
   mdx: {
     id: 'mdx',
@@ -842,6 +886,114 @@ export const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
     horizonLabel: 'SUN',
     accentHex: '#C84B24',
     secondaryHex: '#E03A1E',
+  },
+  frontier: {
+    id: 'frontier',
+    environment: 'frontier',
+    name: 'THE LAST FRONTIER',
+    controlPoints: FRONTIER_POINTS,
+    sectionLabels: {
+      scrap_colony_start: 'ALKALI OASIS',
+      crater_bowl: 'REFINERY BOWL',
+      bone_pass: 'BUNKER & CANYON',
+      the_jump: 'SCRAPYARD LEAP',
+      earthrise_straight: 'SCARRED DUNES',
+    },
+    craterCenter: { x: 420, y: -10, z: -340 },
+    craters: [
+      { x: 420, z: -340, radius: 220, depth: 22, rimHeight: 15.0, erosionPhase: 0.4, erosionFreq: 6 },
+      { x: -290, z: -260, radius: 120, depth: 17, rimHeight: 12.5, erosionPhase: 1.2, erosionFreq: 5 },
+      { x: -340, z: 420, radius: 145, depth: 20, rimHeight: 14.5, erosionPhase: 0.9, erosionFreq: 6 },
+      { x: 960, z: -560, radius: 165, depth: 26, rimHeight: 20.0, erosionPhase: 2.1, erosionFreq: 6 },
+      { x: 920, z: 540, radius: 150, depth: 24, rimHeight: 18.0, erosionPhase: 4.1, erosionFreq: 5 },
+      { x: -780, z: 620, radius: 145, depth: 20, rimHeight: 16.0, erosionPhase: 3.4, erosionFreq: 7 },
+      { x: 240, z: -900, radius: 138, depth: 20, rimHeight: 15.5, erosionPhase: 2.8, erosionFreq: 6 },
+      { x: 80, z: 980, radius: 128, depth: 19, rimHeight: 14.5, erosionPhase: 0.7, erosionFreq: 5 },
+      { x: -860, z: 40, radius: 160, depth: 24, rimHeight: 18.5, erosionPhase: 4.9, erosionFreq: 6 },
+      { x: 1010, z: -40, radius: 135, depth: 20, rimHeight: 16.0, erosionPhase: 3.9, erosionFreq: 5 },
+      { x: 185, z: 180, radius: 92, depth: 12, rimHeight: 7.5, erosionPhase: 1.9, erosionFreq: 5 },
+      { x: 110, z: 485, radius: 74, depth: 10, rimHeight: 6.5, erosionPhase: 2.6, erosionFreq: 6 },
+    ],
+    basaltPockets: [
+      [420, -340, 115],
+      [-45, 625, 85],
+      [560, 290, 90],
+      [-260, -280, 75],
+    ],
+    // Crisp golden-afternoon sun casting long soft shadows across Refinery, Bunker, Arch & Bridge
+    sunOffset: { x: 195, y: 78, z: -265 },
+    boostSpots: [
+      { frac: 0.08, laneFrac: 0.0 },
+      { frac: 0.19, laneFrac: 0.35 },
+      { frac: 0.28, laneFrac: -0.35 },
+      { frac: 0.39, laneFrac: 0.0 }, // inside Interior Bunker Tunnel!
+      { frac: 0.45, laneFrac: 0.0 }, // Bunker exit surge!
+      { frac: 0.56, laneFrac: 0.28 },
+      { frac: 0.65, laneFrac: 0.0 },
+      { frac: 0.77, laneFrac: -0.34 },
+      { frac: 0.87, laneFrac: 0.32 },
+      { frac: 0.94, laneFrac: 0.0 },
+    ],
+    dustDevilSeeds: [
+      [-185, -390, 1.0, 1.6, 22, -12, 0.14, 0.5],
+      [340, -520, 0.95, 1.5, -24, 14, 0.13, 2.1],
+      [620, 320, 1.15, 1.65, 16, -18, 0.14, 3.8],
+      [-420, 390, 1.22, 1.72, 26, -14, 0.12, 5.0],
+      [180, 120, 0.85, 1.38, -14, 16, 0.11, 1.4],
+    ],
+    streamCrossing: {
+      x: 0,
+      z: -118,
+      halfLength: 24,
+      halfWidth: 36,
+      waterY: -0.05,
+      bedDepth: 0.34,
+    },
+    tunnelRanges: [
+      { startFrac: 0.372, endFrac: 0.448, label: 'SECTOR 04 // BUNKER TUNNEL' },
+    ],
+    palette: {
+      highlandHex: 0xc99c6b,
+      basaltHex: 0x5c3e2c,
+      ejectaHex: 0xe2c396,
+      cliffHex: 0x8f4b2c,
+      colonyDustHex: 0xc68a52,
+      roadEdgeHex: 0xc29567,
+      solarShadowHex: 0x3b2416,
+      sodiumBounceHex: 0xe5a55e,
+      roadMatHex: 0x544a42,
+      sunColorHex: 0xffe8c6,
+      sunIntensity: 2.85,
+      earthRimHex: 0x7fb2d9,
+      earthRimIntensity: 0.48,
+      boostPrimaryHex: 0xf29f2e,
+      boostSecondaryHex: 0xf2c200,
+      boostPadRgbA: [0.92, 0.46, 0.12],
+      boostPadRgbB: [0.98, 0.84, 0.24],
+      dustLitHex: 0xdcb486,
+      dustShadowHex: 0x5c3a24,
+      dustBankLitRgb: [0.86, 0.70, 0.52],
+      dustBankShadowRgb: [0.34, 0.21, 0.13],
+      godRayRgbA: [1.0, 0.74, 0.42],
+      godRayRgbB: [1.0, 0.93, 0.78],
+      skyTintRgb: [0.68, 0.66, 0.64],
+    },
+    fogHex: 0xceb08d,
+    fogDensity: 0.00084,
+    hemiSkyHex: 0x9ab8d8,
+    hemiGroundHex: 0x6e482b,
+    hemiIntensity: 0.68,
+    wispColorHex: 0xd8b288,
+    wispOpacity: 0.18,
+    rockColorHex: 0x9c5938,
+    terrainRoughness: 0.94,
+    terrainMetalness: 0.02,
+    terrainEnvIntensity: 0.26,
+    mtnBaseRgb: [0.24, 0.14, 0.09],
+    mtnCrestRgb: [0.76, 0.58, 0.42],
+    horizonLabel: 'SUN',
+    accentHex: '#D97A36',
+    secondaryHex: '#F2C200',
   },
 };
 
@@ -1326,6 +1478,57 @@ export class CraterCircuit {
     // Depress underlying heightmap bed safely below the sculpted road ribbon so coarse terrain triangles
     // can never poke upward through the starting grid, banking, or car wheels!
     const bedY = q.groundY - 0.95;
+
+    // Dedicated multi-biome sculpted wasteland profile for THE LAST FRONTIER:
+    //  - Sweeping wind-carved sand dunes on SW/West
+    //  - Flat engineered industrial bowls for Burning Refinery (NE) & Scrapyard Leap (S)
+    //  - Towering stratified sandstone cliffs flanking Black Canyon (SE)!
+    if (this.config.environment === 'frontier') {
+      const frBedY = q.groundY - 1.65;
+      const cr = this.config.streamCrossing;
+      if (cr) {
+        const dWater = Math.hypot((x - cr.x) * 0.85, z - cr.z);
+        if (dWater < cr.halfWidth + 8) {
+          return { height: cr.waterY - cr.bedDepth - 0.12, basalt: 0.18, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
+        }
+      }
+      const over = roadDist - (trackEdge + 15.5);
+      if (over <= 0) {
+        return { height: frBedY, basalt: 0.18, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
+      }
+      const strataN = fbm2(x * 0.0075 + 2.4, z * 0.0075 - 4.1);
+      const ridgeN = ridged2(x * 0.012 - 3.6, z * 0.012 + 5.1);
+      const fine = fbm2(x * 0.048, z * 0.048) * 1.1;
+      // Flat engineered yards for Burning Refinery, Helipad Depot, and Desert Radar Array
+      const distRef = Math.hypot(x - 420, z + 340);
+      const refFlat = Math.max(0, 1 - Math.max(0, (distRef - 85) / 115));
+      const distDepot = Math.hypot(x + 215, z + 295);
+      const depotFlat = Math.max(0, 1 - Math.max(0, (distDepot - 55) / 90));
+      const distRadar = Math.hypot(x + 240, z - 360);
+      const radarFlat = Math.max(0, 1 - Math.max(0, (distRadar - 50) / 80));
+      const flatMask = Math.max(refFlat, depotFlat, radarFlat);
+      // Tall sandstone gorge walls framing Black Canyon & Bunker Tunnel approaches (SE sector)
+      const cxT = Math.max(0, Math.min(1, (x - 420) / 155));
+      const czT = Math.max(0, Math.min(1, (z - 80) / 160));
+      const inCanyon = cxT * czT;
+
+      const riseT = Math.min(1, over / 68);
+      const duneH = Math.pow(riseT, 1.12) * (12 + strataN * 8.5 + ridgeN * 7.5);
+      const canyonH = Math.pow(riseT, 0.82) * (46 + strataN * 16 + ridgeN * 15) + Math.sin(riseT * Math.PI * 3.0) * 2.4 * riseT * (1 - riseT * 0.35);
+      // Vast climbable interior desert floor (kept gentle so Explore mode feels epic & fast!)
+      const loopD = Math.hypot(x - this.terrainCenterX, z - this.terrainCenterZ);
+      const farT = Math.max(0, Math.min(1, (loopD - 980) / 360));
+      const outerMountains = farT * (38 + ridgeN * 54 + strataN * 26);
+      const rawH = (duneH * (1 - inCanyon) + canyonH * inCanyon) * (1 - flatMask * 0.90) + outerMountains;
+      return {
+        height: frBedY + rawH + fine * Math.min(1, over / 28) * (1 - flatMask * 0.7),
+        basalt: Math.max(0, Math.min(1, 0.25 + strataN * 0.35 + flatMask * 0.45)),
+        ejecta: Math.max(0, Math.min(1, riseT * 0.72 * (1 - flatMask * 0.6))),
+        rimFactor: Math.max(0, Math.min(1, Math.pow(riseT, 0.6) * (0.4 + inCanyon * 0.6))),
+        roadDist,
+        trackEdge,
+      };
+    }
 
     // Dedicated deep carved sandstone canyon profile for MDX (steep layered valley walls flanking the dusty path!)
     if (this.config.environment === 'mdx') {

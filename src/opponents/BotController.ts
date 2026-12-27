@@ -1,6 +1,7 @@
 import type { BotProfile, DifficultyConfig, Quat, Vec3 } from '../game/types';
 import { PHYSICS_CONSTANTS } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
+import type { GroundHitOut, GroundSamplerFn } from '../track/meshRaycaster';
 import type { OpponentController, OpponentState, OpponentUpdateContext } from './OpponentController';
 
 function yawPitchRollToQuat(yaw: number, pitch: number, roll: number): Quat {
@@ -49,6 +50,17 @@ export class BotController implements OpponentController {
   private readonly profile: BotProfile;
   private readonly circuit: CraterCircuit;
   private difficulty: DifficultyConfig;
+  public groundSampler: GroundSamplerFn | null = null;
+  private readonly gHit: GroundHitOut = {
+    hit: false,
+    y: 0,
+    nx: 0,
+    ny: 1,
+    nz: 0,
+    looseSand: false,
+    surface: 'road',
+    sampleIndex: 0,
+  };
 
   private pos: Vec3 = { x: 0, y: 0, z: 0 };
   private vel: Vec3 = { x: 0, y: 0, z: 0 };
@@ -137,6 +149,13 @@ export class BotController implements OpponentController {
     this.pos.z += dz;
   }
 
+  private sampleBotGroundY(x: number, y: number, z: number, fallbackY: number): number {
+    if (!this.groundSampler) return fallbackY;
+    const ok = this.groundSampler(x, y, z, this.gHit, this.sampleHint);
+    if (!ok) return fallbackY;
+    return this.gHit.y - (this.gHit.looseSand ? 0.04 : 0.008);
+  }
+
   public clampToTrack(): void {
     const surface = this.circuit.querySurface(this.pos.x, this.pos.z, this.sampleHint);
     this.sampleHint = surface.sampleIndex;
@@ -147,8 +166,9 @@ export class BotController implements OpponentController {
       this.pos.x -= surface.right.x * sign * overshoot;
       this.pos.z -= surface.right.z * sign * overshoot;
     }
-    if (this.pos.y < surface.groundY) {
-      this.pos.y = surface.groundY;
+    const gY = this.sampleBotGroundY(this.pos.x, this.pos.y, this.pos.z, surface.groundY);
+    if (this.pos.y < gY) {
+      this.pos.y = gY;
     }
   }
 
@@ -199,10 +219,10 @@ export class BotController implements OpponentController {
     this.s = surface.s;
 
     if (!ctx.racingActive) {
-      // Idle rumble at start line
-      this.pos.y = surface.groundY;
+      // Idle rumble at start line flush on top of rendered road mesh
+      this.pos.y = this.sampleBotGroundY(this.pos.x, this.pos.y, this.pos.z, surface.groundY);
       this.pitch = Math.atan2(surface.tangent.y, Math.hypot(surface.tangent.x, surface.tangent.z));
-      this.roll = 0;
+      this.roll = surface.right.y;
       this.speedMs = 0;
       return;
     }
@@ -421,12 +441,12 @@ export class BotController implements OpponentController {
       this.vel.x *= k;
       this.vel.z *= k;
     }
-    this.vel.y = clamp(this.vel.y, -32, 26);
+    this.vel.y = clamp(this.vel.y, -32, 10.5);
 
-    // Integrate motion + lunar gravity (5.5 m/s²)
+    // Integrate motion + lunar gravity (planted downforce off-jump)
     this.pos.x += this.vel.x * dt;
     this.pos.z += this.vel.z * dt;
-    this.vel.y -= PHYSICS_CONSTANTS.gravity * dt;
+    this.vel.y -= PHYSICS_CONSTANTS.gravity * (this.airborne && this.vel.y < 0 ? 1.45 : 1.15) * dt;
     this.pos.y += this.vel.y * dt;
 
     // Re-query surface after moving
@@ -477,20 +497,22 @@ export class BotController implements OpponentController {
       this.gapStuckTimer = 0;
     }
 
-    // Ground & Jump contact
+    // Ground & Jump contact locked directly to rendered road/sand mesh surface (no over-jumping!)
+    const botGroundY = this.sampleBotGroundY(this.pos.x, this.pos.y, this.pos.z, post.groundY);
+    const botSample = this.circuit.samples[post.sampleIndex];
+    const onBotRamp = Boolean(botSample?.isRamp || post.isGap);
     const wasAirborne = this.airborne;
-    if (this.pos.y <= post.groundY + 0.04) {
-      this.pos.y = post.groundY;
-      const slopeVy = (this.vel.x * post.tangent.x + this.vel.z * post.tangent.z) * (post.tangent.y / Math.max(0.2, Math.hypot(post.tangent.x, post.tangent.z)));
+    if (this.pos.y <= botGroundY + (wasAirborne ? 0.06 : 0.2)) {
+      this.pos.y = botGroundY;
+      const rawSlopeVy = (this.vel.x * post.tangent.x + this.vel.z * post.tangent.z) * (post.tangent.y / Math.max(0.2, Math.hypot(post.tangent.x, post.tangent.z)));
       if (wasAirborne && this.vel.y < -3.5) {
         // Hard landing slight scrub
         this.vel.x *= 0.96;
         this.vel.z *= 0.96;
       }
-      // On ramp lip heading into gap, launch upward naturally!
-      this.vel.y = Math.max(0, slopeVy);
+      this.vel.y = onBotRamp ? Math.min(7.2, Math.max(0, rawSlopeVy)) : Math.min(1.6, Math.max(0, rawSlopeVy * 0.55));
       this.airborne = false;
-    } else if (this.pos.y > post.groundY + 0.95) {
+    } else if (this.pos.y > botGroundY + 0.45) {
       this.airborne = true;
     }
 
@@ -498,7 +520,7 @@ export class BotController implements OpponentController {
     this.speedMs = Math.hypot(this.vel.x, this.vel.z);
     if (this.speedMs < 2.2) {
       this.stuckTimer += dt;
-      if (this.stuckTimer > 1.2) {
+      if (this.stuckTimer > 0.75) {
         const pullSign = post.lateralOffset >= 0 ? -1 : 1;
         const flatTanLen = Math.max(0.01, Math.hypot(post.tangent.x, post.tangent.z));
         const tx = post.tangent.x / flatTanLen;

@@ -38,9 +38,10 @@ export type MapId =
   | 'tycho_ridge'
   | 'mars_dustbowl'
   | 'europa_ice'
-  | 'mdx';
+  | 'mdx'
+  | 'frontier';
 
-export type WorldEnvironment = 'lunar' | 'mars' | 'europa' | 'mdx';
+export type WorldEnvironment = 'lunar' | 'mars' | 'europa' | 'mdx' | 'frontier';
 
 export interface TrackMapMeta {
   id: MapId;
@@ -159,7 +160,7 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     bankDeg: 19,
     elevationM: 20,
     accentHex: '#38BDF8',
-    secondaryHex: '#F472B6',
+    secondaryHex: '#D4ECFC',
     sunColorHex: '#EAF6FF',
     earthRimHex: '#F2B26B',
     badgeText: 'ICE WORLD',
@@ -184,6 +185,26 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     earthRimHex: '#DF9B62',
     badgeText: 'WASTELAND',
   },
+  {
+    id: 'frontier',
+    environment: 'frontier',
+    planetLabel: 'FRONTIER',
+    name: 'THE LAST FRONTIER',
+    shortName: 'FRONTIER',
+    subtitle: 'Extended 5.7 km desert wasteland: Alkali Oasis, Burning Refinery, Interior Bunker Tunnel, Black Canyon bridge & Scrapyard Leap.',
+    biomeLabel: 'SCARRED WASTELAND',
+    lengthLabel: '5.7 KM',
+    difficultyTag: 'EXTREME',
+    difficultyRank: 3,
+    laps: 3,
+    bankDeg: 21,
+    elevationM: 26,
+    accentHex: '#D97A36',
+    secondaryHex: '#F2C200',
+    sunColorHex: '#FFE9C8',
+    earthRimHex: '#7FB2D9',
+    badgeText: 'FULL INTERIOR',
+  },
 ] as const;
 
 export const MAP_IDS: readonly MapId[] = TRACK_MAPS.map((m) => m.id);
@@ -201,6 +222,15 @@ export type DrawDistanceLevel = 'near' | 'normal' | 'far' | 'ultra' | 'extreme';
 export type ParticleQualityLevel = 'off' | 'low' | 'medium' | 'high' | 'ultra' | 'extreme';
 
 export type FpsCapOption = 0 | 30 | 60 | 90 | 120 | 144;
+
+export type FrameBoostMode = 'off' | 'balanced' | 'turbo' | 'max';
+
+export const FRAME_BOOST_MODES: readonly FrameBoostMode[] = [
+  'off',
+  'balanced',
+  'turbo',
+  'max',
+] as const;
 
 export const QUALITY_TIERS: readonly QualityTier[] = [
   'smooth',
@@ -228,6 +258,7 @@ export interface GraphicsSettings {
   speedLines: boolean;
   cameraShake: boolean;
   showFps: boolean;
+  frameBoost: FrameBoostMode;
   // Customizable levels & numeric tuning
   resolutionScale: number; // 0.5 .. 1.5
   fpsCap: FpsCapOption;
@@ -257,6 +288,7 @@ export const GRAPHICS_PRESETS: Record<QualityTier, GraphicsSettings> = {
     speedLines: false,
     cameraShake: false,
     showFps: true,
+    frameBoost: 'off',
     resolutionScale: 0.7,
     fpsCap: 0,
     shadowQuality: 'off',
@@ -283,6 +315,7 @@ export const GRAPHICS_PRESETS: Record<QualityTier, GraphicsSettings> = {
     speedLines: false,
     cameraShake: true,
     showFps: false,
+    frameBoost: 'off',
     resolutionScale: 0.85,
     fpsCap: 0,
     shadowQuality: 'off',
@@ -309,6 +342,7 @@ export const GRAPHICS_PRESETS: Record<QualityTier, GraphicsSettings> = {
     speedLines: true,
     cameraShake: true,
     showFps: false,
+    frameBoost: 'off',
     resolutionScale: 0.95,
     fpsCap: 0,
     shadowQuality: 'medium',
@@ -335,6 +369,7 @@ export const GRAPHICS_PRESETS: Record<QualityTier, GraphicsSettings> = {
     speedLines: true,
     cameraShake: true,
     showFps: false,
+    frameBoost: 'off',
     resolutionScale: 1.0,
     fpsCap: 0,
     shadowQuality: 'high',
@@ -361,6 +396,7 @@ export const GRAPHICS_PRESETS: Record<QualityTier, GraphicsSettings> = {
     speedLines: true,
     cameraShake: true,
     showFps: false,
+    frameBoost: 'off',
     resolutionScale: 1.15,
     fpsCap: 0,
     shadowQuality: 'ultra',
@@ -387,6 +423,7 @@ export const GRAPHICS_PRESETS: Record<QualityTier, GraphicsSettings> = {
     speedLines: true,
     cameraShake: true,
     showFps: false,
+    frameBoost: 'off',
     resolutionScale: 1.35,
     fpsCap: 0,
     shadowQuality: 'ultra',
@@ -404,6 +441,7 @@ export function getPresetGraphics(tier: QualityTier, preservePrefs?: Partial<Gra
     ...GRAPHICS_PRESETS[tier],
     ...(preservePrefs?.showFps !== undefined ? { showFps: preservePrefs.showFps } : {}),
     ...(preservePrefs?.fpsCap !== undefined ? { fpsCap: preservePrefs.fpsCap } : {}),
+    ...(preservePrefs?.frameBoost !== undefined ? { frameBoost: preservePrefs.frameBoost } : {}),
   };
 }
 
@@ -459,6 +497,8 @@ export interface PlayerVehicleOption {
   label: string;
   shortLabel: string;
   source: 'procedural' | 'glb';
+  category?: 'garage' | 'wasteland';
+  tintable?: boolean;
   tag: string;
   archetype?: BotArchetype | 'player';
   modelUrl?: string;
@@ -469,14 +509,14 @@ export interface PlayerVehicleOption {
 }
 
 export const PLAYER_VEHICLES: readonly PlayerVehicleOption[] = [
-  { id: 'war_rig', label: 'WAR RIG #07', shortLabel: 'WAR RIG', source: 'procedural', tag: 'MUSCLE', archetype: 'player', number: '07' },
-  { id: 'rx7_stock', label: 'MAZDA RX-7', shortLabel: 'RX-7', source: 'glb', tag: '3D · 0.6 MB', modelUrl: '/models/mazda_rx-7_car.glb', sizeMb: 0.6, defaultYaw: 0, targetLength: 4.9, number: '07' },
-  { id: 'rx7_veilside', label: 'VEILSIDE RX-7', shortLabel: 'VEILSIDE', source: 'glb', tag: '3D · 3.4 MB', modelUrl: '/models/1997_veilside_fortune_mazda_rx-7_fd_tokyo_drift.glb', sizeMb: 3.4, defaultYaw: 0, targetLength: 4.95, number: '97' },
-  { id: 'rammer', label: 'THE RAMMER', shortLabel: 'RAMMER', source: 'procedural', tag: 'SPIKED', archetype: 'rammer', number: '13' },
-  { id: 'blocker', label: 'THE BLOCKER', shortLabel: 'TANKER', source: 'procedural', tag: '6X6 RIG', archetype: 'blocker', number: '44' },
-  { id: 'nitro_addict', label: 'NITRO ADDICT', shortLabel: 'NITRO', source: 'procedural', tag: 'DUNE', archetype: 'nitro_addict', number: '88' },
-  { id: 'clean_killer', label: 'CLEAN KILLER', shortLabel: 'INTERCEPT', source: 'procedural', tag: 'AERO', archetype: 'clean_killer', number: '01' },
-  { id: 'wildcard', label: 'THE WILDCARD', shortLabel: 'WILDCARD', source: 'procedural', tag: 'TWIN V8', archetype: 'wildcard', number: '69' },
+  { id: 'war_rig', label: 'WAR RIG #07', shortLabel: 'WAR RIG', source: 'glb', category: 'wasteland', tintable: true, tag: 'MUSCLE', archetype: 'player', modelUrl: '/models/car_war_rig.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.26, number: '07' },
+  { id: 'rx7_stock', label: 'MAZDA RX-7', shortLabel: 'RX-7', source: 'glb', category: 'garage', tintable: false, tag: '3D · 0.3 MB', modelUrl: '/models/mazda_rx-7_car.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 4.9, number: '07' },
+  { id: 'rx7_veilside', label: 'VEILSIDE RX-7', shortLabel: 'VEILSIDE', source: 'glb', category: 'garage', tintable: false, tag: '3D · 3.9 MB', modelUrl: '/models/1997_veilside_fortune_mazda_rx-7_fd_tokyo_drift.glb', sizeMb: 3.9, defaultYaw: 0, targetLength: 4.95, number: '97' },
+  { id: 'rammer', label: 'THE RAMMER', shortLabel: 'RAMMER', source: 'glb', category: 'wasteland', tintable: true, tag: 'SPIKED', archetype: 'rammer', modelUrl: '/models/car_rammer.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.26, number: '13' },
+  { id: 'blocker', label: 'THE BLOCKER', shortLabel: 'TANKER', source: 'glb', category: 'wasteland', tintable: true, tag: '6X6 RIG', archetype: 'blocker', modelUrl: '/models/car_blocker.glb', sizeMb: 0.4, defaultYaw: 0, targetLength: 5.75, number: '44' },
+  { id: 'nitro_addict', label: 'NITRO ADDICT', shortLabel: 'NITRO', source: 'glb', category: 'wasteland', tintable: true, tag: 'DUNE', archetype: 'nitro_addict', modelUrl: '/models/car_nitro_addict.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 4.85, number: '88' },
+  { id: 'clean_killer', label: 'CLEAN KILLER', shortLabel: 'INTERCEPT', source: 'glb', category: 'wasteland', tintable: true, tag: 'AERO', archetype: 'clean_killer', modelUrl: '/models/car_clean_killer.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.42, number: '01' },
+  { id: 'wildcard', label: 'THE WILDCARD', shortLabel: 'WILDCARD', source: 'glb', category: 'wasteland', tintable: true, tag: 'TWIN V8', archetype: 'wildcard', modelUrl: '/models/car_wildcard.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.26, number: '69' },
 ] as const;
 
 export interface PaintOption {
@@ -736,6 +776,17 @@ export interface HudSnapshot {
   speedLinesEnabled: boolean;
   cameraMode: CameraMode;
   fps: number;
+  frameTimeMs?: number;
+  frameBoost?: FrameBoostMode;
+  drsScale?: number;
+  effectiveResPct?: number;
+  exploreMode?: boolean;
+  playerX?: number;
+  playerZ?: number;
+  headingDeg?: number;
+  altitudeM?: number;
+  nearestLandmark?: string;
+  nearestLandmarkDist?: number;
   muted: boolean;
   launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL';
   impactFlash: number; // 0..1 red-rust ram flash
@@ -767,7 +818,7 @@ export const DEFAULT_SETTINGS: PersistedSettings = {
   paint: 'rust',
   vehicle: 'war_rig',
   quality: 'auto',
-  graphics: { ...GRAPHICS_PRESETS.high },
+  graphics: { ...GRAPHICS_PRESETS.high, frameBoost: 'balanced' },
   muted: false,
   bestRaceTime: null,
   bestLapTime: null,

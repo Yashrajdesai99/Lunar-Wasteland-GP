@@ -333,6 +333,10 @@ export default defineConfig(() => {
       target: 'es2022',
       chunkSizeWarningLimit: 900,
       rolldownOptions: {
+        input: {
+          main: path.resolve(ROOT_DIR, 'index.html'),
+          frontier: path.resolve(ROOT_DIR, 'frontier.html'),
+        },
         treeshake: true,
         output: {
           codeSplitting: {

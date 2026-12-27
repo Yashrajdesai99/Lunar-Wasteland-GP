@@ -21,6 +21,7 @@ export interface WarCarRig {
   contactShadow: THREE.Mesh;
   boostLight: THREE.PointLight | null;
   applyLod?: (distToCamera: number) => void;
+  setPaint?: (bodyHex: string, accentHex: string) => void;
   applyVisualState: (params: {
     dt: number;
     time: number;
@@ -35,6 +36,7 @@ export interface WarCarRig {
     suspensionCompression: number;
     groundYOffset: number;
     dustIntensity?: number;
+    wheelOffsets?: readonly [number, number, number, number];
   }) => void;
 }
 
@@ -47,6 +49,176 @@ export interface WarCarOptions {
   isPlayer?: boolean;
   enableBoostLight?: boolean;
   lightweightShaders?: boolean;
+}
+
+// ── Shared environment lighting uniforms across procedural & GLB cars (zero recompile, zero per-car GC) ──
+export type CarEnvironmentPreset = 'lunar' | 'mars' | 'europa' | 'mdx' | 'frontier';
+
+export interface CarEnvironmentLightingOptions {
+  preset?: CarEnvironmentPreset;
+  sunDir?: { x: number; y: number; z: number };
+  sunColor?: string | number | THREE.Color;
+  fillDir?: { x: number; y: number; z: number };
+  fillRimColor?: string | number | THREE.Color;
+  skyColor?: string | number | THREE.Color;
+  groundBounceColor?: string | number | THREE.Color;
+  horizonColor?: string | number | THREE.Color;
+  rimIntensity?: number;
+  giIntensity?: number;
+  ssrIntensity?: number;
+  aoIntensity?: number;
+}
+
+interface CarEnvPresetValues {
+  sunDir: readonly [number, number, number];
+  sunColor: readonly [number, number, number];
+  fillDir: readonly [number, number, number];
+  fillRimColor: readonly [number, number, number];
+  skyColor: readonly [number, number, number];
+  groundBounceColor: readonly [number, number, number];
+  horizonColor: readonly [number, number, number];
+  rimIntensity: number;
+  giIntensity: number;
+  ssrIntensity: number;
+  aoIntensity: number;
+}
+
+const CAR_ENV_PRESETS: Record<CarEnvironmentPreset, CarEnvPresetValues> = {
+  lunar: {
+    sunDir: [0.807, 0.192, -0.557],
+    sunColor: [0.98, 0.80, 0.50],
+    fillDir: [-0.678, 0.332, 0.656],
+    fillRimColor: [0.30, 0.58, 1.04],
+    skyColor: [0.08, 0.14, 0.26],
+    groundBounceColor: [0.26, 0.23, 0.20],
+    horizonColor: [0.42, 0.48, 0.58],
+    rimIntensity: 1.0,
+    giIntensity: 0.22,
+    ssrIntensity: 0.48,
+    aoIntensity: 1.0,
+  },
+  mars: {
+    sunDir: [0.76, 0.28, -0.58],
+    sunColor: [1.05, 0.72, 0.42],
+    fillDir: [-0.72, 0.24, 0.65],
+    fillRimColor: [0.92, 0.44, 0.24],
+    skyColor: [0.58, 0.36, 0.24],
+    groundBounceColor: [0.48, 0.21, 0.11],
+    horizonColor: [0.86, 0.52, 0.32],
+    rimIntensity: 1.05,
+    giIntensity: 0.34,
+    ssrIntensity: 0.56,
+    aoIntensity: 1.0,
+  },
+  europa: {
+    sunDir: [0.72, 0.34, -0.60],
+    sunColor: [0.88, 0.95, 1.08],
+    fillDir: [-0.68, 0.32, 0.66],
+    fillRimColor: [0.36, 0.80, 1.06],
+    skyColor: [0.14, 0.24, 0.36],
+    groundBounceColor: [0.36, 0.52, 0.66],
+    horizonColor: [0.56, 0.76, 0.94],
+    rimIntensity: 1.0,
+    giIntensity: 0.32,
+    ssrIntensity: 0.62,
+    aoIntensity: 1.0,
+  },
+  mdx: {
+    sunDir: [0.62, 0.26, -0.74],
+    sunColor: [1.12, 0.76, 0.38],
+    fillDir: [-0.64, 0.20, 0.74],
+    fillRimColor: [0.90, 0.56, 0.32],
+    skyColor: [0.30, 0.48, 0.74],
+    groundBounceColor: [0.56, 0.34, 0.18],
+    horizonColor: [0.94, 0.66, 0.38],
+    rimIntensity: 1.12,
+    giIntensity: 0.40,
+    ssrIntensity: 0.68,
+    aoIntensity: 1.0,
+  },
+  frontier: {
+    sunDir: [0.74, 0.30, -0.60],
+    sunColor: [1.06, 0.80, 0.48],
+    fillDir: [-0.68, 0.26, 0.68],
+    fillRimColor: [0.54, 0.72, 0.92],
+    skyColor: [0.26, 0.40, 0.56],
+    groundBounceColor: [0.48, 0.32, 0.20],
+    horizonColor: [0.84, 0.64, 0.44],
+    rimIntensity: 1.02,
+    giIntensity: 0.36,
+    ssrIntensity: 0.58,
+    aoIntensity: 1.0,
+  },
+};
+
+export const CAR_ENV_UNIFORMS = {
+  uCarSunDir: { value: new THREE.Vector3(...CAR_ENV_PRESETS.lunar.sunDir).normalize() },
+  uCarSunColor: { value: new THREE.Color(...CAR_ENV_PRESETS.lunar.sunColor) },
+  uCarFillDir: { value: new THREE.Vector3(...CAR_ENV_PRESETS.lunar.fillDir).normalize() },
+  uCarFillRimColor: { value: new THREE.Color(...CAR_ENV_PRESETS.lunar.fillRimColor) },
+  uCarSkyColor: { value: new THREE.Color(...CAR_ENV_PRESETS.lunar.skyColor) },
+  uCarGroundBounce: { value: new THREE.Color(...CAR_ENV_PRESETS.lunar.groundBounceColor) },
+  uCarHorizonColor: { value: new THREE.Color(...CAR_ENV_PRESETS.lunar.horizonColor) },
+  uCarRimIntensity: { value: CAR_ENV_PRESETS.lunar.rimIntensity },
+  uCarGiIntensity: { value: CAR_ENV_PRESETS.lunar.giIntensity },
+  uCarSsrIntensity: { value: CAR_ENV_PRESETS.lunar.ssrIntensity },
+  uCarAoIntensity: { value: CAR_ENV_PRESETS.lunar.aoIntensity },
+};
+
+function assignEnvColor(target: THREE.Color, val: string | number | THREE.Color | undefined): void {
+  if (val === undefined) return;
+  if (val instanceof THREE.Color) target.copy(val);
+  else target.set(val);
+}
+
+/**
+ * Updates shared module-level car lighting uniforms (dual-tone Fresnel rim, analytical GI bounce,
+ * horizon-matched zero-RT SSR reflection band, and underbody AO) across ALL procedural and GLB cars.
+ * Zero shader recompiles, zero allocations, O(1) cost.
+ */
+export function setCarEnvironmentLighting(opts: CarEnvironmentLightingOptions): void {
+  if (opts.preset) {
+    const p = CAR_ENV_PRESETS[opts.preset];
+    CAR_ENV_UNIFORMS.uCarSunDir.value.set(p.sunDir[0], p.sunDir[1], p.sunDir[2]).normalize();
+    CAR_ENV_UNIFORMS.uCarSunColor.value.setRGB(p.sunColor[0], p.sunColor[1], p.sunColor[2]);
+    CAR_ENV_UNIFORMS.uCarFillDir.value.set(p.fillDir[0], p.fillDir[1], p.fillDir[2]).normalize();
+    CAR_ENV_UNIFORMS.uCarFillRimColor.value.setRGB(p.fillRimColor[0], p.fillRimColor[1], p.fillRimColor[2]);
+    CAR_ENV_UNIFORMS.uCarSkyColor.value.setRGB(p.skyColor[0], p.skyColor[1], p.skyColor[2]);
+    CAR_ENV_UNIFORMS.uCarGroundBounce.value.setRGB(
+      p.groundBounceColor[0],
+      p.groundBounceColor[1],
+      p.groundBounceColor[2]
+    );
+    CAR_ENV_UNIFORMS.uCarHorizonColor.value.setRGB(p.horizonColor[0], p.horizonColor[1], p.horizonColor[2]);
+    CAR_ENV_UNIFORMS.uCarRimIntensity.value = p.rimIntensity;
+    CAR_ENV_UNIFORMS.uCarGiIntensity.value = p.giIntensity;
+    CAR_ENV_UNIFORMS.uCarSsrIntensity.value = p.ssrIntensity;
+    CAR_ENV_UNIFORMS.uCarAoIntensity.value = p.aoIntensity;
+  }
+  if (opts.sunDir) {
+    const { x, y, z } = opts.sunDir;
+    const len = Math.hypot(x, y, z);
+    if (len > 1e-4) {
+      CAR_ENV_UNIFORMS.uCarSunDir.value.set(x / len, y / len, z / len);
+      if (!opts.fillDir) {
+        CAR_ENV_UNIFORMS.uCarFillDir.value.set(-x / len, Math.max(0.18, (y / len) * 0.85), -z / len).normalize();
+      }
+    }
+  }
+  if (opts.fillDir) {
+    const { x, y, z } = opts.fillDir;
+    const len = Math.hypot(x, y, z);
+    if (len > 1e-4) CAR_ENV_UNIFORMS.uCarFillDir.value.set(x / len, y / len, z / len);
+  }
+  assignEnvColor(CAR_ENV_UNIFORMS.uCarSunColor.value, opts.sunColor);
+  assignEnvColor(CAR_ENV_UNIFORMS.uCarFillRimColor.value, opts.fillRimColor);
+  assignEnvColor(CAR_ENV_UNIFORMS.uCarSkyColor.value, opts.skyColor);
+  assignEnvColor(CAR_ENV_UNIFORMS.uCarGroundBounce.value, opts.groundBounceColor);
+  assignEnvColor(CAR_ENV_UNIFORMS.uCarHorizonColor.value, opts.horizonColor);
+  if (opts.rimIntensity !== undefined) CAR_ENV_UNIFORMS.uCarRimIntensity.value = opts.rimIntensity;
+  if (opts.giIntensity !== undefined) CAR_ENV_UNIFORMS.uCarGiIntensity.value = opts.giIntensity;
+  if (opts.ssrIntensity !== undefined) CAR_ENV_UNIFORMS.uCarSsrIntensity.value = opts.ssrIntensity;
+  if (opts.aoIntensity !== undefined) CAR_ENV_UNIFORMS.uCarAoIntensity.value = opts.aoIntensity;
 }
 
 // ── Shared module-level caches (zero leaked geometries/textures across paint swaps) ──
@@ -344,7 +516,7 @@ function addTube(
     _tmpDir.multiplyScalar(1 / len);
     mesh.quaternion.setFromUnitVectors(_upVec, _tmpDir);
   }
-  mesh.castShadow = castShadow;
+  mesh.castShadow = castShadow && radius >= 0.045;
   parent.add(mesh);
   return mesh;
 }
@@ -837,14 +1009,24 @@ interface WeatheringOpts {
 }
 
 /**
- * Ultra-fast ~10-ALU dual-tone Fresnel rimlight for integrated GPUs:
- * zero 3D noise and zero dFdx/dFdy, yet restores gleaming Apollo-gold sun edges
- * and cool Sapphire Earthshine separation so cars pop crisply off obsidian space!
+ * Ultra-fast shared-uniform dual-tone Fresnel rim + analytical GI bounce + zero-RT horizon SSR
+ * for integrated GPUs (zero 3D noise, zero dFdx/dFdy, zero extra render targets).
  */
 function applyFastCarRimShader(mat: THREE.MeshStandardMaterial, rimAmt: number): void {
-  mat.customProgramCacheKey = () => 'warcar_fast_rim_v1';
+  mat.customProgramCacheKey = () => 'warcar_fast_rim_v2';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uRimAmt = { value: rimAmt };
+    shader.uniforms.uCarSunDir = CAR_ENV_UNIFORMS.uCarSunDir;
+    shader.uniforms.uCarSunColor = CAR_ENV_UNIFORMS.uCarSunColor;
+    shader.uniforms.uCarFillDir = CAR_ENV_UNIFORMS.uCarFillDir;
+    shader.uniforms.uCarFillRimColor = CAR_ENV_UNIFORMS.uCarFillRimColor;
+    shader.uniforms.uCarSkyColor = CAR_ENV_UNIFORMS.uCarSkyColor;
+    shader.uniforms.uCarGroundBounce = CAR_ENV_UNIFORMS.uCarGroundBounce;
+    shader.uniforms.uCarHorizonColor = CAR_ENV_UNIFORMS.uCarHorizonColor;
+    shader.uniforms.uCarRimIntensity = CAR_ENV_UNIFORMS.uCarRimIntensity;
+    shader.uniforms.uCarGiIntensity = CAR_ENV_UNIFORMS.uCarGiIntensity;
+    shader.uniforms.uCarSsrIntensity = CAR_ENV_UNIFORMS.uCarSsrIntensity;
+    shader.uniforms.uCarAoIntensity = CAR_ENV_UNIFORMS.uCarAoIntensity;
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -869,17 +1051,40 @@ function applyFastCarRimShader(mat: THREE.MeshStandardMaterial, rimAmt: number):
         '#include <common>',
         `#include <common>
         uniform float uRimAmt;
+        uniform vec3 uCarSunDir;
+        uniform vec3 uCarSunColor;
+        uniform vec3 uCarFillDir;
+        uniform vec3 uCarFillRimColor;
+        uniform vec3 uCarSkyColor;
+        uniform vec3 uCarGroundBounce;
+        uniform vec3 uCarHorizonColor;
+        uniform float uCarRimIntensity;
+        uniform float uCarGiIntensity;
+        uniform float uCarSsrIntensity;
+        uniform float uCarAoIntensity;
         varying vec3 vFastWP;
         varying vec3 vFastWN;`
       )
       .replace(
         '#include <opaque_fragment>',
-        `vec3 fN = normalize(vFastWN);
+        `vec3 fN = length(vFastWN) > 0.001 ? normalize(vFastWN) : vec3(0.0, 1.0, 0.0);
         vec3 fV = normalize(cameraPosition - vFastWP);
-        float fRim = pow(1.0 - clamp(dot(fN, fV), 0.0, 1.0), 2.8);
-        float fSun = smoothstep(-0.2, 0.72, dot(fN, vec3(0.807, 0.192, -0.557)));
-        float fEarth = smoothstep(-0.25, 0.75, dot(fN, vec3(-0.678, 0.332, 0.656)));
-        outgoingLight += (vec3(1.0, 0.82, 0.52) * fSun + vec3(0.36, 0.66, 1.1) * fEarth * 0.92) * fRim * smoothstep(-0.45, 0.3, fN.y) * uRimAmt;
+        float fNdv = clamp(dot(fN, fV), 0.0, 1.0);
+        float fAo = mix(1.0 - 0.28 * uCarAoIntensity, 1.0, smoothstep(-0.78, 0.24, fN.y));
+        outgoingLight *= mix(1.0, fAo, 0.7);
+        vec3 fGi = mix(uCarGroundBounce, uCarSkyColor, fN.y * 0.5 + 0.5);
+        outgoingLight += diffuseColor.rgb * fGi * (0.28 * uCarGiIntensity) * fAo;
+        float fRim = pow(1.0 - fNdv, 2.8);
+        float fSun = smoothstep(-0.2, 0.72, dot(fN, uCarSunDir));
+        float fFill = smoothstep(-0.25, 0.75, dot(fN, uCarFillDir));
+        outgoingLight += (uCarSunColor * fSun + uCarFillRimColor * fFill * 0.9) * fRim * smoothstep(-0.45, 0.3, fN.y) * uRimAmt * uCarRimIntensity;
+        vec3 fRefl = reflect(-fV, fN);
+        float fHoriz = 1.0 - smoothstep(0.0, 0.42, abs(fRefl.y));
+        vec3 fSsr = mix(mix(uCarGroundBounce, uCarSkyColor, smoothstep(-0.18, 0.62, fRefl.y)), uCarHorizonColor, fHoriz * 0.78);
+        fSsr += uCarSunColor * pow(max(0.0, dot(fRefl, uCarSunDir)), 12.0) * 0.55;
+        float fGloss = (1.0 - roughnessFactor) * (1.0 - roughnessFactor);
+        float fSsrF = mix(0.05, 1.0, pow(1.0 - fNdv, 3.5)) * fGloss * mix(0.28, 1.0, metalnessFactor);
+        outgoingLight += fSsr * fSsrF * (0.42 * uCarSsrIntensity) * fAo;
         #include <opaque_fragment>`
       );
   };
@@ -889,7 +1094,7 @@ function applyFastCarRimShader(mat: THREE.MeshStandardMaterial, rimAmt: number):
  * Extends PBR car materials with:
  * - True screen-space derivative edge wear (dFdx/dFdy on world normals) exposing bare brushed gunmetal steel
  * - Underbody & wheel-well micro-cavity ambient occlusion + directional dust settling & longitudinal blast splatter
- * - Dual-tone physical Fresnel rimlight aligned to Apollo sun (210,50,-145) & Sapphire Earth (-155,76,150)
+ * - Shared-uniform dual-tone physical Fresnel rimlight, analytical GI bounce & zero-RT horizon SSR sheen
  * Uses universal Three.js r188 shader chunks with InstancedMesh & CSM compatibility.
  */
 function applyWeatheringShader(
@@ -909,7 +1114,7 @@ function applyWeatheringShader(
     isChassisSpace = true,
   } = opts;
   const isPhys = mat instanceof THREE.MeshPhysicalMaterial;
-  mat.customProgramCacheKey = () => (isPhys ? 'warcar_pbr_v4_phys' : 'warcar_pbr_v4_std');
+  mat.customProgramCacheKey = () => (isPhys ? 'warcar_pbr_v5_phys' : 'warcar_pbr_v5_std');
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uDustAmt = { value: dustAmt };
     shader.uniforms.uAoAmt = { value: aoAmt };
@@ -921,6 +1126,17 @@ function applyWeatheringShader(
     shader.uniforms.uFrontZ = { value: frontAxleZ };
     shader.uniforms.uRearZ = { value: rearAxleZ };
     shader.uniforms.uIsChassisSpace = { value: isChassisSpace ? 1.0 : 0.0 };
+    shader.uniforms.uCarSunDir = CAR_ENV_UNIFORMS.uCarSunDir;
+    shader.uniforms.uCarSunColor = CAR_ENV_UNIFORMS.uCarSunColor;
+    shader.uniforms.uCarFillDir = CAR_ENV_UNIFORMS.uCarFillDir;
+    shader.uniforms.uCarFillRimColor = CAR_ENV_UNIFORMS.uCarFillRimColor;
+    shader.uniforms.uCarSkyColor = CAR_ENV_UNIFORMS.uCarSkyColor;
+    shader.uniforms.uCarGroundBounce = CAR_ENV_UNIFORMS.uCarGroundBounce;
+    shader.uniforms.uCarHorizonColor = CAR_ENV_UNIFORMS.uCarHorizonColor;
+    shader.uniforms.uCarRimIntensity = CAR_ENV_UNIFORMS.uCarRimIntensity;
+    shader.uniforms.uCarGiIntensity = CAR_ENV_UNIFORMS.uCarGiIntensity;
+    shader.uniforms.uCarSsrIntensity = CAR_ENV_UNIFORMS.uCarSsrIntensity;
+    shader.uniforms.uCarAoIntensity = CAR_ENV_UNIFORMS.uCarAoIntensity;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -961,6 +1177,17 @@ function applyWeatheringShader(
         uniform float uFrontZ;
         uniform float uRearZ;
         uniform float uIsChassisSpace;
+        uniform vec3 uCarSunDir;
+        uniform vec3 uCarSunColor;
+        uniform vec3 uCarFillDir;
+        uniform vec3 uCarFillRimColor;
+        uniform vec3 uCarSkyColor;
+        uniform vec3 uCarGroundBounce;
+        uniform vec3 uCarHorizonColor;
+        uniform float uCarRimIntensity;
+        uniform float uCarGiIntensity;
+        uniform float uCarSsrIntensity;
+        uniform float uCarAoIntensity;
         varying vec3 vWeathPos;
         varying vec3 vWeathNorm;
         varying vec3 vWorldPosW;
@@ -999,8 +1226,8 @@ function applyWeatheringShader(
         float dustLow = (1.0 - smoothstep(0.0, 0.56, vWeathPos.y)) * smoothstep(0.18, 0.82, wn) * uIsChassisSpace;
         float wDustMask = clamp((dustTop * 0.42 + dustLow * 0.88 + streakMask * 0.55) * uDustAmt * (0.78 + 0.34 * wn), 0.0, 0.92);
         float creviceMask = clamp((dustTop * 0.44 + dustLow * 0.86 + streakMask * 0.52) * uDustAmt * (0.72 + 0.45 * wnFine), 0.0, 0.64);
-        vec3 lunarDust = vec3(0.31, 0.27, 0.22);
-        diffuseColor.rgb = mix(diffuseColor.rgb, lunarDust, creviceMask);
+        vec3 envDust = mix(vec3(0.31, 0.27, 0.22), uCarGroundBounce * 1.15, 0.55);
+        diffuseColor.rgb = mix(diffuseColor.rgb, envDust, creviceMask);
 
         // True shader-driven geometric edge wear via screen-space normal derivatives!
         float nDeriv = length(dFdx(wnSafe)) + length(dFdy(wnSafe));
@@ -1018,25 +1245,27 @@ function applyWeatheringShader(
         }
 
         // Underbody & wheel-well micro-cavity ambient occlusion (grounds tires deeply under arches!)
-        float underAO = mix(1.0 - uAoAmt, 1.0, smoothstep(-0.75, -0.08, vWeathNorm.y));
-        float bellyAO = mix(1.0, mix(1.0 - uAoAmt * 0.62, 1.0, smoothstep(0.02, 0.56, vWeathPos.y)), uIsChassisSpace);
+        float wAoMul = uCarAoIntensity;
+        float underAO = mix(1.0 - uAoAmt * wAoMul, 1.0, smoothstep(-0.75, -0.08, vWeathNorm.y));
+        float bellyAO = mix(1.0, mix(1.0 - uAoAmt * 0.62 * wAoMul, 1.0, smoothstep(0.02, 0.56, vWeathPos.y)), uIsChassisSpace);
         float dFrontW = length(vec2(vWeathPos.z - uFrontZ, vWeathPos.y - 0.44));
         float dRearW = length(vec2(vWeathPos.z - uRearZ, vWeathPos.y - 0.78));
         float archAO = max(
           (1.0 - smoothstep(0.46, 0.98, dFrontW)) * smoothstep(0.45, 1.05, abs(vWeathPos.x)),
           (1.0 - smoothstep(0.76, 1.34, dRearW)) * smoothstep(0.45, 1.05, abs(vWeathPos.x))
         );
-        float wellAO = 1.0 - clamp(archAO * uWellAoAmt * uIsChassisSpace, 0.0, 0.6);
-        diffuseColor.rgb *= underAO * bellyAO * wellAO;`
+        float wellAO = 1.0 - clamp(archAO * uWellAoAmt * wAoMul * uIsChassisSpace, 0.0, 0.6);
+        float wCavAo = underAO * bellyAO * wellAO;
+        diffuseColor.rgb *= wCavAo;`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
         roughnessFactor = mix(roughnessFactor, 0.98, wDustMask);
         if (uFlakeAmt > 0.001) {
-          roughnessFactor = clamp(roughnessFactor - (1.0 - wDustMask) * 0.04, 0.36, 1.0);
+          roughnessFactor = clamp(roughnessFactor - (1.0 - wDustMask) * 0.04, 0.32, 1.0);
         }
-        roughnessFactor = mix(roughnessFactor, 0.32, wEdgeWear);`
+        roughnessFactor = mix(roughnessFactor, 0.30, wEdgeWear);`
       )
       .replace(
         '#include <metalnessmap_fragment>',
@@ -1057,16 +1286,25 @@ function applyWeatheringShader(
       )
       .replace(
         '#include <opaque_fragment>',
-        `// Dual-tone physical Fresnel rimlight: cool Sapphire Earthshine vs warm Bone-Gold Apollo Sun
+        `// Shared-uniform dual-tone Fresnel rim + analytical GI bounce + zero-RT horizon SSR
         vec3 rimN = length(vWorldNW) > 0.001 ? normalize(vWorldNW) : vec3(0.0, 1.0, 0.0);
         vec3 rimV = normalize(cameraPosition - vWorldPosW);
         float rimNdv = clamp(dot(rimN, rimV), 0.0, 1.0);
+        vec3 wGi = mix(uCarGroundBounce, uCarSkyColor, rimN.y * 0.5 + 0.5);
+        outgoingLight += diffuseColor.rgb * wGi * (0.28 * uCarGiIntensity) * wCavAo;
         float rimF = pow(1.0 - rimNdv, 3.0);
-        float sunSide = smoothstep(-0.18, 0.72, dot(rimN, vec3(0.807, 0.192, -0.557)));
-        float earthSide = smoothstep(-0.22, 0.78, dot(rimN, vec3(-0.678, 0.332, 0.656)));
+        float sunSide = smoothstep(-0.18, 0.72, dot(rimN, uCarSunDir));
+        float fillSide = smoothstep(-0.22, 0.78, dot(rimN, uCarFillDir));
         float rimUpMask = smoothstep(-0.55, 0.25, rimN.y);
-        vec3 dualRim = (vec3(0.98, 0.8, 0.5) * sunSide + vec3(0.32, 0.6, 1.05) * earthSide * 0.88) * rimF * rimUpMask * uRimAmt;
+        vec3 dualRim = (uCarSunColor * sunSide + uCarFillRimColor * fillSide * 0.88) * rimF * rimUpMask * uRimAmt * uCarRimIntensity;
         outgoingLight += dualRim * mix(0.65, 1.0, wEdgeWear);
+        vec3 wRefl = reflect(-rimV, rimN);
+        float wHoriz = 1.0 - smoothstep(0.0, 0.42, abs(wRefl.y));
+        vec3 wSsr = mix(mix(uCarGroundBounce, uCarSkyColor, smoothstep(-0.18, 0.62, wRefl.y)), uCarHorizonColor, wHoriz * 0.78);
+        wSsr += uCarSunColor * pow(max(0.0, dot(wRefl, uCarSunDir)), 12.0) * 0.6;
+        float wGloss = (1.0 - roughnessFactor) * (1.0 - roughnessFactor);
+        float wSsrF = mix(0.05, 1.0, pow(1.0 - rimNdv, 3.5)) * wGloss * mix(0.28, 1.0, metalnessFactor) * (1.0 - wDustMask * 0.85);
+        outgoingLight += wSsr * wSsrF * (0.45 * uCarSsrIntensity) * wCavAo;
         #include <opaque_fragment>`
       );
   };
@@ -1189,10 +1427,10 @@ function createPlasmaPlumeMaterial(isCore: boolean): THREE.ShaderMaterial {
         float swirl = sin(vUv.x * 24.0 + y * 22.0 - uTime * 52.0 + uPhase) * 0.5 + 0.5;
         float flicker = 0.84 + 0.16 * sin(uTime * 74.0 + uPhase * 3.7 + y * 14.0);
 
-        vec3 hotWhite = vec3(2.35, 2.55, 2.85);
-        vec3 cyanCore = vec3(0.36, 1.42, 2.75);
-        vec3 cobaltTail = vec3(0.16, 0.56, 1.85);
-        vec3 violetBase = vec3(0.72, 0.36, 2.15);
+        vec3 hotWhite = vec3(2.5, 2.35, 1.9);
+        vec3 cyanCore = vec3(0.45, 1.38, 2.45);
+        vec3 cobaltTail = vec3(0.14, 0.46, 1.45);
+        vec3 amberBase = vec3(1.85, 0.82, 0.16);
 
         vec3 col;
         float alpha;
@@ -1201,7 +1439,7 @@ function createPlasmaPlumeMaterial(isCore: boolean): THREE.ShaderMaterial {
           col *= mix(0.8, 1.25, uPower) * flicker;
           alpha = head * tail * fresnel * (0.58 + diamonds * 0.56) * (0.32 + 0.68 * uPower);
         } else {
-          col = mix(violetBase, cyanCore, smoothstep(0.0, 0.3, y));
+          col = mix(amberBase, cyanCore, smoothstep(0.0, 0.28, y));
           col = mix(col, cobaltTail, smoothstep(0.32, 0.92, y));
           col += hotWhite * diamonds * 0.34 * (1.0 - y * 0.6);
           col *= mix(0.72, 1.15, uPower) * flicker;
@@ -1344,7 +1582,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         metalness: 1.0,
         aoMap: textures.paintWearAO,
         aoMapIntensity: 0.68,
-        envMapIntensity: 0.85,
+        envMapIntensity: 1.06,
       })
     : new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(bodyHex),
@@ -1357,11 +1595,11 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         metalness: 1.0,
         aoMap: textures.paintWearAO,
         aoMapIntensity: 0.68,
-        clearcoat: ccAmt,
-        clearcoatRoughness: ccRough,
-        specularIntensity: 0.56,
-        specularColor: new THREE.Color(0xefe2cc),
-        envMapIntensity: 0.58,
+        clearcoat: Math.max(ccAmt, 0.36),
+        clearcoatRoughness: Math.min(ccRough, 0.34),
+        specularIntensity: 0.68,
+        specularColor: new THREE.Color(0xf6ebda),
+        envMapIntensity: 1.12,
       });
   if (!lightweight) {
     applyWeatheringShader(bodyMat, {
@@ -1387,17 +1625,17 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         roughnessMap: textures.paintWearRoughness,
         roughness: 0.72,
         metalness: 0.28,
-        envMapIntensity: 0.82,
+        envMapIntensity: 1.02,
       })
     : new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(accentHex),
         map: textures.paintWearMap,
         roughnessMap: textures.paintWearRoughness,
         roughness: 0.9,
-        metalness: 0.18,
-        clearcoat: 0.22,
-        clearcoatRoughness: 0.5,
-        envMapIntensity: 0.58,
+        metalness: 0.22,
+        clearcoat: 0.34,
+        clearcoatRoughness: 0.34,
+        envMapIntensity: 1.04,
       });
   if (!lightweight) {
     applyWeatheringShader(accentMat, {
@@ -1422,7 +1660,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     metalness: 1.0,
     aoMap: textures.rustAO,
     aoMapIntensity: 0.88,
-    envMapIntensity: 0.78,
+    envMapIntensity: 0.9,
   });
   if (!lightweight) {
     applyWeatheringShader(armorMat, {
@@ -1452,7 +1690,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     bumpScale: 0.045,
     emissive: new THREE.Color(0x000000),
     emissiveIntensity: 0,
-    envMapIntensity: 0.68,
+    envMapIntensity: 0.96,
   });
   if (!lightweight) {
     applyWeatheringShader(exhaustHeatMat, {
@@ -1521,7 +1759,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     bumpScale: 0.05,
     roughness: 0.46,
     metalness: 0.84,
-    envMapIntensity: 0.58,
+    envMapIntensity: 0.82,
   });
   if (!lightweight) {
     applyWeatheringShader(darkIronMat, {
@@ -1549,14 +1787,14 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     color: 0xc8bfb2,
     roughness: 0.28,
     metalness: 0.88,
-    envMapIntensity: 0.78,
+    envMapIntensity: 1.32,
   });
 
   const shockMat = new THREE.MeshStandardMaterial({
     color: 0xc9581c,
     roughness: 0.48,
     metalness: 0.46,
-    envMapIntensity: 0.65,
+    envMapIntensity: 0.85,
   });
 
   const glassMat = lightweight
@@ -1568,7 +1806,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         depthWrite: false,
         roughness: 0.28,
         metalness: 0.18,
-        envMapIntensity: 0.58,
+        envMapIntensity: 1.24,
       })
     : new THREE.MeshPhysicalMaterial({
         color: 0x0b1016,
@@ -1576,27 +1814,27 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         transparent: true,
         opacity: 0.46,
         depthWrite: false,
-        roughness: 0.28,
-        metalness: 0.12,
-        clearcoat: 0.28,
-        clearcoatRoughness: 0.36,
-        envMapIntensity: 0.58,
+        roughness: 0.22,
+        metalness: 0.16,
+        clearcoat: 0.52,
+        clearcoatRoughness: 0.16,
+        envMapIntensity: 1.28,
       });
 
   const sideGlassMat = lightweight
     ? new THREE.MeshStandardMaterial({
         color: 0x0c1116,
-        roughness: 0.28,
-        metalness: 0.32,
-        envMapIntensity: 0.58,
+        roughness: 0.22,
+        metalness: 0.36,
+        envMapIntensity: 1.22,
       })
     : new THREE.MeshPhysicalMaterial({
         color: 0x0c1116,
-        roughness: 0.28,
-        metalness: 0.26,
-        clearcoat: 0.26,
-        clearcoatRoughness: 0.36,
-        envMapIntensity: 0.58,
+        roughness: 0.22,
+        metalness: 0.32,
+        clearcoat: 0.48,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 1.25,
       });
 
   const numDecalTex = textures.carNumberDecal(number, bodyHex, accentHex);
@@ -1618,25 +1856,26 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       bumpScale: 0.055,
       roughness: 0.94,
       metalness: 0.04,
-      envMapIntensity: 0.42,
+      envMapIntensity: 0.30,
     }),
     lug: new THREE.MeshStandardMaterial({
       color: 0x2c251f,
       roughness: 0.98,
       metalness: 0.02,
+      envMapIntensity: 0.25,
     }),
     rim: new THREE.MeshStandardMaterial({
       color: 0x625040,
       roughnessMap: textures.rustRoughness,
       roughness: 0.88,
       metalness: 0.76,
-      envMapIntensity: 0.62,
+      envMapIntensity: 0.92,
     }),
     bead: new THREE.MeshStandardMaterial({
       color: 0xa68a60,
       roughness: 0.54,
       metalness: 0.56,
-      envMapIntensity: 0.64,
+      envMapIntensity: 0.96,
     }),
     chrome: chromeMat,
     iron: darkIronMat,
@@ -3188,6 +3427,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       suspensionCompression,
       groundYOffset,
       dustIntensity = 0.5,
+      wheelOffsets,
     }) {
       // Smooth exponential thermal envelopes for glowing brake rotors, exhaust headers & plasma plumes
       const safeDt = Math.min(0.08, Math.max(0, dt));
@@ -3200,11 +3440,12 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       const targetBoostPwr = boosting ? 1.0 : opts.isPlayer && speedMs > 38 ? 0.52 : 0.0;
       boostPower += (targetBoostPwr - boostPower) * (1 - Math.exp(-10.5 * safeDt));
 
-      // Chassis suspension rattle + heavier shake at damageStage >= 2!
+      // Chassis suspension rattle + clamped travel so bumpers/skid plate never clip into ground!
       rattlePhase += safeDt * (24 + speedMs * 1.15 + throttle * 20 + (boosting ? 14 : 0));
-      const dmgShake = damageStage >= 2 ? 0.018 * (damageStage - 1) : 0;
-      const rattleAmp = (airborne ? 0.002 : 0.014 + throttle * 0.015 + Math.min(1, speedMs / 48) * 0.018) + dmgShake * 0.5;
-      chassis.position.y = Math.sin(rattlePhase) * rattleAmp - suspensionCompression * 0.36;
+      const dmgShake = damageStage >= 2 ? 0.016 * (damageStage - 1) : 0;
+      const rattleAmp = (airborne ? 0.002 : 0.011 + throttle * 0.012 + Math.min(1, speedMs / 48) * 0.014) + dmgShake * 0.45;
+      const clampedComp = Math.max(-0.22, Math.min(0.45, suspensionCompression));
+      chassis.position.y = Math.sin(rattlePhase) * rattleAmp - clampedComp * 0.22;
 
       // Richer lopey blown-V8 idle engine vibration + throttle torque lean
       const idleFactor = Math.max(0.28, 1.0 - Math.min(0.72, speedMs / 28));
@@ -3221,51 +3462,66 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         e.group.position.y = e.baseY + engineShakeY;
       }
 
-      // Dynamic pitch squat / brake nose dive + escalating damage-stage pitch shudder
-      const targetPitch = -0.025 + (braking ? -0.08 : throttle * (boosting ? 0.092 : 0.044));
+      // Dynamic pitch squat / brake nose dive (bounded so front bumper stays clear of terrain!)
+      const targetPitch = -0.015 + (braking ? -0.044 : throttle * (boosting ? 0.056 : 0.028));
       dynamicPitch += (targetPitch - dynamicPitch) * (1 - Math.exp(-8.5 * safeDt));
       const dmgPitchShake =
         damageStage >= 2 ? Math.sin(time * (28 + speedMs * 0.55) + phaseSeed) * 0.014 * (damageStage - 1) : 0;
       chassis.rotation.x += dynamicPitch + dmgPitchShake;
 
-      // Ground contact shadow & cobalt plasma ground glow
-      contactShadow.position.y = Math.max(-14, groundYOffset + 0.09);
+      // Ground contact shadow & cobalt plasma ground glow flush on sand/road surface
+      contactShadow.position.y = Math.max(-14, groundYOffset + 0.075);
       const shadowScale = 1 + Math.min(1.6, Math.abs(groundYOffset) * 0.08);
       contactShadow.scale.setScalar(shadowScale);
       (contactShadow.material as THREE.MeshBasicMaterial).opacity = Math.max(0.14, 0.92 - Math.abs(groundYOffset) * 0.06);
 
-      boostGroundGlow.position.y = Math.max(-14, groundYOffset + 0.14);
+      boostGroundGlow.position.y = Math.max(-14, groundYOffset + 0.13);
       const bGlowMat = boostGroundGlow.material as THREE.MeshBasicMaterial;
       bGlowMat.opacity = boostPower > 0.04 ? (0.36 + Math.sin(time * 48) * 0.08) * boostPower : 0.0;
       boostGroundGlow.visible = bGlowMat.opacity > 0.01;
 
-      // Wheel steer, spin, travel droop & camber
-      const wheelDroop = airborne ? -0.155 : Math.min(0.06, Math.max(-0.08, -suspensionCompression * 0.085));
-      const camber = Math.max(0, suspensionCompression) * 0.068;
-      const wheelLerp = 1 - Math.exp(-14 * safeDt);
+      // Wheel steer, spin, raycast-driven per-wheel vertical travel, droop & camber
+      const wheelDroop = airborne ? -0.15 : Math.min(0.05, Math.max(-0.045, -clampedComp * 0.07));
+      const camber = Math.max(0, clampedComp) * 0.052;
+      const wheelLerp = 1 - Math.exp(-16 * safeDt);
       for (let i = 0; i < frontWheels.length; i++) {
         const fw = frontWheels[i];
         const sideSign = i === 0 ? -1 : 1;
+        const wOff =
+          !airborne && wheelOffsets
+            ? Math.max(-0.14, Math.min(0.2, wheelOffsets[i]))
+            : wheelDroop;
         fw.rotation.y = steerAngle * 1.18;
         fw.rotation.z = sideSign * camber;
-        fw.position.y += (frontRadius + wheelDroop - fw.position.y) * wheelLerp;
+        fw.position.y += (frontRadius + wOff - fw.position.y) * wheelLerp;
         const spinChild = fw.getObjectByName('spinMesh');
         if (spinChild) spinChild.rotation.x = -wheelSpin;
       }
       for (let i = 0; i < rearWheels.length; i++) {
         const rw = rearWheels[i];
+        const rearIdx = i % 2 === 0 ? 2 : 3;
+        const wOff =
+          !airborne && wheelOffsets
+            ? Math.max(-0.14, Math.min(0.2, wheelOffsets[rearIdx]))
+            : wheelDroop;
         rw.rotation.x = -wheelSpin;
-        rw.position.y += (rearRadius + wheelDroop - rw.position.y) * wheelLerp;
+        rw.position.y += (rearRadius + wOff - rw.position.y) * wheelLerp;
       }
 
       // Visually articulate A-arm wishbones & compress/extend helical coilover springs!
-      const springScaleY = Math.max(0.58, Math.min(1.36, 1.0 - suspensionCompression * 0.44 + (airborne ? 0.24 : 0)));
+      const springScaleY = Math.max(0.68, Math.min(1.32, 1.0 - clampedComp * 0.42 + (airborne ? 0.22 : 0)));
       for (let i = 0; i < coilSprings.length; i++) {
         coilSprings[i].scale.y = springScaleY;
       }
       for (let i = 0; i < artArms.length; i++) {
         const arm = artArms[i];
-        const wheelY = arm.restWheelY + wheelDroop + suspensionCompression * 0.24;
+        // artArms push order is [FL, RL, FR, RR] -> map to wheelOffsets [FL, FR, RL, RR]
+        const wIdx = (i & 1) * 2 + (i >> 1);
+        const armOff =
+          !airborne && wheelOffsets
+            ? Math.max(-0.14, Math.min(0.2, wheelOffsets[wIdx]))
+            : wheelDroop;
+        const wheelY = arm.restWheelY + armOff + clampedComp * 0.2;
         arm.pivot.rotation.z = arm.side * Math.atan2(wheelY - arm.innerY, arm.len);
       }
 

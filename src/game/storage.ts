@@ -1,11 +1,13 @@
 import {
   DEFAULT_SETTINGS,
+  FRAME_BOOST_MODES,
   GRAPHICS_PRESETS,
   MAP_IDS,
   PLAYER_VEHICLES,
   QUALITY_TIERS,
   type DrawDistanceLevel,
   type FpsCapOption,
+  type FrameBoostMode,
   type GraphicsPresetMode,
   type GraphicsSettings,
   type MapId,
@@ -52,6 +54,9 @@ function sanitizeGraphics(raw: unknown, fallbackPreset: GraphicsPresetMode): Gra
     speedLines: bool(g.speedLines, base.speedLines),
     cameraShake: bool(g.cameraShake, base.cameraShake),
     showFps: bool(g.showFps, base.showFps),
+    frameBoost: FRAME_BOOST_MODES.includes(g.frameBoost as FrameBoostMode)
+      ? (g.frameBoost as FrameBoostMode)
+      : base.frameBoost,
     resolutionScale: clampNum(g.resolutionScale, base.resolutionScale, 0.5, 1.5),
     fpsCap: VALID_FPS_CAPS.includes(g.fpsCap as FpsCapOption) ? (g.fpsCap as FpsCapOption) : base.fpsCap,
     shadowQuality: VALID_SHADOW_LEVELS.includes(g.shadowQuality as ShadowQualityLevel)

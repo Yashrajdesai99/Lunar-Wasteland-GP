@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { formatRaceTime } from '../game/raceState';
 import {
   DIFFICULTIES,
+  FRAME_BOOST_MODES,
   GRAPHICS_PRESETS,
   PLAYER_PAINTS,
   PLAYER_VEHICLES,
@@ -10,6 +11,7 @@ import {
   type DifficultyId,
   type DrawDistanceLevel,
   type FpsCapOption,
+  type FrameBoostMode,
   type GraphicsPresetMode,
   type GraphicsSettings,
   type MapId,
@@ -202,76 +204,28 @@ function IconAlertTriangle({ className = 'w-3.5 h-3.5' }: { className?: string }
 
 function TitleLogoSvg() {
   return (
-    <svg
-      viewBox="0 0 560 186"
-      className="w-[min(90vw,490px)] sm:w-[min(80vw,480px)] md:w-[530px] h-auto overflow-visible"
-      role="img"
-      aria-label="APEX ZERO GP"
-    >
-      <defs>
-        <mask id="az-stencil-cut">
-          <rect x="0" y="0" width="560" height="186" fill="#FFFFFF" />
-          <rect x="64" y="42" width="12" height="4" fill="#000000" />
-          <rect x="268" y="109" width="14" height="4" fill="#000000" />
-          <rect x="444" y="114" width="12" height="4" fill="#000000" />
-        </mask>
-      </defs>
-
-      {/* OFFSET-UI top 1px optical rule + Signal Crimson & Cobalt telemetry LEDs */}
-      <polygon points="0,6 420,6 432,14 0,14" fill="#C75B21" />
-      <rect x="440" y="6" width="38" height="8" fill="#F2C200" />
-      <rect x="486" y="6" width="12" height="8" fill="#0038FF" />
-      <rect x="506" y="6" width="8" height="8" fill="#FF3B30" />
-      <path d="M542,3 V17 M535,10 H549" stroke="#F2F2F2" strokeOpacity="0.55" strokeWidth="1.2" />
-
-      {/* Main stacked stencil wordmark */}
-      <g mask="url(#az-stencil-cut)">
-        <text
-          x="-2"
-          y="78"
-          fill="#EFE6D4"
-          fontFamily="'Big Shoulders Display', 'Barlow Condensed', sans-serif"
-          fontWeight="900"
-          fontSize="82"
-          letterSpacing="5"
-        >
-          APEX
-        </text>
-        <text
-          x="-2"
-          y="148"
-          fontFamily="'Big Shoulders Display', 'Barlow Condensed', sans-serif"
-          fontWeight="900"
-          fontSize="80"
-          letterSpacing="4"
-        >
-          <tspan fill="#EFE6D4">ZERO </tspan>
-          <tspan fill="#C75B21">GP</tspan>
-          <tspan fill="#F2C200">.</tspan>
-        </text>
-      </g>
-
-      {/* Optical hairline side register tick */}
-      <path d="M-12,26 H-5 M-12,148 H-5" stroke="#F2F2F2" strokeOpacity="0.34" strokeWidth="1.2" />
-
-      {/* Bracketed OFFSET-UI telemetry spec baseline */}
-      <polygon points="0,164 134,164 140,169 0,169" fill="#F2C200" />
-      <rect x="148" y="165.5" width="24" height="1.5" fill="#0038FF" />
-      <text
-        x="182"
-        y="171"
-        fill="#EFE6D4"
-        fillOpacity="0.9"
-        fontFamily="'JetBrains Mono', ui-monospace, monospace"
-        fontSize="11"
-        fontWeight="700"
-        letterSpacing="2.0"
-      >
-        [ ORBITAL GP · 4 WORLDS · 6 CIRCUITS ]
-      </text>
-
-      <path d="M542,160 V174 M535,167 H549" stroke="#C75B21" strokeOpacity="0.72" strokeWidth="1.2" />
-    </svg>
+    <div className="flex flex-col items-start select-none" aria-label="APEX ZERO GP">
+      <div className="flex items-center gap-2 mb-2.5">
+        <span className="px-2.5 py-0.5 bg-[#F2C200] text-[#08090C] font-mono-hud text-[9.5px] font-bold tracking-[0.2em]">
+          MOTORSPORT DIVISION
+        </span>
+        <span className="px-2 py-0.5 bg-[#0E1014]/90 border border-[#EDE8DF]/25 text-[#EDE8DF]/85 font-mono-hud text-[9px] font-semibold tracking-[0.16em]">
+          5 WORLDS · {TRACK_MAPS.length} CIRCUITS
+        </span>
+      </div>
+      <div className="font-display font-black text-[clamp(3.8rem,7.2vw,5.6rem)] leading-[0.82] tracking-[0.025em] text-[#EDE8DF] drop-shadow-[0_6px_24px_rgba(0,0,0,0.82)]">
+        APEX <span className="text-[#F2C200]">ZERO</span>{' '}
+        <span className="text-[#D96B27] font-extrabold text-[0.72em] tracking-[0.06em]">GP</span>
+      </div>
+      <div className="mt-2 flex items-center gap-2">
+        <span className="h-[3px] w-16 bg-[#F2C200]" />
+        <span className="h-[3px] w-8 bg-[#D96B27]" />
+        <span className="h-[3px] w-4 bg-[#EDE8DF]/55" />
+        <span className="font-mono-hud text-[10px] tracking-[0.24em] text-[#EDE8DF]/72 font-medium ml-1">
+          ORBITAL &amp; WASTELAND GRAND PRIX
+        </span>
+      </div>
+    </div>
   );
 }
 
@@ -279,19 +233,34 @@ function TitleLogoSvg() {
 
 interface TitleOverlayProps {
   mapId: MapId;
+  frameBoost?: FrameBoostMode;
   onSelectMap: (id: MapId) => void;
+  onCycleFrameBoost?: () => void;
   onOpenSelect: (initialTab?: 'circuit' | 'garage') => void;
   onQuickRace: () => void;
+  onExploreMap?: () => void;
+  onOpenMultiplayer?: () => void;
   onOpenHowTo: () => void;
   onOpenSettings: () => void;
   bestRaceTime: number | null;
 }
 
+const FRAME_BOOST_SHORT: Record<FrameBoostMode, string> = {
+  off: 'OFF',
+  balanced: 'BAL',
+  turbo: 'TURBO',
+  max: 'MAX',
+};
+
 export function TitleOverlay({
   mapId,
+  frameBoost = 'off',
   onSelectMap,
+  onCycleFrameBoost,
   onOpenSelect,
   onQuickRace,
+  onExploreMap,
+  onOpenMultiplayer,
   onOpenHowTo,
   onOpenSettings,
   bestRaceTime,
@@ -299,63 +268,69 @@ export function TitleOverlay({
   const activeMap = TRACK_MAPS.find((m) => m.id === mapId) ?? TRACK_MAPS[0];
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-8 md:p-12 overflow-y-auto">
-      {/* Asymmetric left dark scrim keeping the right 2/3 live 3D Scrap Colony + Earth vista wide open */}
+      {/* Asymmetric left dark scrim keeping the right 2/3 live 3D vista wide open */}
       <div
-        className="pointer-events-none fixed inset-y-0 left-0 w-full md:w-[60%] -z-10"
+        className="pointer-events-none fixed inset-y-0 left-0 w-full md:w-[62%] -z-10"
         style={{
           background:
-            'linear-gradient(90deg, rgba(13,10,8,0.92) 0%, rgba(13,10,8,0.72) 48%, rgba(13,10,8,0.22) 78%, rgba(13,10,8,0) 100%)',
+            'linear-gradient(90deg, rgba(7,8,10,0.92) 0%, rgba(7,8,10,0.74) 48%, rgba(7,8,10,0.24) 78%, rgba(7,8,10,0) 100%)',
         }}
       />
-      {/* Subtle bottom edge scrim for crisp keybind legend legibility over sunlit regolith */}
       <div
         className="pointer-events-none fixed inset-x-0 bottom-0 h-28 -z-10"
         style={{
-          background: 'linear-gradient(0deg, rgba(13,10,8,0.82) 0%, rgba(13,10,8,0) 100%)',
+          background: 'linear-gradient(0deg, rgba(7,8,10,0.84) 0%, rgba(7,8,10,0) 100%)',
         }}
       />
 
-      {/* Minimal top breathing spacer */}
+      {/* Minimal top bar spacer */}
       <div className="h-2" />
 
       <div className="max-w-xl my-auto">
-        <TitleLogoSvg />
+        <div className="az-fade-up">
+          <TitleLogoSvg />
+        </div>
 
-        <p className="mt-5 text-lg sm:text-[1.32rem] text-[#EFE6D4]/90 max-w-[40ch] leading-snug font-medium tracking-[0.01em] hud-text-shadow">
-          Scrap V8 muscle cars. Five hostile rigs. Race across the Moon, Martian canyons, frozen Europa, and the sun-scorched MDX gorge.
+        <p className="az-fade-up-1 mt-5 text-lg sm:text-[1.28rem] text-[#EDE8DF]/86 max-w-[44ch] leading-snug font-medium tracking-[0.01em] hud-text-shadow">
+          High-torque V8 &amp; rotary racing across Moon, Mars, Europa, MDX Canyon, and the expanded 5.7 km Last Frontier with full interior bunker tunnel &amp; open-map exploration.
         </p>
 
-        {/* Quick 6-Circuit Selector Strip */}
-        <div className="pointer-events-auto mt-6 grid grid-cols-3 sm:grid-cols-6 gap-1.5 max-w-[600px]" role="group" aria-label="Select track map">
+        {/* Clean 7-Circuit Selector Strip */}
+        <div className="az-fade-up-2 pointer-events-auto mt-6 grid grid-cols-4 sm:grid-cols-7 gap-1.5 max-w-[660px]" role="group" aria-label="Select track map">
           {TRACK_MAPS.map((m) => {
             const active = m.id === activeMap.id;
+            const stripeColor = m.accentHex;
             return (
               <button
                 key={m.id}
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSelectMap(m.id)}
-                className={`wasteland-btn group flex flex-col items-stretch gap-1 px-2 py-1.5 border text-left ${
+                className={`wasteland-btn az-tile group relative flex flex-col items-stretch gap-1 px-1.5 pt-2 pb-1.5 text-left rounded-[3px] overflow-hidden ${
                   active
-                    ? 'bg-[#2A2320]/96 border-[#F2C200] text-[#EFE6D4] shadow-[0_0_0_1px_rgba(242,194,0,0.35)]'
-                    : 'bg-[#0D0A08]/88 border-[#EFE6D4]/22 text-[#EFE6D4]/78 hover:border-[#EFE6D4]/60 hover:text-[#EFE6D4]'
+                    ? '!border-[#F2C200] shadow-[0_0_0_1px_rgba(242,194,0,0.55),0_12px_28px_-10px_rgba(242,194,0,0.22)] text-[#EDE8DF] -translate-y-0.5'
+                    : 'text-[#EDE8DF]/76 hover:!border-[#EDE8DF]/45 hover:text-[#EDE8DF] hover:-translate-y-0.5'
                 }`}
               >
-                <div className="flex items-center justify-between gap-1">
+                <span
+                  className="absolute top-0 inset-x-0 h-[2.5px] transition-opacity"
+                  style={{ backgroundColor: active ? '#F2C200' : stripeColor, opacity: active ? 1 : 0.72 }}
+                />
+                <div className="flex items-center justify-between gap-0.5">
                   <span
-                    className="font-mono-hud text-[7.5px] font-bold tracking-[0.12em] uppercase"
-                    style={{ color: active ? m.secondaryHex : m.accentHex }}
+                    className="font-mono-hud text-[7px] font-bold tracking-[0.08em] uppercase truncate"
+                    style={{ color: active ? '#F2C200' : stripeColor }}
                   >
-                    {m.planetLabel}
+                    {m.id === 'frontier' ? 'INTERIOR' : m.planetLabel}
                   </span>
-                  <span className="font-mono-hud text-[7.5px] text-[#EFE6D4]/55 tabular-nums">
+                  <span className="font-mono-hud text-[7px] text-[#EDE8DF]/52 tabular-nums">
                     {m.lengthLabel.replace(' KM', '')}
                   </span>
                 </div>
-                <div className="w-full max-w-[68px] mx-auto">
+                <div className="w-full max-w-[62px] mx-auto">
                   <TrackBlueprintSvg circuit={getPreviewCircuit(m.id)} variant="thumb" showCraters={false} showBoosts={false} />
                 </div>
-                <div className="font-display font-black text-[0.95rem] leading-none tracking-[0.06em] truncate text-center">
+                <div className="font-display font-black text-[0.9rem] leading-none tracking-[0.04em] truncate text-center">
                   {m.shortName}
                 </div>
               </button>
@@ -363,47 +338,96 @@ export function TitleOverlay({
           })}
         </div>
 
-        {/* Primary CTA + Secondary Loadout Trigger */}
-        <div className="pointer-events-auto mt-5 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full sm:w-fit">
+        {/* Primary Motorsport CTAs: RACE + EXPLORE FULL MAP + GARAGE */}
+        <div className="az-fade-up-3 pointer-events-auto mt-5 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full sm:w-fit">
           <button
             type="button"
             data-start="true"
             onClick={onQuickRace}
-            className="wasteland-btn btn-machined group px-10 py-3.5 bg-[#C75B21] hover:bg-[#DC6D2E] text-[#0D0A08] font-display font-black text-[1.7rem] leading-none tracking-[0.16em] border border-[#F2C200]/45 hover:border-[#F2C200] flex items-center justify-center gap-3 whitespace-nowrap shadow-[0_12px_30px_rgba(13,10,8,0.55)]"
+            className="wasteland-btn az-hero-cta group px-9 py-3.5 font-display font-black text-[1.78rem] leading-none tracking-[0.10em] border border-[#F2C200]/75 rounded-[3px] whitespace-nowrap"
           >
-            <IconPlay className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
-            RACE {activeMap.shortName}
+            <span className="flex items-center justify-center gap-2.5">
+              <IconPlay className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
+              RACE {activeMap.shortName}
+            </span>
           </button>
+          {onExploreMap && (
+            <button
+              type="button"
+              onClick={onExploreMap}
+              className="wasteland-btn az-tile px-6 py-3.5 hover:!border-[#D96B27] text-[#EDE8DF] font-display font-black text-xl leading-none tracking-[0.10em] border-l-[3px] !border-l-[#D96B27] rounded-[3px] whitespace-nowrap"
+            >
+              <span className="flex items-center justify-center gap-2">
+                <IconMap className="w-4 h-4 text-[#D96B27]" />
+                EXPLORE MAP
+              </span>
+            </button>
+          )}
+          {onOpenMultiplayer && (
+            <button
+              type="button"
+              onClick={onOpenMultiplayer}
+              className="wasteland-btn az-tile px-6 py-3.5 hover:!border-[#48B87E] text-[#EDE8DF] font-display font-black text-xl leading-none tracking-[0.10em] border-l-[3px] !border-l-[#48B87E] rounded-[3px] whitespace-nowrap"
+            >
+              <span className="flex items-center justify-center gap-2">
+                <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-[#48B87E]" strokeWidth="2.2" aria-hidden="true">
+                  <circle cx="9" cy="8" r="3" />
+                  <circle cx="17" cy="9" r="2.5" />
+                  <path d="M3 19c0-3 2.7-5 6-5s6 2 6 5" />
+                  <path d="M16 14c2.4.2 4.5 1.8 4.5 4.5" />
+                </svg>
+                1V1 / 1V6
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onOpenSelect('circuit')}
-            className="wasteland-btn px-7 py-3.5 bg-[#0D0A08]/90 hover:bg-[#2A2320]/95 hover:border-[#F2C200] text-[#EFE6D4] font-display font-bold text-xl leading-none tracking-[0.15em] border border-[#EFE6D4]/40 flex items-center justify-center gap-2.5 whitespace-nowrap"
+            className="wasteland-btn az-tile px-6 py-3.5 hover:!border-[#F2C200] text-[#EDE8DF] font-display font-black text-xl leading-none tracking-[0.10em] rounded-[3px] whitespace-nowrap"
           >
-            <IconGrid className="w-4 h-4 text-[#F2C200]" />
-            GRID SETUP
+            <span className="flex items-center justify-center gap-2">
+              <IconGrid className="w-4 h-4 text-[#F2C200]" />
+              CIRCUITS &amp; GARAGE
+            </span>
           </button>
         </div>
 
-        {/* Hairline secondary utility links + optional personal best */}
-        <div className="pointer-events-auto mt-6 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs font-mono-hud tracking-[0.14em] text-[#EFE6D4]/85">
+        {/* Utility Row + Frame Booster Quick Chip */}
+        <div className="az-fade-up-3 pointer-events-auto mt-4 flex flex-wrap items-center gap-2.5 text-[10.5px] font-mono-hud tracking-[0.14em] text-[#EDE8DF]/82">
           <button
             type="button"
             onClick={onOpenHowTo}
-            className="inline-flex items-center gap-1.5 py-1 hover:text-[#F2C200] border-b border-transparent hover:border-[#F2C200] transition-colors"
+            className="wasteland-btn az-tile px-3 py-1.5 rounded-[2px] inline-flex items-center gap-1.5 hover:text-[#F2C200] hover:!border-[#F2C200]/55"
           >
             <IconHelp />
-            HOW TO PLAY
+            CONTROLS
           </button>
           <button
             type="button"
             onClick={onOpenSettings}
-            className="inline-flex items-center gap-1.5 py-1 hover:text-[#F2C200] border-b border-transparent hover:border-[#F2C200] transition-colors"
+            className="wasteland-btn az-tile px-3 py-1.5 rounded-[2px] inline-flex items-center gap-1.5 hover:text-[#F2C200] hover:!border-[#F2C200]/55"
           >
             <IconSliders />
             SETTINGS
           </button>
+          {onCycleFrameBoost && (
+            <button
+              type="button"
+              onClick={onCycleFrameBoost}
+              aria-label="Cycle Frame Booster mode"
+              title="Boost FPS [F]"
+              className={`wasteland-btn az-tile px-3 py-1.5 rounded-[2px] inline-flex items-center gap-1.5 ${
+                frameBoost !== 'off'
+                  ? '!border-[#48B87E] text-[#48B87E]'
+                  : 'hover:text-[#F2C200] hover:!border-[#F2C200]/55'
+              }`}
+            >
+              <IconBolt className="w-3 h-3" />
+              FPS BOOST: {FRAME_BOOST_SHORT[frameBoost]}
+            </button>
+          )}
           {bestRaceTime !== null && (
-            <span className="inline-flex items-center gap-1.5 text-[#F2C200] border border-[#F2C200]/35 bg-[#0D0A08]/75 px-2.5 py-1 tabular-nums">
+            <span className="inline-flex items-center gap-1.5 bg-[#F2C200] text-[#08090C] font-bold px-3 py-1.5 rounded-[2px] tabular-nums">
               <IconTrophy />
               {activeMap.shortName} BEST {formatRaceTime(bestRaceTime)}
             </span>
@@ -412,34 +436,38 @@ export function TitleOverlay({
       </div>
 
       {/* Minimal borderless bottom keybind legend */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-mono-hud tracking-[0.14em] text-[#EFE6D4]/78">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[10.5px] font-mono-hud tracking-[0.14em] text-[#EDE8DF]/72">
         <span className="inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#EFE6D4]">WASD</kbd>
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#EDE8DF]">WASD</kbd>
           DRIVE
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#EFE6D4]">SHIFT</kbd>
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#EDE8DF]">SHIFT</kbd>
           DRIFT
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#F2C200]">SPACE</kbd>
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#F2C200]">SPACE</kbd>
           NITRO
         </span>
         <span className="hidden sm:inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#7CC4FA]">TAB</kbd>
-          MAP
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#EDE8DF]">TAB</kbd>
+          FULL MAP
         </span>
         <span className="hidden sm:inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#EFE6D4]">R</kbd>
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#48B87E]">F</kbd>
+          FPS BOOST
+        </span>
+        <span className="hidden sm:inline-flex items-center gap-1.5">
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#D96B27]">E</kbd>
+          EXPLORE
+        </span>
+        <span className="hidden sm:inline-flex items-center gap-1.5">
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#EDE8DF]">R</kbd>
           RESET
         </span>
         <span className="hidden sm:inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#EFE6D4]">C</kbd>
+          <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#EDE8DF]">C</kbd>
           CAM
-        </span>
-        <span className="hidden sm:inline-flex items-center gap-1.5">
-          <kbd className="px-1.5 py-0.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/28 text-[#EFE6D4]">P</kbd>
-          PAUSE
         </span>
       </div>
     </div>
@@ -463,6 +491,7 @@ interface SelectOverlayProps {
   vehicleProgress?: number;
   vehicleError?: string | null;
   onLaunch: () => void;
+  onExplore?: () => void;
   onBack: () => void;
 }
 
@@ -487,16 +516,17 @@ export function SelectOverlay({
   vehicleProgress = 0,
   vehicleError = null,
   onLaunch,
+  onExplore,
   onBack,
 }: SelectOverlayProps) {
   const [railTab, setRailTab] = useState<'circuit' | 'garage'>(initialTab);
   const activeMap = TRACK_MAPS.find((m) => m.id === mapId) ?? TRACK_MAPS[0];
   const activeMapCircuit = getPreviewCircuit(activeMap.id);
   const activeMapRecord = bestRecordsByMap[activeMap.id];
-  const glbVehicles = PLAYER_VEHICLES.filter((v) => v.source === 'glb');
-  const proceduralVehicles = PLAYER_VEHICLES.filter((v) => v.source === 'procedural');
+  const glbVehicles = PLAYER_VEHICLES.filter((v) => (v.category ? v.category === 'garage' : v.source === 'glb' && !v.tintable));
+  const proceduralVehicles = PLAYER_VEHICLES.filter((v) => (v.category ? v.category === 'wasteland' : v.source === 'procedural' || v.tintable));
   const activeVehicle = PLAYER_VEHICLES.find((v) => v.id === vehicle) ?? PLAYER_VEHICLES[0];
-  const isGlb = activeVehicle.source === 'glb';
+  const isGlb = activeVehicle.source === 'glb' && !activeVehicle.tintable;
   const clampedProgress = Math.max(0, Math.min(100, Math.round(vehicleProgress)));
 
   return (
@@ -689,7 +719,7 @@ export function SelectOverlay({
               <div className="font-mono-hud text-[10px] tracking-[0.2em] text-[#EFE6D4]/78 mb-1.5 flex items-center justify-between">
                 <span>VEHICLE</span>
                 <span className="text-[#EFE6D4]/62">
-                  {isGlb ? '3D GARAGE' : 'WASTELAND RIG'}
+                  {isGlb ? '3D GARAGE' : 'BLENDER 3D RIG'}
                 </span>
               </div>
 
@@ -900,7 +930,7 @@ export function SelectOverlay({
           </div>
         </div>
 
-        {/* Launch / Back Controls */}
+        {/* Launch / Explore / Back Controls */}
         <div className="flex items-center gap-2 pt-2 border-t border-[#EFE6D4]/15">
           <button
             type="button"
@@ -911,14 +941,25 @@ export function SelectOverlay({
             <IconChevronLeft className="w-4 h-4" />
             BACK
           </button>
+          {onExplore && (
+            <button
+              type="button"
+              onClick={onExplore}
+              title="Free-roam interior & full map"
+              className="wasteland-btn px-3.5 py-2.5 bg-[#171A20] border border-[#D96B27]/75 hover:border-[#F2C200] text-[#EDE8DF] font-display font-black text-lg leading-none tracking-[0.08em] flex items-center justify-center gap-1.5"
+            >
+              <IconMap className="w-3.5 h-3.5 text-[#D96B27]" />
+              EXPLORE
+            </button>
+          )}
           <button
             type="button"
             data-start="true"
             onClick={onLaunch}
-            className="wasteland-btn btn-machined group flex-1 py-2.5 bg-[#C75B21] hover:bg-[#DC6D2E] text-[#0D0A08] border border-[#F2C200]/45 hover:border-[#F2C200] font-display font-black text-2xl leading-none tracking-[0.14em] flex items-center justify-center gap-2.5"
+            className="wasteland-btn btn-machined group flex-1 py-2.5 bg-[#F2C200] hover:bg-[#ffcf1a] text-[#08090C] border border-[#F2C200] font-display font-black text-2xl leading-none tracking-[0.12em] flex items-center justify-center gap-2"
           >
             <IconPlay className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
-            LAUNCH {activeMap.shortName}
+            RACE
           </button>
         </div>
       </aside>
@@ -977,8 +1018,9 @@ export function HowToPlayModal({ onClose }: { onClose: () => void }) {
     { key: 'WASD / ARROWS', action: 'Drive & steer' },
     { key: 'SHIFT / CTRL', action: 'Handbrake power slide' },
     { key: 'SPACE', action: 'Nitro boost (230 km/h)' },
-    { key: 'R', action: 'Reset rig to track' },
-    { key: 'C / M / P', action: 'Camera / Mute / Pause' },
+    { key: 'TAB', action: 'Interactive full-map explorer' },
+    { key: 'F', action: 'Cycle Frame Booster (OFF/BAL/TURBO/MAX)' },
+    { key: 'R / C / M / P', action: 'Reset / Camera / Mute / Pause' },
   ];
 
   return (
@@ -1076,23 +1118,20 @@ function ToggleRow({
         aria-checked={checked}
         aria-label={`${label} ${checked ? 'on' : 'off'}`}
         onClick={() => onChange(!checked)}
-        className={`wasteland-btn shrink-0 w-[68px] h-7 border flex items-center px-0.5 font-mono-hud text-[9.5px] font-bold tracking-[0.12em] ${
+        className={`wasteland-btn relative shrink-0 w-[68px] h-7 border flex items-center px-1 font-mono-hud text-[9.5px] font-bold tracking-[0.12em] ${
           checked
-            ? 'bg-[#C75B21] border-[#F2C200]/75 text-[#0D0A08]'
-            : 'bg-[#0D0A08]/88 border-[#EFE6D4]/26 text-[#EFE6D4]/68 hover:border-[#EFE6D4]/55'
+            ? 'bg-[#D96B27] border-[#F2C200]/80 text-[#08090C]'
+            : 'bg-[#08090C]/90 border-[#EDE8DF]/22 text-[#EDE8DF]/65 hover:border-[#EDE8DF]/50'
         }`}
       >
-        {checked ? (
-          <>
-            <span className="flex-1 text-center pl-0.5">ON</span>
-            <span className="w-5 h-5 bg-[#0D0A08] shrink-0" />
-          </>
-        ) : (
-          <>
-            <span className="w-5 h-5 bg-[#EFE6D4]/45 shrink-0" />
-            <span className="flex-1 text-center pr-0.5">OFF</span>
-          </>
-        )}
+        <span className={`w-full text-center transition-all duration-150 ${checked ? 'pr-4' : 'pl-4'}`}>
+          {checked ? 'ON' : 'OFF'}
+        </span>
+        <span
+          className={`az-switch-thumb absolute left-1 w-4.5 h-4.5 ${
+            checked ? 'translate-x-[39px] bg-[#08090C]' : 'translate-x-0 bg-[#EDE8DF]/55'
+          }`}
+        />
       </button>
     </div>
   );
@@ -1283,6 +1322,66 @@ export function SettingsModal({
         <div className="overflow-y-auto px-5 sm:px-6 py-4 space-y-4">
           {tab === 'graphics' ? (
             <>
+              {/* Dedicated FRAME BOOSTER Engine Panel */}
+              <div className="bg-[#0B0E12] border border-[#48B87E]/45 p-3.5 sm:p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                  <div className="flex items-center gap-2">
+                    <IconBolt className="w-4 h-4 text-[#48B87E]" />
+                    <span className="font-mono-hud text-[11px] font-bold tracking-[0.2em] text-[#48B87E]">
+                      FRAME BOOSTER ENGINE
+                    </span>
+                    <span className="font-mono-hud text-[9px] tracking-[0.14em] px-1.5 py-0.5 border border-[#EDE8DF]/20 text-[#EDE8DF]/72">
+                      HOTKEY [F]
+                    </span>
+                  </div>
+                  <span className="font-mono-hud text-[10px] tracking-[0.14em] text-[#EDE8DF]/78 tabular-nums">
+                    LIVE {Math.round(fps)} FPS · {(1000 / Math.max(1, fps)).toFixed(1)} MS
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { id: 'off', title: 'OFF', desc: 'Native preset rendering' },
+                      { id: 'balanced', title: 'BALANCED', desc: 'DRS · AO off · 1/2 refl' },
+                      { id: 'turbo', title: 'TURBO', desc: '74% cap · Lean post' },
+                      { id: 'max', title: 'MAX FPS', desc: '58% · Direct render' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (g.frameBoost ?? 'off') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (FRAME_BOOST_MODES.includes(opt.id)) {
+                            onUpdateGraphics({ frameBoost: opt.id });
+                          }
+                        }}
+                        className={`wasteland-btn text-left p-2 border flex flex-col gap-0.5 ${
+                          active
+                            ? opt.id === 'off'
+                              ? 'bg-[#1D2026] border-[#F2C200] text-[#EDE8DF]'
+                              : 'bg-[#11241B] border-[#48B87E] text-[#EDE8DF] shadow-[0_0_0_1px_rgba(72,184,126,0.35)]'
+                            : 'bg-[#08090C]/85 border-[#EDE8DF]/18 text-[#EDE8DF]/78 hover:border-[#EDE8DF]/45'
+                        }`}
+                      >
+                        <span
+                          className={`font-display font-black text-lg leading-none tracking-[0.06em] ${
+                            active && opt.id !== 'off' ? 'text-[#48B87E]' : ''
+                          }`}
+                        >
+                          {opt.title}
+                        </span>
+                        <span className="font-mono-hud text-[8.5px] tracking-[0.06em] text-[#EDE8DF]/58 truncate">
+                          {opt.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Master Quality Presets: AUTO + SMOOTH / LOW / MEDIUM / HIGH / ULTRA / EXTREME */}
               <div>
                 <div className="flex items-center justify-between gap-2 mb-2">
@@ -1681,8 +1780,10 @@ export function SettingsModal({
 
 interface PauseModalProps {
   mapName?: string;
+  exploreMode?: boolean;
   onResume: () => void;
   onRestart: () => void;
+  onToggleExplore?: () => void;
   onSwitchCircuit: () => void;
   onSettings: () => void;
   onMainMenu: () => void;
@@ -1690,39 +1791,41 @@ interface PauseModalProps {
 
 export function PauseModal({
   mapName,
+  exploreMode = false,
   onResume,
   onRestart,
+  onToggleExplore,
   onSwitchCircuit,
   onSettings,
   onMainMenu,
 }: PauseModalProps) {
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/84"
+      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#07080A]/84"
       role="dialog"
       aria-modal="true"
       aria-label="Game paused"
     >
-      <div className="modal-enter obsidian-glass corner-ticks w-full max-w-sm border border-[#EFE6D4]/32 p-6 sm:p-7">
-        <div className="border-b border-[#EFE6D4]/20 pb-3 mb-5 flex items-baseline justify-between gap-2">
+      <div className="modal-enter az-panel corner-ticks w-full max-w-sm border border-[#EDE8DF]/24 p-6 sm:p-7">
+        <div className="border-b border-[#EDE8DF]/16 pb-3 mb-5 flex items-baseline justify-between gap-2">
           <div>
-            <h2 className="font-display font-black text-5xl text-[#EFE6D4] leading-none tracking-wide">
+            <h2 className="font-display font-black text-5xl text-[#EDE8DF] leading-none tracking-wide">
               PAUSED
             </h2>
             {mapName && (
-              <div className="font-mono-hud text-[10px] tracking-[0.18em] text-[#C75B21] mt-1">
-                {mapName}
+              <div className="font-mono-hud text-[10px] tracking-[0.18em] text-[#F2C200] mt-1">
+                {exploreMode ? `EXPLORE · ${mapName}` : mapName}
               </div>
             )}
           </div>
-          <span className="font-mono-hud text-[10px] tracking-[0.2em] text-[#F2C200] shrink-0">[P / ESC]</span>
+          <span className="font-mono-hud text-[10px] tracking-[0.2em] text-[#EDE8DF]/65 shrink-0">[P / ESC]</span>
         </div>
 
-        <div className="flex flex-col gap-2.5">
+        <div className="flex flex-col gap-2">
           <button
             type="button"
             onClick={onResume}
-            className="wasteland-btn btn-machined w-full py-3 bg-[#F2C200] hover:bg-[#ffcf1a] text-[#0D0A08] font-display font-black text-2xl leading-none tracking-[0.14em] flex items-center justify-center gap-2.5"
+            className="wasteland-btn btn-machined w-full py-3 bg-[#F2C200] hover:bg-[#ffd11a] text-[#08090C] font-display font-black text-2xl leading-none tracking-[0.12em] flex items-center justify-center gap-2.5"
           >
             <IconPlay className="w-4 h-4" />
             RESUME
@@ -1730,31 +1833,41 @@ export function PauseModal({
           <button
             type="button"
             onClick={onRestart}
-            className="wasteland-btn btn-machined w-full py-2.5 bg-[#C75B21] hover:bg-[#DC6D2E] text-[#0D0A08] font-display font-black text-xl leading-none tracking-[0.14em] flex items-center justify-center gap-2.5"
+            className="wasteland-btn btn-machined w-full py-2.5 bg-[#D96B27] hover:bg-[#e57b37] text-[#08090C] font-display font-black text-xl leading-none tracking-[0.12em] flex items-center justify-center gap-2.5"
           >
             <IconRotateCcw className="w-4 h-4" />
-            RESTART
+            {exploreMode ? 'RESET EXPLORE' : 'RESTART RACE'}
           </button>
+          {onToggleExplore && (
+            <button
+              type="button"
+              onClick={onToggleExplore}
+              className="wasteland-btn w-full py-2.5 bg-[#171A20] border border-[#D96B27]/65 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
+            >
+              <IconMap className="w-4 h-4 text-[#D96B27]" />
+              {exploreMode ? 'SWITCH TO RACE MODE' : 'EXPLORE FULL MAP'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onSwitchCircuit}
-            className="wasteland-btn w-full py-2.5 bg-[#2A2320]/85 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] font-display font-bold text-lg leading-none tracking-[0.14em] flex items-center justify-center gap-2"
+            className="wasteland-btn w-full py-2.5 bg-[#14171D] border border-[#EDE8DF]/22 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
           >
-            <IconMap className="w-4 h-4 text-[#F2C200]" />
+            <IconGrid className="w-4 h-4 text-[#F2C200]" />
             SWITCH CIRCUIT
           </button>
           <button
             type="button"
             onClick={onSettings}
-            className="wasteland-btn w-full py-2.5 bg-[#2A2320]/85 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] font-display font-bold text-lg leading-none tracking-[0.14em] flex items-center justify-center gap-2"
+            className="wasteland-btn w-full py-2.5 bg-[#14171D] border border-[#EDE8DF]/22 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
           >
             <IconSliders className="w-4 h-4" />
-            SETTINGS
+            SETTINGS &amp; FPS BOOST
           </button>
           <button
             type="button"
             onClick={onMainMenu}
-            className="wasteland-btn w-full py-2.5 bg-[#0D0A08]/85 border border-[#EFE6D4]/22 hover:border-[#EFE6D4]/60 text-[#EFE6D4]/85 font-display font-bold text-lg leading-none tracking-[0.14em] flex items-center justify-center gap-2"
+            className="wasteland-btn w-full py-2.5 bg-[#08090C]/90 border border-[#EDE8DF]/18 hover:border-[#EDE8DF]/55 text-[#EDE8DF]/82 font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
           >
             <IconHome className="w-4 h-4" />
             MAIN MENU
@@ -1960,180 +2073,157 @@ export function ResultsModal({ results, onRestart, onNextMap, nextMapName, onMen
   );
 }
 
-/* ── Apollo-Wasteland Boot Loading Screen ── */
+/* ── Professional Aerospace / Motorsport Loading Screen ── */
 
 export interface LoadingScreenProps {
   progress: { stage: string; pct: number; done: boolean };
+  mapName?: string;
+  mapLength?: string;
+  mapPlanet?: string;
 }
 
-const LOADING_TICKS = 20;
-
-export function LoadingScreen({ progress }: LoadingScreenProps) {
+export function LoadingScreen({
+  progress,
+  mapName = 'CRATER CIRCUIT',
+  mapLength = '2.9 KM',
+  mapPlanet = 'MOON',
+}: LoadingScreenProps) {
   const clampedPct = Math.max(0, Math.min(100, Math.round(progress.pct)));
   const isComplete = progress.done || clampedPct >= 100;
-  const litTicks = Math.round((clampedPct / 100) * LOADING_TICKS);
   const stages = [
-    { id: '01', label: 'OPTICS & PBR TEXTURES', minPct: 26 },
-    { id: '02', label: 'CIRCUIT & BARRIERS', minPct: 50 },
-    { id: '03', label: 'WAR RIGS & VFX', minPct: 72 },
-    { id: '04', label: 'SHADER PREWARM', minPct: 95 },
+    { id: '01', label: 'GRAPHICS PIPELINE', minPct: 24 },
+    { id: '02', label: 'TERRAIN & CIRCUIT', minPct: 50 },
+    { id: '03', label: 'VEHICLES & PHYSICS', minPct: 72 },
+    { id: '04', label: 'SYSTEMS CHECK', minPct: 96 },
   ];
 
   return (
     <div
-      className={`loading-screen-shell fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#060708] px-4 sm:px-6 select-none overflow-hidden transition-all duration-500 ${
-        progress.done ? 'opacity-0 scale-[1.02] pointer-events-none' : 'opacity-100 scale-100'
+      className={`loading-screen-shell fixed inset-0 z-50 flex flex-col justify-between bg-[#07080A] px-6 py-6 sm:px-10 sm:py-8 select-none overflow-hidden transition-all duration-500 ${
+        progress.done ? 'opacity-0 scale-[1.015] pointer-events-none' : 'opacity-100 scale-100'
       }`}
       aria-hidden={progress.done}
       role="status"
       aria-live="polite"
     >
-      {/* Subtle OFFSET-UI 1px optical matrix grid background */}
+      {/* Subtle precision calibration grid & dark studio ambient light (ZERO pink/neon!) */}
       <div
-        className="pointer-events-none fixed inset-0 opacity-[0.09]"
+        className="pointer-events-none fixed inset-0 opacity-[0.045]"
         style={{
           backgroundImage:
-            'linear-gradient(to right, rgba(242,242,242,0.5) 1px, transparent 1px), linear-gradient(to bottom, rgba(242,242,242,0.5) 1px, transparent 1px)',
-          backgroundSize: '48px 48px',
+            'linear-gradient(to right, rgba(237,232,223,0.6) 1px, transparent 1px), linear-gradient(to bottom, rgba(237,232,223,0.6) 1px, transparent 1px)',
+          backgroundSize: '64px 64px',
         }}
       />
-      {/* Warm rust + cobalt atmospheric edge glow */}
       <div
         className="pointer-events-none fixed inset-0"
         style={{
           background:
-            'radial-gradient(ellipse 52% 46% at 50% 48%, rgba(199,91,33,0.14) 0%, rgba(0,56,255,0.06) 44%, rgba(6,7,8,0) 76%)',
+            'radial-gradient(ellipse 56% 44% at 50% 48%, rgba(217,107,39,0.09) 0%, rgba(7,8,10,0) 70%)',
         }}
       />
 
-      {/* OFFSET-UI top & bottom live telemetry bars */}
-      <div className="pointer-events-none fixed top-4 inset-x-4 sm:top-6 sm:inset-x-8 flex items-center justify-between font-mono-hud text-[10px] tracking-[0.18em] text-[#EFE6D4]/55">
-        <span className="flex items-center gap-2">
-          <span className={`w-1.5 h-1.5 rounded-full ${isComplete ? 'bg-[#58B88A]' : 'bg-[#FF3B30] animate-pulse'}`} />
-          [ APEX ZERO // BOOT ]
-        </span>
-        <span className="hidden sm:inline">[ 4 WORLDS · 6 CIRCUITS · WEBGL2 ]</span>
-      </div>
-      <div className="pointer-events-none fixed bottom-4 inset-x-4 sm:bottom-6 sm:inset-x-8 flex items-center justify-between font-mono-hud text-[9.5px] tracking-[0.16em] text-[#EFE6D4]/45">
-        <span>[ SYS: ACES FILMIC ]</span>
-        <span className="tabular-nums">REV 2026.12</span>
-      </div>
-
-      {/* Dual counter-rotating orbital horizon rings + sweeping radar beam */}
-      <div className="pointer-events-none absolute w-[min(88vw,520px)] h-[min(88vw,520px)] flex items-center justify-center">
-        <svg viewBox="0 0 520 520" className="az-spin-slow absolute inset-0 w-full h-full opacity-[0.26]" aria-hidden="true">
-          <circle cx="260" cy="260" r="246" fill="none" stroke="#F2F2F2" strokeWidth="1" strokeDasharray="3 12" />
-          <circle cx="260" cy="260" r="218" fill="none" stroke="#C75B21" strokeWidth="1.2" strokeDasharray="58 26 8 26" />
-          <path d="M260 6v28M260 486v28M6 260h28M486 260h28" stroke="#F2C200" strokeWidth="1.5" />
-        </svg>
-        <svg viewBox="0 0 520 520" className="az-spin-reverse absolute inset-0 w-full h-full opacity-[0.22]" aria-hidden="true">
-          <circle cx="260" cy="260" r="184" fill="none" stroke="#0038FF" strokeWidth="1.4" strokeDasharray="34 44" />
-          <circle cx="260" cy="260" r="154" fill="none" stroke="#EFE6D4" strokeWidth="0.8" strokeOpacity="0.6" />
-        </svg>
-        <svg viewBox="0 0 520 520" className="az-radar-sweep absolute inset-0 w-full h-full opacity-[0.38]" aria-hidden="true">
-          <path d="M260 260 L260 22 A238 238 0 0 1 395 64 Z" fill="url(#az-sweep-grad)" />
-          <defs>
-            <linearGradient id="az-sweep-grad" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stopColor="#F2C200" stopOpacity="0.34" />
-              <stop offset="100%" stopColor="#F2C200" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-        </svg>
-      </div>
-
-      {/* Centered OFFSET-UI optical stage card */}
-      <div className="relative z-10 flex flex-col items-center w-full max-w-[540px] border border-[#F2F2F2]/14 bg-[#0A0E0F]/82 px-5 py-7 sm:px-9 sm:py-9 shadow-[0_24px_60px_rgba(0,0,0,0.85)]">
-        {/* Self-drawing geometric APEX delta emblem */}
-        <svg viewBox="0 0 64 42" className="w-12 h-8 mb-3 overflow-visible" aria-hidden="true">
-          <path
-            className="az-mark-draw"
-            d="M6 38 L28 4 L40 4 L18 38 Z M34 38 L46 18 L58 18 L46 38 Z"
-            fill="none"
-            stroke="#F2C200"
-            strokeWidth="2.4"
-            strokeLinejoin="miter"
+      {/* Minimal top aerospace bar */}
+      <header className="relative z-10 flex items-center justify-between border-b border-[#EDE8DF]/10 pb-3.5 font-mono-hud text-[10px] tracking-[0.2em] text-[#EDE8DF]/58">
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`w-1.5 h-1.5 rounded-full transition-colors ${
+              isComplete ? 'bg-[#48B87E]' : 'bg-[#F2C200] loading-status-pulse'
+            }`}
           />
-          <polygon points="10,36 29,6 37,6 18,36" fill="#C75B21" fillOpacity="0.88" />
-        </svg>
+          <span className="text-[#EDE8DF]/86 font-semibold">APEX ZERO GP</span>
+          <span className="hidden sm:inline text-[#EDE8DF]/30">/</span>
+          <span className="hidden sm:inline">MOTORSPORT SIMULATION</span>
+        </div>
+        <span className="tabular-nums">WEBGL2 · ACES FILMIC</span>
+      </header>
 
-        <TitleLogoSvg />
+      {/* Clean centerpiece wordmark + ultra-smooth GPU progress rail */}
+      <div className="relative z-10 my-auto mx-auto w-full max-w-[560px] flex flex-col items-start">
+        <div className="flex items-center gap-3 mb-4">
+          <svg viewBox="0 0 64 42" className="w-10 h-7 overflow-visible shrink-0" aria-hidden="true">
+            <path
+              className="az-mark-draw"
+              d="M6 38 L28 4 L40 4 L18 38 Z M34 38 L46 18 L58 18 L46 38 Z"
+              fill="none"
+              stroke="#F2C200"
+              strokeWidth="2.4"
+              strokeLinejoin="miter"
+            />
+            <polygon points="10,36 29,6 37,6 18,36" fill="#D96B27" fillOpacity="0.92" />
+          </svg>
+          <div className="flex flex-col">
+            <span className="font-mono-hud text-[9.5px] tracking-[0.24em] text-[#F2C200] font-semibold">
+              {mapPlanet} · {mapLength}
+            </span>
+            <span className="font-mono-hud text-[11px] tracking-[0.16em] text-[#EDE8DF]/72">
+              {mapName}
+            </span>
+          </div>
+        </div>
 
-        {/* Live Telemetry Progress Readout */}
-        <div className="mt-7 w-full">
-          <div className="flex items-center justify-between gap-4 mb-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span
-                className={`w-2 h-2 shrink-0 ${
-                  isComplete ? 'bg-[#58B88A]' : 'bg-[#F2C200] loading-status-pulse'
-                }`}
-                aria-hidden="true"
-              />
-              <span className="font-mono-hud text-[11px] tracking-[0.16em] text-[#EFE6D4]/90 truncate uppercase">
-                {isComplete ? 'GRID ONLINE · LAUNCHING' : progress.stage || 'INITIALIZING'}
-              </span>
-            </div>
-            <span className="font-mono-hud text-base font-bold text-[#F2C200] tabular-nums shrink-0">
-              {clampedPct}%
+        <h1 className="font-display font-black text-[clamp(3.6rem,8.5vw,5.8rem)] leading-[0.84] tracking-[0.03em] text-[#EDE8DF]">
+          APEX <span className="text-[#F2C200]">ZERO</span>{' '}
+          <span className="text-[#D96B27] font-extrabold text-[0.7em]">GP</span>
+        </h1>
+
+        <div className="w-full mt-10">
+          <div className="flex items-baseline justify-between gap-4 mb-2.5">
+            <span className="font-mono-hud text-[11px] tracking-[0.18em] text-[#EDE8DF]/82 uppercase truncate">
+              {isComplete ? 'READY FOR LAUNCH' : progress.stage || 'INITIALIZING'}
+            </span>
+            <span className="font-mono-hud text-2xl font-bold text-[#EDE8DF] tabular-nums shrink-0 leading-none">
+              {String(clampedPct).padStart(2, '0')}
+              <span className="text-[#F2C200] text-sm ml-0.5">%</span>
             </span>
           </div>
 
-          {/* 20-tick precision bar + smooth scaleX GPU filament */}
+          {/* Razor-thin GPU-composited progress rail */}
           <div
-            className="grid grid-cols-20 gap-[3px] w-full"
+            className="relative w-full h-[3px] bg-[#1C2026] overflow-hidden"
             role="progressbar"
             aria-valuenow={clampedPct}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-label="Loading progress"
           >
-            {Array.from({ length: LOADING_TICKS }).map((_, i) => {
-              const filled = i < litTicks;
-              const leading = !isComplete && filled && i === litTicks - 1;
-              return (
-                <span
-                  key={i}
-                  className={`h-2.5 border transition-colors duration-150 ${
-                    leading
-                      ? 'bg-[#FFFFFF] border-[#F2C200]'
-                      : filled
-                        ? 'bg-[#F2C200] border-[#F2C200]'
-                        : 'bg-[#141A1C] border-[#F2F2F2]/10'
-                  }`}
-                />
-              );
-            })}
-          </div>
-
-          <div className="mt-1.5 h-[2px] w-full bg-[#182024] overflow-hidden" aria-hidden="true">
             <div
-              className="h-full w-full bg-gradient-to-r from-[#0038FF] via-[#C75B21] to-[#F2C200] origin-left transition-transform duration-150 ease-out"
+              className="az-progress-gpu absolute inset-0 bg-gradient-to-r from-[#D96B27] via-[#F2C200] to-[#EDE8DF]"
               style={{ transform: `scaleX(${clampedPct / 100})` }}
             />
           </div>
 
-          {/* 4-stage OFFSET-UI optical checklist */}
-          <div className="mt-4 grid grid-cols-2 gap-1.5 pt-3 border-t border-[#F2F2F2]/10">
+          {/* Clean 4-column phase indicator strip */}
+          <div className="mt-5 grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4 border-t border-[#EDE8DF]/10">
             {stages.map((st, idx) => {
               const done = clampedPct >= st.minPct || isComplete;
               const active = !done && (idx === 0 || clampedPct >= stages[idx - 1].minPct);
               return (
-                <div
-                  key={st.id}
-                  className={`flex items-center gap-2 font-mono-hud text-[9.5px] tracking-[0.12em] px-2 py-1 border ${
-                    done
-                      ? 'border-[#58B88A]/40 bg-[#58B88A]/10 text-[#EFE6D4]'
-                      : active
-                        ? 'border-[#F2C200]/55 bg-[#F2C200]/10 text-[#F2C200]'
-                        : 'border-[#F2F2F2]/10 bg-transparent text-[#EFE6D4]/42'
-                  }`}
-                >
+                <div key={st.id} className="flex flex-col gap-1">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`w-1.5 h-1.5 transition-colors duration-200 ${
+                        done
+                          ? 'bg-[#48B87E]'
+                          : active
+                            ? 'bg-[#F2C200] loading-status-pulse'
+                            : 'bg-[#EDE8DF]/20'
+                      }`}
+                    />
+                    <span
+                      className={`font-mono-hud text-[9px] tracking-[0.14em] tabular-nums ${
+                        done ? 'text-[#48B87E]' : active ? 'text-[#F2C200]' : 'text-[#EDE8DF]/38'
+                      }`}
+                    >
+                      {st.id}
+                    </span>
+                  </div>
                   <span
-                    className={`w-1.5 h-1.5 shrink-0 ${
-                      done ? 'bg-[#58B88A]' : active ? 'bg-[#F2C200] animate-pulse' : 'bg-[#F2F2F2]/25'
+                    className={`font-mono-hud text-[9px] tracking-[0.1em] truncate transition-colors duration-200 ${
+                      done ? 'text-[#EDE8DF]/88' : active ? 'text-[#EDE8DF]' : 'text-[#EDE8DF]/36'
                     }`}
-                  />
-                  <span className="truncate">
-                    [{st.id}] {st.label}
+                  >
+                    {st.label}
                   </span>
                 </div>
               );
@@ -2141,6 +2231,13 @@ export function LoadingScreen({ progress }: LoadingScreenProps) {
           </div>
         </div>
       </div>
+
+      {/* Minimal footer telemetry */}
+      <footer className="relative z-10 flex items-center justify-between border-t border-[#EDE8DF]/10 pt-3.5 font-mono-hud text-[9.5px] tracking-[0.18em] text-[#EDE8DF]/45">
+        <span>FRAME BOOSTER · [F]</span>
+        <span className="hidden sm:inline">FULL INTERIOR MAP · [TAB]</span>
+        <span>EXPLORE MODE · [E]</span>
+      </footer>
     </div>
   );
 }

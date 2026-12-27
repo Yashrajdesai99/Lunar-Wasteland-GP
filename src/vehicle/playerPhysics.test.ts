@@ -220,4 +220,41 @@ describe('PlayerVehiclePhysics & BotController anti-stuck hardening', () => {
     }
     assert.ok(physics.state.drifting, 'Expected brake + steer at speed to initiate drift');
   });
+
+  it('prevents excessive over-jumping on loose-sand berms and steep off-road crests at high speed', () => {
+    const circuit = new CraterCircuit(600, 'frontier');
+    const physics = new PlayerVehiclePhysics(circuit);
+    const smp = circuit.getSampleAtS(220);
+    const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+    physics.offRoadRoam = false;
+    // Simulate hitting a steep raised sand berm/crest at 52 m/s (187 km/h)
+    physics.groundSampler = (x, _y, z, out) => {
+      out.hit = true;
+      out.y = smp.position.y + Math.sin((x + z) * 0.25) * 0.45;
+      out.nx = 0;
+      out.ny = 0.92;
+      out.nz = 0.39;
+      out.looseSand = true;
+      out.surface = 'sand';
+      out.sampleIndex = smp.s > 0 ? 10 : 0;
+      return true;
+    };
+    physics.reset({ x: smp.position.x, y: smp.position.y, z: smp.position.z }, yaw, smp.s);
+    physics.state.vel.x = -Math.sin(yaw) * 52;
+    physics.state.vel.z = -Math.cos(yaw) * 52;
+
+    let maxVelY = 0;
+    for (let i = 0; i < 90; i++) {
+      physics.step(1 / 60, FULL_THROTTLE, true);
+      if (physics.state.vel.y > maxVelY) maxVelY = physics.state.vel.y;
+    }
+    assert.ok(
+      maxVelY <= 2.5,
+      `Expected planted crest vertical velocity <= 2.5 m/s on normal terrain, got ${maxVelY.toFixed(2)}`
+    );
+    assert.ok(
+      physics.state.vel.y <= 10.5,
+      `Vertical velocity must stay clamped below extreme launch cap, got ${physics.state.vel.y}`
+    );
+  });
 });

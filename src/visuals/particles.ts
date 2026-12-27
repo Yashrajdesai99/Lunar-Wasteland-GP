@@ -76,7 +76,41 @@ interface DebrisSlot {
   restitution: number;
 }
 
-export type DustKind = 'wheel' | 'rooster' | 'ejecta' | 'exhaust' | 'hoodSmoke';
+interface GlowSparkSlot {
+  active: boolean;
+  age: number;
+  life: number;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  baseSize: number;
+  gravity: number;
+  drag: number;
+  groundY: number;
+  restitution: number;
+  mode: number; // 0 = incandescent fire/metal, 1 = electric cyan plasma, 2 = water spray droplet
+}
+
+interface SonicBurstSlot {
+  active: boolean;
+  age: number;
+  life: number;
+  x: number;
+  y: number;
+  z: number;
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+  maxScale: number;
+  colorA: THREE.Color;
+  colorB: THREE.Color;
+  strength: number;
+}
+
+export type DustKind = 'wheel' | 'rooster' | 'ejecta' | 'exhaust' | 'hoodSmoke' | 'water';
 
 // Grazing Apollo sun direction matching worldBuilder.ts & gameEngine.ts (~11.4° elevation)
 const DEFAULT_SUN_DIR = new THREE.Vector3(210, 50, -145).normalize();
@@ -128,6 +162,18 @@ function evalCurlNoise3D(x: number, y: number, z: number, t: number): void {
   _curlZ = dPsiY_dx - dPsiX_dy;
 }
 
+function setUploadRange(
+  attr: THREE.BufferAttribute | THREE.InstancedBufferAttribute,
+  start: number,
+  count: number
+): void {
+  attr.clearUpdateRanges();
+  if (count > 0) {
+    attr.addUpdateRange(start, count);
+    attr.needsUpdate = true;
+  }
+}
+
 /**
  * High-craft zero-GC pooled particle system:
  * - Analytic 3D curl-noise advected billowing dust & smoke plumes with aerodynamic wake
@@ -152,6 +198,17 @@ export class WastelandParticlePool {
   private readonly dustMat: THREE.ShaderMaterial;
   public readonly dustPoints: THREE.Points;
   private dustCursor = 0;
+  private dustEmitDirty = false;
+  private dustEmitMin = Infinity;
+  private dustEmitMax = -1;
+  private dustLive = false;
+  private sparkLive = false;
+  private glowEmitDirty = false;
+  private glowEmitMin = Infinity;
+  private glowEmitMax = -1;
+  private glowLive = false;
+  private debrisLive = false;
+  private sonicLive = false;
   private dustTintRgb: [number, number, number] = [0.96, 0.91, 0.81];
   private densityScale = 1.0;
   private elapsed = 0;
@@ -195,6 +252,54 @@ export class WastelandParticlePool {
   private readonly debrisMesh: THREE.InstancedMesh;
   private readonly debrisDummy = new THREE.Object3D();
   private debrisCursor = 0;
+
+  // HDR additive glowing spark heads, plasma embers, fireballs & sunlit water droplets (1 draw call!)
+  // Desktop ANGLE clamps LineSegments to 1px; this layer makes sparks & explosions blindingly lush!
+  private readonly maxGlowSparks: number;
+  private readonly glowSlots: GlowSparkSlot[];
+  private readonly glowPositions: Float32Array;
+  private readonly glowColors: Float32Array;
+  private readonly glowSizes: Float32Array;
+  private readonly glowAlphas: Float32Array;
+  private readonly glowModes: Float32Array;
+  private readonly glowGeo: THREE.BufferGeometry;
+  private readonly glowMat: THREE.ShaderMaterial;
+  private readonly glowPoints: THREE.Points;
+  private glowCursor = 0;
+
+  // Directional/vertical Mach sonic-boom shock rings (nitro ignition, slingshot, shunt, fuel canister!)
+  private readonly maxSonicBursts = 8;
+  private readonly sonicBursts: SonicBurstSlot[];
+  private readonly sonicGeo: THREE.RingGeometry;
+  private readonly sonicMeshes: THREE.Mesh[] = [];
+  private readonly sonicUpVec = new THREE.Vector3(0, 0, 1);
+  private readonly sonicDirTmp = new THREE.Vector3();
+  private sonicCursor = 0;
+
+  // Twin world-space tapered exhaust/plasma ribbon trails (1 draw call, zero-GC ring buffer!)
+  private readonly ribbonSegs = 28;
+  private readonly ribbonLeftX: Float32Array;
+  private readonly ribbonLeftY: Float32Array;
+  private readonly ribbonLeftZ: Float32Array;
+  private readonly ribbonRightX: Float32Array;
+  private readonly ribbonRightY: Float32Array;
+  private readonly ribbonRightZ: Float32Array;
+  private readonly ribbonAlphaHist: Float32Array;
+  private readonly ribbonPositions: Float32Array;
+  private readonly ribbonColors: Float32Array;
+  private readonly ribbonGeo: THREE.BufferGeometry;
+  private readonly ribbonMat: THREE.MeshBasicMaterial;
+  private readonly ribbonMesh: THREE.Mesh;
+  private ribbonHead = 0;
+  private ribbonFilled = 0;
+  private ribbonSampleTimer = 0;
+  private readonly ribbonTmpColor = new THREE.Color();
+
+  // 3D velocity-aligned aerodynamic wind & overdrive plasma warp streaks (1 GPU-wrapped draw call!)
+  private readonly streakGeo: THREE.BufferGeometry;
+  private readonly streakMat: THREE.ShaderMaterial;
+  private readonly streakMesh: THREE.Mesh;
+  private readonly streakFwdTmp = new THREE.Vector3(0, 0, -1);
 
   constructor(textures: ProceduralTexturePack, maxDust = 960) {
     this.maxDust = maxDust;
@@ -241,14 +346,14 @@ export class WastelandParticlePool {
     }
 
     this.dustGeo = new THREE.BufferGeometry();
-    this.dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3));
-    this.dustGeo.setAttribute('aColor', new THREE.BufferAttribute(this.dustColors, 3));
-    this.dustGeo.setAttribute('aSize', new THREE.BufferAttribute(this.dustSizes, 1));
-    this.dustGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.dustAlphas, 1));
-    this.dustGeo.setAttribute('aRot', new THREE.BufferAttribute(this.dustRots, 1));
-    this.dustGeo.setAttribute('aSmoke', new THREE.BufferAttribute(this.dustSmokeFlags, 1));
-    this.dustGeo.setAttribute('aAge', new THREE.BufferAttribute(this.dustAges, 1));
-    this.dustGeo.setAttribute('aHeat', new THREE.BufferAttribute(this.dustHeats, 1));
+    this.dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aColor', new THREE.BufferAttribute(this.dustColors, 3).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aSize', new THREE.BufferAttribute(this.dustSizes, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.dustAlphas, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aRot', new THREE.BufferAttribute(this.dustRots, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aSmoke', new THREE.BufferAttribute(this.dustSmokeFlags, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aAge', new THREE.BufferAttribute(this.dustAges, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aHeat', new THREE.BufferAttribute(this.dustHeats, 1).setUsage(THREE.DynamicDrawUsage));
 
     this.dustMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -301,7 +406,7 @@ export class WastelandParticlePool {
             return;
           }
           float dist = max(0.5, -mvPosition.z);
-          float ptSize = clamp(aSize * (uScale / dist), 1.5, 256.0);
+          float ptSize = clamp(aSize * (uScale / dist), 1.5, 98.0);
           vec4 clipPos = projectionMatrix * mvPosition;
           float invW = 1.0 / max(0.001, clipPos.w);
           vec2 ndc = clipPos.xy * invW;
@@ -313,8 +418,8 @@ export class WastelandParticlePool {
             return;
           }
 
-          // Camera-to-car sightline corridor: smoke billows thickly AROUND & BEYOND the car
-          // while softly parting right in front of paint/tail-lights so the car stays 100% razor-sharp!
+          // Wide camera-to-car sightline corridor: dust/smoke billows cleanly AROUND & BEYOND
+          // the car while parting completely in front of paint & taillights so the car stays 100% visible!
           float carClear = 1.0;
           vec3 seg = uCarPos - uCamPos;
           float segLen = length(seg);
@@ -322,15 +427,15 @@ export class WastelandParticlePool {
             vec3 segDir = seg / segLen;
             vec3 toP = position - uCamPos;
             float proj = dot(toP, segDir);
-            if (proj > 0.0 && proj < segLen + 1.0) {
+            if (proj > 0.0 && proj < segLen + 2.2) {
               float latDist = length(toP - segDir * proj);
-              float coreMask = smoothstep(1.85, 4.2, latDist);
-              float depthMask = smoothstep(segLen + 1.0, segLen - 0.55, proj);
-              carClear = mix(1.0, 0.16 + 0.84 * coreMask, depthMask);
+              float coreMask = smoothstep(2.6, 5.4, latDist);
+              float depthMask = smoothstep(segLen + 2.2, segLen - 0.8, proj);
+              carClear = mix(1.0, 0.03 + 0.97 * coreMask, depthMask);
             }
           }
 
-          vNearFade = smoothstep(1.6, 5.2, dist) * carClear;
+          vNearFade = smoothstep(2.2, 6.2, dist) * carClear;
 
           // Henyey-Greenstein Mie forward-scattering phase toward grazing Apollo sun
           vec3 sunView = normalize((viewMatrix * vec4(uSunDir, 0.0)).xyz);
@@ -390,32 +495,36 @@ export class WastelandParticlePool {
           float bottomSoft = smoothstep(0.54, 0.0, c.y);
           float erodeMin = mix(0.03, 0.24, smoothstep(0.52, 1.0, vAge));
           float eroded = smoothstep(erodeMin, erodeMin + 0.44, tex.a);
-          float maxAlpha = mix(0.46, 0.66, vSmoke);
+          float maxAlpha = mix(0.28, 0.40, vSmoke);
           float alpha = min(maxAlpha, mix(tex.a, eroded, 0.46) * edgeSoft * (0.48 + 0.52 * bottomSoft) * effAlpha * uDensity);
           if (alpha <= 0.006) discard;
 
           // Rich sculpted volumetric contrast: deep obsidian-umber belly vs sunlit bone-gold billow crests
-          vec3 dustShadow = vColor * vec3(0.16, 0.13, 0.12);
-          vec3 dustLit    = vColor * vec3(1.02, 0.94, 0.82);
-          vec3 sootShadow = vColor * vec3(0.10, 0.09, 0.10);
-          vec3 sootLit    = vColor * vec3(0.96, 0.80, 0.66);
+          // Dynamic internal churning turbulence so puffs feel alive instead of static spinning decals
+          float churn = sin(uv.x * 13.0 + vAge * 7.5 + vRot) * cos(uv.y * 13.0 - vAge * 6.2 - vRot) * 0.14;
+          crest = clamp(crest + churn, 0.0, 1.35);
+
+          vec3 dustShadow = vColor * vec3(0.14, 0.11, 0.10);
+          vec3 dustLit    = vColor * vec3(1.08, 0.98, 0.85);
+          vec3 sootShadow = vColor * vec3(0.08, 0.07, 0.08);
+          vec3 sootLit    = vColor * vec3(0.98, 0.82, 0.66);
 
           vec3 shadowTint = mix(dustShadow, sootShadow, vSmoke);
           vec3 litTint    = mix(dustLit, sootLit, vSmoke);
           vec3 col = mix(shadowTint, litTint, clamp(crest, 0.0, 1.0));
 
           // Crisp cinema silver-lining backlit rim & grazing Apollo Mie forward scatter
-          float rimMask = smoothstep(0.18, 0.45, r) * (1.0 - smoothstep(0.45, 0.5, r));
-          float backlit = clamp(0.32 + sunDot * 1.25, 0.0, 1.0);
-          vec3 rimHue = mix(vec3(0.24, 0.19, 0.13), vec3(0.11, 0.075, 0.055), vSmoke);
-          col += rimHue * rimMask * (backlit * 0.82 + vMie * 1.05);
-          col += mix(vec3(0.16, 0.12, 0.07), vec3(0.06, 0.038, 0.022), vSmoke) * vMie * (0.45 + 0.55 * (1.0 - sphereZ * 0.55));
+          float rimMask = smoothstep(0.16, 0.45, r) * (1.0 - smoothstep(0.45, 0.5, r));
+          float backlit = clamp(0.36 + sunDot * 1.32, 0.0, 1.0);
+          vec3 rimHue = mix(vec3(0.34, 0.27, 0.19), vec3(0.16, 0.10, 0.065), vSmoke);
+          col += rimHue * rimMask * (backlit * 1.0 + vMie * 1.25);
+          col += mix(vec3(0.22, 0.16, 0.09), vec3(0.08, 0.048, 0.025), vSmoke) * vMie * (0.5 + 0.5 * (1.0 - sphereZ * 0.55));
 
-          // Stronger warm ember under-glow when exhaust soot or ejecta sweeps past boost flames
+          // High-energy warm ember / fireball under-glow when soot or ejecta sweeps past boost flames or shunts
           if (vHeat > 0.004) {
-            float bellyMask = clamp(0.48 - c.y * 0.95 + (0.5 - r) * 0.85, 0.18, 1.0);
-            vec3 emberCol = mix(vec3(0.95, 0.30, 0.05), vec3(1.25, 0.78, 0.18), clamp(vHeat * 0.95, 0.0, 1.0));
-            col += emberCol * (vHeat * bellyMask * (0.42 + 0.72 * vSmoke) * (0.55 + 0.45 * tex.a));
+            float bellyMask = clamp(0.55 - c.y * 0.95 + (0.5 - r) * 0.9, 0.22, 1.0);
+            vec3 emberCol = mix(vec3(1.35, 0.36, 0.05), vec3(2.2, 1.25, 0.32), clamp(vHeat * 1.05, 0.0, 1.0));
+            col += emberCol * (vHeat * bellyMask * (0.62 + 0.85 * vSmoke) * (0.55 + 0.45 * tex.a));
           }
 
           gl_FragColor = vec4(col * (0.76 + 0.24 * tex.rgb), alpha);
@@ -451,8 +560,8 @@ export class WastelandParticlePool {
       this.sparkPositions[i * 6 + 4] = -9999;
     }
     this.sparkGeo = new THREE.BufferGeometry();
-    this.sparkGeo.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3));
-    this.sparkGeo.setAttribute('color', new THREE.BufferAttribute(this.sparkColors, 3));
+    this.sparkGeo.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.sparkGeo.setAttribute('color', new THREE.BufferAttribute(this.sparkColors, 3).setUsage(THREE.DynamicDrawUsage));
     this.sparkGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1);
     this.sparkGeo.setDrawRange(0, 0);
     this.sparkMat = new THREE.LineBasicMaterial({
@@ -775,10 +884,362 @@ export class WastelandParticlePool {
     this.debrisMesh.instanceMatrix.needsUpdate = true;
     if (this.debrisMesh.instanceColor) this.debrisMesh.instanceColor.needsUpdate = true;
     this.shockwaveGroup.add(this.debrisMesh);
+
+    // ── HDR Glowing Spark Heads, Plasma Embers & Water Spray Droplets (1 Additive Draw Call!) ──
+    this.maxGlowSparks = maxDust <= 520 ? 180 : 420;
+    this.glowSlots = Array.from({ length: this.maxGlowSparks }, () => ({
+      active: false,
+      age: 0,
+      life: 0.5,
+      x: 0,
+      y: -9999,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      baseSize: 1.0,
+      gravity: 11.5,
+      drag: 1.1,
+      groundY: 0,
+      restitution: 0.48,
+      mode: 0,
+    }));
+    this.glowPositions = new Float32Array(this.maxGlowSparks * 3);
+    this.glowColors = new Float32Array(this.maxGlowSparks * 3);
+    this.glowSizes = new Float32Array(this.maxGlowSparks);
+    this.glowAlphas = new Float32Array(this.maxGlowSparks);
+    this.glowModes = new Float32Array(this.maxGlowSparks);
+    for (let i = 0; i < this.maxGlowSparks; i++) {
+      this.glowPositions[i * 3 + 1] = -9999;
+    }
+    this.glowGeo = new THREE.BufferGeometry();
+    this.glowGeo.setAttribute('position', new THREE.BufferAttribute(this.glowPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.glowGeo.setAttribute('aColor', new THREE.BufferAttribute(this.glowColors, 3).setUsage(THREE.DynamicDrawUsage));
+    this.glowGeo.setAttribute('aSize', new THREE.BufferAttribute(this.glowSizes, 1).setUsage(THREE.DynamicDrawUsage));
+    this.glowGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.glowAlphas, 1).setUsage(THREE.DynamicDrawUsage));
+    this.glowGeo.setAttribute('aMode', new THREE.BufferAttribute(this.glowModes, 1).setUsage(THREE.DynamicDrawUsage));
+    this.glowGeo.setDrawRange(0, 0);
+    this.glowMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uScale: { value: 580.0 },
+        uDensity: { value: 1.0 },
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aColor;
+        attribute float aSize;
+        attribute float aAlpha;
+        attribute float aMode;
+        uniform float uScale;
+        varying vec3 vColor;
+        varying float vAlpha;
+        varying float vMode;
+        void main() {
+          if (aAlpha <= 0.005) {
+            gl_PointSize = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          if (mv.z > -0.45) {
+            gl_PointSize = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+          vColor = aColor;
+          vAlpha = aAlpha;
+          vMode = aMode;
+          gl_PointSize = clamp(aSize * (uScale / max(0.8, -mv.z)), 2.0, 68.0);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uDensity;
+        varying vec3 vColor;
+        varying float vAlpha;
+        varying float vMode;
+        void main() {
+          vec2 p = gl_PointCoord - 0.5;
+          float r = length(p);
+          if (r > 0.5) discard;
+          // Crisp incandescent star core + silky exponential bloom halo + chromatic plasma ring shimmer!
+          float isWater = step(1.5, vMode);
+          float core = exp(-r * r * mix(52.0, 24.0, isWater));
+          float halo = pow(clamp(1.0 - r * 2.0, 0.0, 1.0), mix(1.85, 1.55, isWater));
+          float ringDist = (r - 0.24) / 0.055;
+          float shockRing = (1.0 - isWater) * exp(-ringDist * ringDist) * 0.22;
+          // Cinema horizontal anamorphic micro-glint + sharp cross flare on hot plasma & sparks
+          float crossGlint = (vMode < 1.5)
+            ? exp(-abs(p.x) * 32.0) * exp(-abs(p.y) * 8.0) * 0.58
+            + exp(-abs(p.y) * 40.0) * exp(-abs(p.x) * 3.8) * 0.82
+            : 0.0;
+          float energy = core * 1.05 + halo * 0.34 + crossGlint * 0.22 + shockRing * 0.45;
+          float a = clamp(energy * vAlpha * uDensity, 0.0, 0.72);
+          if (a < 0.008) discard;
+          vec3 col = vColor * (0.72 + core * 1.15 + shockRing * 0.4);
+          gl_FragColor = vec4(col, a);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.glowPoints = new THREE.Points(this.glowGeo, this.glowMat);
+    this.glowPoints.frustumCulled = false;
+    this.glowPoints.renderOrder = 5;
+    this.shockwaveGroup.add(this.glowPoints);
+
+    // ── Directional / Vertical Mach Sonic-Boom Shockwave Rings ──
+    this.sonicGeo = new THREE.RingGeometry(0.42, 1.0, 40);
+    this.sonicBursts = Array.from({ length: this.maxSonicBursts }, () => ({
+      active: false,
+      age: 0,
+      life: 0.45,
+      x: 0,
+      y: -9999,
+      z: 0,
+      dirX: 0,
+      dirY: 0,
+      dirZ: -1,
+      maxScale: 7.5,
+      colorA: new THREE.Color(0x52d6ff),
+      colorB: new THREE.Color(0xffffff),
+      strength: 1.0,
+    }));
+    for (let i = 0; i < this.maxSonicBursts; i++) {
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uAlpha: { value: 0 },
+          uProgress: { value: 0 },
+          uSeed: { value: i * 1.37 },
+          uColorA: { value: new THREE.Color(0x52d6ff) },
+          uColorB: { value: new THREE.Color(0xffffff) },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uAlpha;
+          uniform float uProgress;
+          uniform float uSeed;
+          uniform vec3 uColorA;
+          uniform vec3 uColorB;
+          varying vec2 vUv;
+          void main() {
+            vec2 p = (vUv - 0.5) * 2.0;
+            float r = length(p);
+            float ang = atan(p.y, p.x);
+            float rip = 0.032 * sin(ang * 14.0 + uSeed - uProgress * 15.0) + 0.018 * cos(ang * 23.0 - uSeed * 1.4);
+            float rw = r + rip;
+            float mr = (rw - 0.84) / 0.088;
+            float mainRing = exp(-mr * mr);
+            float er = (rw - 0.62) / 0.062;
+            float innerEcho = exp(-er * er) * (1.0 - uProgress);
+            // Chromatic plasma fringe splitting cyan-outer / white-core / warm-inner!
+            float fr = (rw - 0.91) / 0.045;
+            float outerFringe = exp(-fr * fr) * 0.72;
+            float spike = pow(max(0.0, sin(ang * 18.0 + uSeed * 2.1)), 6.0) * mainRing * 0.45;
+            float a = (mainRing * 0.82 + innerEcho * 0.42 + outerFringe * 0.38 + spike * 0.65) * uAlpha;
+            if (a < 0.008) discard;
+            vec3 col = mix(uColorA, uColorB, clamp(mainRing * 0.95 + (1.0 - uProgress) * 0.48, 0.0, 1.0)) * 1.35;
+            col += vec3(0.24, 0.95, 1.55) * outerFringe * 0.42;
+            gl_FragColor = vec4(col, a);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(this.sonicGeo, mat);
+      mesh.visible = false;
+      mesh.renderOrder = 6;
+      this.shockwaveGroup.add(mesh);
+      this.sonicMeshes.push(mesh);
+    }
+
+    // ── Twin World-Space Exhaust / Plasma / Drift Ribbon Trails (1 draw call!) ──
+    const segs = this.ribbonSegs;
+    this.ribbonLeftX = new Float32Array(segs);
+    this.ribbonLeftY = new Float32Array(segs);
+    this.ribbonLeftZ = new Float32Array(segs);
+    this.ribbonRightX = new Float32Array(segs);
+    this.ribbonRightY = new Float32Array(segs);
+    this.ribbonRightZ = new Float32Array(segs);
+    this.ribbonAlphaHist = new Float32Array(segs);
+
+    // 2 ribbons * (segs - 1) quads * 2 layers (outer aura + inner white-hot core) * 6 verts
+    const ribVertCount = 2 * 2 * (segs - 1) * 6;
+    this.ribbonPositions = new Float32Array(ribVertCount * 3);
+    this.ribbonColors = new Float32Array(ribVertCount * 3);
+    this.ribbonGeo = new THREE.BufferGeometry();
+    this.ribbonGeo.setAttribute('position', new THREE.BufferAttribute(this.ribbonPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.ribbonGeo.setAttribute('color', new THREE.BufferAttribute(this.ribbonColors, 3).setUsage(THREE.DynamicDrawUsage));
+    this.ribbonGeo.setDrawRange(0, 0);
+    this.ribbonMat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.ribbonMesh = new THREE.Mesh(this.ribbonGeo, this.ribbonMat);
+    this.ribbonMesh.frustumCulled = false;
+    this.ribbonMesh.renderOrder = 5;
+    this.shockwaveGroup.add(this.ribbonMesh);
+
+    // ── 3D GPU-Wrapped High-Speed Wind & Overdrive Plasma Warp Streaks (1 draw call!) ──
+    const streakCount = maxDust <= 520 ? 36 : 72;
+    const baseQuadPos = new Float32Array(streakCount * 6 * 3);
+    const baseQuadUv = new Float32Array(streakCount * 6 * 2);
+    const baseQuadSeed = new Float32Array(streakCount * 6);
+    const baseQuadAngle = new Float32Array(streakCount * 6);
+    const baseQuadRadius = new Float32Array(streakCount * 6);
+    for (let i = 0; i < streakCount; i++) {
+      const ang = rand() * Math.PI * 2;
+      const rad = 4.6 + rand() * 14.0;
+      const sd = rand();
+      // Local unit quad centered on streak: x in [-0.5, 0.5] (width), y in [0, 1] (length along travel)
+      const qv = [
+        [-0.5, 0, 0, 0],
+        [0.5, 0, 1, 0],
+        [0.5, 1, 1, 1],
+        [-0.5, 0, 0, 0],
+        [0.5, 1, 1, 1],
+        [-0.5, 1, 0, 1],
+      ];
+      for (let v = 0; v < 6; v++) {
+        const vi = i * 6 + v;
+        baseQuadPos[vi * 3] = qv[v][0];
+        baseQuadPos[vi * 3 + 1] = qv[v][1];
+        baseQuadPos[vi * 3 + 2] = 0;
+        baseQuadUv[vi * 2] = qv[v][2];
+        baseQuadUv[vi * 2 + 1] = qv[v][3];
+        baseQuadSeed[vi] = sd;
+        baseQuadAngle[vi] = ang;
+        baseQuadRadius[vi] = rad;
+      }
+    }
+    this.streakGeo = new THREE.BufferGeometry();
+    this.streakGeo.setAttribute('position', new THREE.BufferAttribute(baseQuadPos, 3));
+    this.streakGeo.setAttribute('uv', new THREE.BufferAttribute(baseQuadUv, 2));
+    this.streakGeo.setAttribute('aSeed', new THREE.BufferAttribute(baseQuadSeed, 1));
+    this.streakGeo.setAttribute('aAngle', new THREE.BufferAttribute(baseQuadAngle, 1));
+    this.streakGeo.setAttribute('aRadius', new THREE.BufferAttribute(baseQuadRadius, 1));
+
+    this.streakMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uIntensity: { value: 0 },
+        uBoost: { value: 0 },
+        uCamPos: { value: new THREE.Vector3() },
+        uCamFwd: { value: new THREE.Vector3(0, 0, -1) },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aSeed;
+        attribute float aAngle;
+        attribute float aRadius;
+        uniform float uTime;
+        uniform float uIntensity;
+        uniform float uBoost;
+        uniform vec3 uCamPos;
+        uniform vec3 uCamFwd;
+        varying vec2 vUv;
+        varying float vFade;
+        varying float vSeed;
+        void main() {
+          vUv = uv;
+          vSeed = aSeed;
+          if (uIntensity < 0.02) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            vFade = 0.0;
+            return;
+          }
+          vec3 fwd = normalize(uCamFwd);
+          vec3 upRef = abs(fwd.y) > 0.92 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+          vec3 right = normalize(cross(fwd, upRef));
+          vec3 up = normalize(cross(right, fwd));
+
+          float zCycle = fract(aSeed * 7.31 + uTime * (1.85 + aSeed * 1.45 + uBoost * 1.75));
+          float zDist = mix(34.0, -4.0, zCycle);
+          float rad = aRadius * mix(1.05, 0.72, zCycle * 0.25);
+          vec3 ringDir = right * cos(aAngle) + up * sin(aAngle);
+          vec3 tanDir = -right * sin(aAngle) + up * cos(aAngle);
+
+          float len = (2.6 + aSeed * 3.8) * (0.45 + uIntensity * 0.95 + uBoost * 1.15);
+          float width = (0.032 + aSeed * 0.028) * (1.0 + uBoost * 0.55);
+
+          vec3 wp = uCamPos + fwd * zDist + ringDir * rad + tanDir * (position.x * width) - fwd * (position.y * len);
+          vFade = smoothstep(0.0, 0.16, zCycle) * (1.0 - smoothstep(0.72, 1.0, zCycle));
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uIntensity;
+        uniform float uBoost;
+        varying vec2 vUv;
+        varying float vFade;
+        varying float vSeed;
+        void main() {
+          float tip = smoothstep(0.0, 0.24, vUv.y) * smoothstep(1.0, 0.16, vUv.y);
+          float sd = (vUv.x - 0.5) * 3.1;
+          float core = exp(-sd * sd);
+          float hotCore = exp(-sd * sd * 6.5);
+          float a = tip * core * vFade * uIntensity * (0.42 + uBoost * 0.62);
+          if (a < 0.008) discard;
+          vec3 windCol = vec3(1.22, 1.12, 0.96);
+          vec3 plasmaCol = mix(vec3(0.28, 1.75, 3.15), vec3(2.85, 1.95, 0.68), step(0.62, vSeed));
+          vec3 col = mix(windCol, plasmaCol, clamp(uBoost * 0.95, 0.0, 1.0));
+          col += vec3(1.4, 1.5, 1.8) * hotCore * (0.45 + uBoost * 0.95);
+          gl_FragColor = vec4(col, a);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.streakMesh = new THREE.Mesh(this.streakGeo, this.streakMat);
+    this.streakMesh.frustumCulled = false;
+    this.streakMesh.visible = false;
+    this.streakMesh.renderOrder = 6;
+    this.shockwaveGroup.add(this.streakMesh);
   }
 
   public get shockwaveObject(): THREE.Group {
     return this.shockwaveGroup;
+  }
+
+  /**
+   * Temporarily exposes one prototype mesh per pooled VFX shader so WebGL2
+   * `compileAsync` can precompile them off-thread without stalling on first
+   * boost, launch, shunt, or water splash. All exposed meshes have count=0,
+   * drawRange=0, uAlpha=0, or uIntensity=0 so nothing renders visibly.
+   */
+  public beginShaderPrewarm(): () => void {
+    const toggled: Array<{ obj: THREE.Object3D; prev: boolean }> = [];
+    const ensure = (obj: THREE.Object3D | undefined) => {
+      if (!obj || obj.visible) return;
+      toggled.push({ obj, prev: obj.visible });
+      obj.visible = true;
+    };
+    ensure(this.sparkLines);
+    ensure(this.innerWaveMeshes[0]);
+    ensure(this.outerWaveMeshes[0]);
+    ensure(this.sonicMeshes[0]);
+    ensure(this.glowPoints);
+    ensure(this.ribbonMesh);
+    ensure(this.streakMesh);
+    ensure(this.debrisMesh);
+    return () => {
+      for (let i = 0; i < toggled.length; i++) {
+        toggled[i].obj.visible = toggled[i].prev;
+      }
+    };
   }
 
   /** Optional externally-computed camera frustum for zero-GC CPU particle culling. */
@@ -934,6 +1395,20 @@ export class WastelandParticlePool {
       this.dustColors[idx * 3] = bright * this.dustTintRgb[0] * 0.98;
       this.dustColors[idx * 3 + 1] = bright * this.dustTintRgb[1] * 0.96;
       this.dustColors[idx * 3 + 2] = bright * this.dustTintRgb[2] * 0.94;
+    } else if (kind === 'water') {
+      slot.baseSize = 2.6 + Math.random() * 1.4;
+      slot.grow = 9.2;
+      slot.baseAlpha = 0.44;
+      slot.gravity = 5.4;
+      slot.drag = 1.05;
+      slot.swirlAmp = 1.8;
+      slot.isDarkSmoke = 0.0;
+      slot.heatInit = 0.0;
+      slot.heatDecay = 4.0;
+      const bright = 0.85 + Math.random() * 0.25;
+      this.dustColors[idx * 3] = bright * 0.72;
+      this.dustColors[idx * 3 + 1] = bright * 0.95;
+      this.dustColors[idx * 3 + 2] = bright * 1.08;
     } else {
       slot.baseSize = 3.15 + Math.random() * 1.4;
       slot.grow = 9.4;
@@ -955,6 +1430,10 @@ export class WastelandParticlePool {
     this.dustSmokeFlags[idx] = slot.isDarkSmoke;
     this.dustAges[idx] = 0.0;
     this.dustHeats[idx] = slot.heatInit;
+    if (idx < this.dustEmitMin) this.dustEmitMin = idx;
+    if (idx > this.dustEmitMax) this.dustEmitMax = idx;
+    this.dustEmitDirty = true;
+    this.dustLive = true;
   }
 
   public emitLandingExplosion(x: number, y: number, z: number, count = 34, impactStrength = 1.0): void {
@@ -1017,6 +1496,401 @@ export class WastelandParticlePool {
 
     // Automatically fling tumbling dark basalt rock chips outward from landing crater
     this.emitDebris(x, y + 0.32, z, 0, 6.2 * scale, 0, Math.min(12, Math.max(4, Math.round(5 + scale * 4))), y);
+    // Fiery incandescent glow burst + golden dust halo droplets
+    this.emitGlowBurst(x, y + 0.38, z, Math.round(14 + scale * 12), 0, 0, 14 * scale, 0, y);
+  }
+
+  /** Emits an HDR additive glowing spark/plasma/water-droplet burst (far thicker than 1px lines!). */
+  public emitGlowBurst(
+    x: number,
+    y: number,
+    z: number,
+    count = 16,
+    dirX = 0,
+    dirZ = 0,
+    spread = 18,
+    mode = 0, // 0 = fire/metal, 1 = electric cyan plasma, 2 = water spray droplet
+    groundY = y - 0.8
+  ): void {
+    const n = Math.min(count, this.maxGlowSparks);
+    for (let i = 0; i < n; i++) {
+      const gi = this.glowCursor;
+      const s = this.glowSlots[gi];
+      this.glowCursor = (gi + 1) % this.maxGlowSparks;
+      s.active = true;
+      s.age = 0;
+      s.life = mode === 2 ? 0.42 + Math.random() * 0.38 : 0.24 + Math.random() * 0.46;
+      s.x = x + (Math.random() - 0.5) * 0.45;
+      s.y = y + (Math.random() - 0.5) * 0.3;
+      s.z = z + (Math.random() - 0.5) * 0.45;
+      const cone = mode === 1 ? 8 + Math.random() * 14 : 4 + Math.random() * 10;
+      s.vx = dirX * cone + (Math.random() - 0.5) * spread;
+      s.vy = (mode === 2 ? 4.2 : 3.2) + Math.random() * (spread * 0.55);
+      s.vz = dirZ * cone + (Math.random() - 0.5) * spread;
+      s.baseSize = mode === 2 ? 0.72 + Math.random() * 0.65 : mode === 1 ? 0.82 + Math.random() * 0.78 : 0.62 + Math.random() * 0.85;
+      s.gravity = mode === 2 ? 12.2 : mode === 1 ? 4.2 : 11.4;
+      s.drag = mode === 1 ? 2.1 : 1.05;
+      s.groundY = groundY;
+      s.restitution = mode === 2 ? 0.15 : 0.46;
+      s.mode = mode;
+      this.glowModes[gi] = mode;
+      if (gi < this.glowEmitMin) this.glowEmitMin = gi;
+      if (gi > this.glowEmitMax) this.glowEmitMax = gi;
+    }
+    this.glowEmitDirty = true;
+    this.glowLive = true;
+  }
+
+  /**
+   * Emits an expanding directional/vertical Mach sonic-boom shockwave ring
+   * (nitro boost ignition, slingshot mini-turbo, fuel canister, or vehicle shunt impact!).
+   */
+  public emitSonicBurst(
+    x: number,
+    y: number,
+    z: number,
+    dirX = 0,
+    dirY = 0,
+    dirZ = -1,
+    opts?: {
+      colorHexA?: number;
+      colorHexB?: number;
+      maxScale?: number;
+      life?: number;
+      strength?: number;
+    }
+  ): void {
+    const sb = this.sonicBursts[this.sonicCursor];
+    const idx = this.sonicCursor;
+    this.sonicCursor = (this.sonicCursor + 1) % this.maxSonicBursts;
+    sb.active = true;
+    this.sonicLive = true;
+    sb.age = 0;
+    sb.life = opts?.life ?? 0.42;
+    sb.x = x;
+    sb.y = y;
+    sb.z = z;
+    const dLen = Math.hypot(dirX, dirY, dirZ) || 1;
+    sb.dirX = dirX / dLen;
+    sb.dirY = dirY / dLen;
+    sb.dirZ = dirZ / dLen;
+    sb.maxScale = opts?.maxScale ?? 8.2;
+    sb.strength = opts?.strength ?? 1.0;
+    sb.colorA.setHex(opts?.colorHexA ?? 0x35c9ff);
+    sb.colorB.setHex(opts?.colorHexB ?? 0xffffff);
+
+    const mesh = this.sonicMeshes[idx];
+    const mat = mesh.material as THREE.ShaderMaterial;
+    (mat.uniforms.uColorA.value as THREE.Color).copy(sb.colorA);
+    (mat.uniforms.uColorB.value as THREE.Color).copy(sb.colorB);
+    mat.uniforms.uSeed.value = Math.random() * 20;
+    this.sonicDirTmp.set(sb.dirX, sb.dirY, sb.dirZ);
+    mesh.quaternion.setFromUnitVectors(this.sonicUpVec, this.sonicDirTmp);
+    mesh.position.set(sb.x, sb.y, sb.z);
+    mesh.visible = true;
+  }
+
+  /** Explosive multi-layer metal shunt / ram collision burst! */
+  public emitShuntExplosion(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    nz: number,
+    groundY: number,
+    isShunt: boolean
+  ): void {
+    this.emitSparks(x, y, z, isShunt ? 48 : 28, nx, nz, groundY);
+    this.emitGlowBurst(
+      x,
+      y,
+      z,
+      isShunt ? 36 : 18,
+      nx * 0.5,
+      nz * 0.5,
+      isShunt ? 24 : 15,
+      0,
+      groundY
+    );
+    this.emitSonicBurst(x, y, z, nx, 0.15, nz, {
+      colorHexA: isShunt ? 0xff4c1a : 0xffaa2b,
+      colorHexB: 0xfff5cf,
+      maxScale: isShunt ? 10.5 : 5.8,
+      life: isShunt ? 0.44 : 0.3,
+      strength: isShunt ? 1.35 : 0.9,
+    });
+    // Incandescent fireball soot puff + billowing ejecta kick
+    const puffs = isShunt ? 6 : 2;
+    for (let i = 0; i < puffs; i++) {
+      this.emitDust(
+        x + (Math.random() - 0.5) * 1.1,
+        y + (Math.random() - 0.5) * 0.6,
+        z + (Math.random() - 0.5) * 1.1,
+        nx * (3 + Math.random() * 5) + (Math.random() - 0.5) * 6,
+        2.2 + Math.random() * 4.5,
+        nz * (3 + Math.random() * 5) + (Math.random() - 0.5) * 6,
+        isShunt ? 0.95 + Math.random() * 0.45 : 0.65,
+        true,
+        'exhaust'
+      );
+      const lastIdx = (this.dustCursor + this.maxDust - 1) % this.maxDust;
+      this.dustSlots[lastIdx].heatInit = isShunt ? 1.0 : 0.7;
+      this.dustSlots[lastIdx].heatDecay = 2.6;
+      this.dustHeats[lastIdx] = this.dustSlots[lastIdx].heatInit;
+    }
+    this.emitDust(x, y - 0.35, z, nx * 3.5, 2.2, nz * 3.5, isShunt ? 1.35 : 0.95, false, 'ejecta');
+    if (isShunt) {
+      this.emitLandingExplosion(x, groundY, z, 18, 0.9);
+    }
+  }
+
+  /** Glistening aqua-white shallow stream water splash spray! */
+  public emitWaterSplash(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vz: number,
+    speedMs: number
+  ): void {
+    const k = Math.min(1.5, speedMs / 28);
+    this.emitDust(
+      x,
+      y + 0.18,
+      z,
+      vx + (Math.random() - 0.5) * 4.2,
+      2.6 + Math.random() * 3.8 * k,
+      vz + (Math.random() - 0.5) * 4.2,
+      0.72 + Math.random() * 0.45,
+      false,
+      'water'
+    );
+    this.emitGlowBurst(x, y + 0.2, z, Math.max(2, Math.round(3 * k)), vx * 0.08, vz * 0.08, 7.5 + 5 * k, 2, y);
+  }
+
+  /** Monumental Start/Lap-Crossing celebration: twin Mach rings + plasma spark fountain + shockwave! */
+  public emitLapCelebration(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    isFinalLap = false
+  ): void {
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    this.emitSonicBurst(x - fx * 1.4, y + 1.15, z - fz * 1.4, fx, 0.04, fz, {
+      colorHexA: isFinalLap ? 0xff451a : 0xf2c200,
+      colorHexB: 0xffffff,
+      maxScale: isFinalLap ? 16.5 : 12.8,
+      life: 0.52,
+      strength: 1.4,
+    });
+    this.emitSonicBurst(x - fx * 2.8, y + 1.15, z - fz * 2.8, fx, 0.04, fz, {
+      colorHexA: 0x2bd6ff,
+      colorHexB: 0xffffff,
+      maxScale: isFinalLap ? 13.5 : 10.2,
+      life: 0.44,
+      strength: 1.25,
+    });
+    this.emitGlowBurst(x, y + 1.05, z, isFinalLap ? 40 : 28, fx * 0.5, fz * 0.5, 22, isFinalLap ? 0 : 1, y);
+    this.emitSparks(x, y + 0.85, z, isFinalLap ? 36 : 22, fx * 0.7, fz * 0.7, y);
+    this.emitLandingExplosion(x, y, z, 20, isFinalLap ? 1.25 : 0.95);
+  }
+
+  /**
+   * Updates twin world-space exhaust/plasma/drift ribbons AND 3D wind/warp speed streaks.
+   * Call once per rendered frame from gameEngine.
+   */
+  public updateVfxOverlays(
+    dt: number,
+    carX: number,
+    carY: number,
+    carZ: number,
+    yaw: number,
+    speedMs: number,
+    boosting: boolean,
+    drifting: boolean,
+    driftCharge: number,
+    camera: THREE.Camera,
+    enabled: boolean,
+    speedLinesEnabled: boolean
+  ): void {
+    // 1. 3D velocity-aligned wind & plasma warp streaks
+    const spdNorm = Math.max(0, Math.min(1, (speedMs - 30) / 28));
+    const streakInt = speedLinesEnabled && enabled ? Math.max(spdNorm * 0.36, boosting ? 0.56 : 0) : 0;
+    this.streakMesh.visible = streakInt > 0.02;
+    if (this.streakMesh.visible) {
+      this.streakMat.uniforms.uTime.value = this.elapsed;
+      this.streakMat.uniforms.uIntensity.value = streakInt;
+      this.streakMat.uniforms.uBoost.value = boosting ? 1.0 : Math.min(0.6, driftCharge * 0.5);
+      (this.streakMat.uniforms.uCamPos.value as THREE.Vector3).copy(camera.position);
+      camera.getWorldDirection(this.streakFwdTmp);
+      (this.streakMat.uniforms.uCamFwd.value as THREE.Vector3).copy(this.streakFwdTmp);
+    }
+
+    // 2. Twin tapered world-space plasma / drift / slipstream ribbon trails
+    const emitLevel = !enabled
+      ? 0
+      : boosting
+        ? 1.0
+        : drifting && driftCharge > 0.15
+          ? 0.42 + driftCharge * 0.52
+          : speedMs > 30
+            ? Math.min(0.32, (speedMs - 30) / 35 * 0.32)
+            : 0;
+
+    // Fade existing samples smoothly
+    const fadeMul = Math.exp(-3.4 * dt);
+    for (let i = 0; i < this.ribbonSegs; i++) {
+      this.ribbonAlphaHist[i] *= fadeMul;
+    }
+
+    this.ribbonSampleTimer += dt;
+    if (this.ribbonSampleTimer >= 0.016) {
+      this.ribbonSampleTimer = 0;
+      const rightX = Math.cos(yaw);
+      const rightZ = -Math.sin(yaw);
+      const backX = Math.sin(yaw);
+      const backZ = Math.cos(yaw);
+      const halfSpan = 0.72;
+      const yOff = 0.46;
+      const zBack = 2.42;
+      const h = this.ribbonHead;
+      this.ribbonLeftX[h] = carX - rightX * halfSpan + backX * zBack;
+      this.ribbonLeftY[h] = carY + yOff;
+      this.ribbonLeftZ[h] = carZ - rightZ * halfSpan + backZ * zBack;
+      this.ribbonRightX[h] = carX + rightX * halfSpan + backX * zBack;
+      this.ribbonRightY[h] = carY + yOff;
+      this.ribbonRightZ[h] = carZ + rightZ * halfSpan + backZ * zBack;
+      this.ribbonAlphaHist[h] = emitLevel;
+      this.ribbonHead = (h + 1) % this.ribbonSegs;
+      if (this.ribbonFilled < this.ribbonSegs) this.ribbonFilled++;
+    }
+
+    if (this.ribbonFilled < 2 || !enabled) {
+      this.ribbonMesh.visible = false;
+      this.ribbonGeo.setDrawRange(0, 0);
+      return;
+    }
+
+    // Color switches crisply: electric cyan plasma (boost), amber->gold/cyan (drift), silver slipstream
+    if (boosting) {
+      this.ribbonTmpColor.setRGB(0.28, 1.48, 2.55);
+    } else if (drifting && driftCharge > 0.15) {
+      if (driftCharge >= 0.72) {
+        this.ribbonTmpColor.setRGB(1.85, 1.45, 0.25);
+      } else {
+        this.ribbonTmpColor.setRGB(1.65, 0.62, 0.12);
+      }
+    } else {
+      this.ribbonTmpColor.setRGB(0.88, 0.84, 0.74);
+    }
+
+    const r = this.ribbonTmpColor.r;
+    const g = this.ribbonTmpColor.g;
+    const b = this.ribbonTmpColor.b;
+    const segs = this.ribbonSegs;
+    let outIdx = 0;
+    let anyVis = false;
+    const maxW = boosting ? 0.12 : drifting ? 0.085 : 0.045;
+
+    for (let side = 0; side < 2; side++) {
+      const xs = side === 0 ? this.ribbonLeftX : this.ribbonRightX;
+      const ys = side === 0 ? this.ribbonLeftY : this.ribbonRightY;
+      const zs = side === 0 ? this.ribbonLeftZ : this.ribbonRightZ;
+
+      for (let k = 0; k < this.ribbonFilled - 1; k++) {
+        const i0 = (this.ribbonHead - 1 - k + segs) % segs;
+        const i1 = (this.ribbonHead - 2 - k + segs) % segs;
+        const a0 = this.ribbonAlphaHist[i0] * (1 - k / (segs - 1));
+        const a1 = this.ribbonAlphaHist[i1] * (1 - (k + 1) / (segs - 1));
+        if (a0 < 0.01 && a1 < 0.01) continue;
+
+        const w0 = maxW * (1 - k / segs);
+        const w1 = maxW * (1 - (k + 1) / segs);
+        const x0 = xs[i0];
+        const y0 = ys[i0];
+        const z0 = zs[i0];
+        const x1 = xs[i1];
+        const y1 = ys[i1];
+        const z1 = zs[i1];
+        // Break ribbon cleanly across teleports/resets
+        const jumpSq = (x0 - x1) * (x0 - x1) + (z0 - z1) * (z0 - z1);
+        if (jumpSq > 144) continue;
+
+        // Layer 0: Wide soft colored plasma aura; Layer 1: Razor white-hot incandescent core filament!
+        for (let layer = 0; layer < 2; layer++) {
+          const isCore = layer === 1;
+          const lw0 = isCore ? w0 * 0.32 : w0;
+          const lw1 = isCore ? w1 * 0.32 : w1;
+          const cr = isCore ? r * 0.42 + 0.82 : r * 0.72;
+          const cg = isCore ? g * 0.42 + 0.82 : g * 0.72;
+          const cb = isCore ? b * 0.42 + 0.88 : b * 0.72;
+          const cMul = isCore ? 0.78 : 0.46;
+          const c0r = cr * a0 * cMul;
+          const c0g = cg * a0 * cMul;
+          const c0b = cb * a0 * cMul;
+          const c1r = cr * a1 * cMul;
+          const c1g = cg * a1 * cMul;
+          const c1b = cb * a1 * cMul;
+
+          const vBase = outIdx * 3;
+          // tri 1
+          this.ribbonPositions[vBase] = x0;
+          this.ribbonPositions[vBase + 1] = y0 - lw0;
+          this.ribbonPositions[vBase + 2] = z0;
+          this.ribbonColors[vBase] = c0r;
+          this.ribbonColors[vBase + 1] = c0g;
+          this.ribbonColors[vBase + 2] = c0b;
+
+          this.ribbonPositions[vBase + 3] = x0;
+          this.ribbonPositions[vBase + 4] = y0 + lw0;
+          this.ribbonPositions[vBase + 5] = z0;
+          this.ribbonColors[vBase + 3] = c0r;
+          this.ribbonColors[vBase + 4] = c0g;
+          this.ribbonColors[vBase + 5] = c0b;
+
+          this.ribbonPositions[vBase + 6] = x1;
+          this.ribbonPositions[vBase + 7] = y1 + lw1;
+          this.ribbonPositions[vBase + 8] = z1;
+          this.ribbonColors[vBase + 6] = c1r;
+          this.ribbonColors[vBase + 7] = c1g;
+          this.ribbonColors[vBase + 8] = c1b;
+
+          // tri 2
+          this.ribbonPositions[vBase + 9] = x0;
+          this.ribbonPositions[vBase + 10] = y0 - lw0;
+          this.ribbonPositions[vBase + 11] = z0;
+          this.ribbonColors[vBase + 9] = c0r;
+          this.ribbonColors[vBase + 10] = c0g;
+          this.ribbonColors[vBase + 11] = c0b;
+
+          this.ribbonPositions[vBase + 12] = x1;
+          this.ribbonPositions[vBase + 13] = y1 + lw1;
+          this.ribbonPositions[vBase + 14] = z1;
+          this.ribbonColors[vBase + 12] = c1r;
+          this.ribbonColors[vBase + 13] = c1g;
+          this.ribbonColors[vBase + 14] = c1b;
+
+          this.ribbonPositions[vBase + 15] = x1;
+          this.ribbonPositions[vBase + 16] = y1 - lw1;
+          this.ribbonPositions[vBase + 17] = z1;
+          this.ribbonColors[vBase + 15] = c1r;
+          this.ribbonColors[vBase + 16] = c1g;
+          this.ribbonColors[vBase + 17] = c1b;
+
+          outIdx += 6;
+          anyVis = true;
+        }
+      }
+    }
+
+    this.ribbonMesh.visible = anyVis;
+    this.ribbonGeo.setDrawRange(0, outIdx);
+    if (anyVis) {
+      setUploadRange(this.ribbonGeo.attributes.position as THREE.BufferAttribute, 0, outIdx * 3);
+      setUploadRange(this.ribbonGeo.attributes.color as THREE.BufferAttribute, 0, outIdx * 3);
+    }
   }
 
   /** Pooled tumbling lunar basalt rock-chips & armor shrapnel (zero GC, 1 InstancedMesh). */
@@ -1055,6 +1929,7 @@ export class WastelandParticlePool {
       s.groundY = groundY;
       s.restitution = 0.36 + Math.random() * 0.22;
     }
+    this.debrisLive = true;
   }
 
   public emitSparks(
@@ -1084,8 +1959,12 @@ export class WastelandParticlePool {
       slot.tailScale = 0.062 + Math.random() * 0.048;
       slot.intensity = 0.92 + Math.random() * 0.36;
     }
+    if (count > 0) this.sparkLive = true;
     if (count >= 14) {
       this.emitDebris(x, y, z, dirX * 5.5, 4.8, dirZ * 5.5, Math.min(6, Math.floor(count / 5)), groundY);
+      this.emitGlowBurst(x, y, z, Math.min(14, Math.floor(count * 0.55)), dirX * 0.4, dirZ * 0.4, 16, 0, groundY);
+    } else if (count >= 4) {
+      this.emitGlowBurst(x, y, z, Math.min(5, count), dirX * 0.3, dirZ * 0.3, 10, 0, groundY);
     }
   }
 
@@ -1096,194 +1975,217 @@ export class WastelandParticlePool {
     let activeFrustum: THREE.Frustum | null = this.externalFrustum;
     this.hasCamPos = false;
     if (camera) {
-      this.workProjMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-      this.workFrustum.setFromProjectionMatrix(this.workProjMat);
-      activeFrustum = this.workFrustum;
-      camera.getWorldPosition(this.camPos);
+      if (!activeFrustum) {
+        this.workProjMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        this.workFrustum.setFromProjectionMatrix(this.workProjMat);
+        activeFrustum = this.workFrustum;
+      }
+      this.camPos.copy(camera.position);
       this.hasCamPos = true;
     }
 
     const wakeDamp = Math.exp(-2.6 * dt);
     let activeDustCount = 0;
     let maxActiveDustIdx = -1;
+    let dustDirtyEnd = -1;
     let anyDustDirty = false;
-    for (let i = 0; i < this.maxDust; i++) {
-      const s = this.dustSlots[i];
-      if (!s.active) {
-        if (this.dustAlphas[i] !== 0) {
-          this.dustAlphas[i] = 0;
-          anyDustDirty = true;
+    if (this.dustLive) {
+      for (let i = 0; i < this.maxDust; i++) {
+        const s = this.dustSlots[i];
+        if (!s.active) {
+          if (this.dustAlphas[i] !== 0) {
+            this.dustAlphas[i] = 0;
+            if (i > dustDirtyEnd) dustDirtyEnd = i;
+            anyDustDirty = true;
+          }
+          continue;
         }
-        continue;
-      }
-      s.age += dt;
-      if (s.age >= s.life) {
-        s.active = false;
-        this.dustPositions[i * 3 + 1] = -9999;
-        this.dustAlphas[i] = 0;
-        this.dustHeats[i] = 0;
-        anyDustDirty = true;
-        continue;
-      }
+        s.age += dt;
+        if (s.age >= s.life) {
+          s.active = false;
+          this.dustPositions[i * 3 + 1] = -9999;
+          this.dustAlphas[i] = 0;
+          this.dustHeats[i] = 0;
+          if (i > dustDirtyEnd) dustDirtyEnd = i;
+          anyDustDirty = true;
+          continue;
+        }
 
-      const t = s.age / s.life;
-      s.vy -= s.gravity * dt;
-      const damp = Math.exp(-s.drag * dt);
-      s.vx *= damp;
-      s.vz *= damp;
-      s.wx *= wakeDamp;
-      s.wy *= wakeDamp;
-      s.wz *= wakeDamp;
+        const t = s.age / s.life;
+        s.vy -= s.gravity * dt;
+        const damp = Math.exp(-s.drag * dt);
+        s.vx *= damp;
+        s.vz *= damp;
+        s.wx *= wakeDamp;
+        s.wy *= wakeDamp;
+        s.wz *= wakeDamp;
 
-      // Skip expensive 3D curl-noise evaluation when particle is both far (>220m) & outside frustum
-      let skipCurl = false;
-      if (activeFrustum && this.hasCamPos) {
-        const dxC = s.x - this.camPos.x;
-        const dyC = s.y - this.camPos.y;
-        const dzC = s.z - this.camPos.z;
-        if (dxC * dxC + dyC * dyC + dzC * dzC > 220 * 220) {
-          this.cullSphere.center.set(s.x, s.y, s.z);
-          this.cullSphere.radius = s.baseSize + s.grow * 0.6;
-          if (!activeFrustum.intersectsSphere(this.cullSphere)) {
-            skipCurl = true;
+        // Skip expensive 3D curl-noise evaluation when particle is far (>145m) & outside frustum
+        let skipCurl = false;
+        if (activeFrustum && this.hasCamPos) {
+          const dxC = s.x - this.camPos.x;
+          const dyC = s.y - this.camPos.y;
+          const dzC = s.z - this.camPos.z;
+          if (dxC * dxC + dyC * dyC + dzC * dzC > 145 * 145) {
+            this.cullSphere.center.set(s.x, s.y, s.z);
+            this.cullSphere.radius = s.baseSize + s.grow * 0.6;
+            if (!activeFrustum.intersectsSphere(this.cullSphere)) {
+              skipCurl = true;
+            }
           }
         }
-      }
 
-      if (skipCurl) {
-        s.x += (s.vx + s.wx) * dt;
-        s.y += (s.vy + s.wy) * dt;
-        s.z += (s.vz + s.wz) * dt;
-        this.dustAlphas[i] = 0;
+        if (skipCurl) {
+          s.x += (s.vx + s.wx) * dt;
+          s.y += (s.vy + s.wy) * dt;
+          s.z += (s.vz + s.wz) * dt;
+          this.dustAlphas[i] = 0;
+          if (i > dustDirtyEnd) dustDirtyEnd = i;
+          anyDustDirty = true;
+          continue;
+        }
+
+        // Divergence-free analytic 3D curl-noise vortex advection (zero GC)
+        evalCurlNoise3D(s.x + s.swirlPhase * 4.0, s.y, s.z - s.swirlPhase * 3.0, this.elapsed);
+        const swirlEnv = Math.min(1, t * 2.1) * (1 - t * 0.28) * s.swirlAmp * 0.62;
+        s.x += (s.vx + s.wx + _curlX * swirlEnv) * dt;
+        s.y += (s.vy + s.wy + _curlY * swirlEnv * 0.55) * dt;
+        s.z += (s.vz + s.wz + _curlZ * swirlEnv) * dt;
+        s.rot += s.rotSpeed * dt;
+
+        const fInRaw = Math.min(1, t / 0.12);
+        const fadeIn = fInRaw * fInRaw * (3 - 2 * fInRaw);
+        const fadeOut = Math.pow(1 - t, 1.38);
+
+        this.dustPositions[i * 3] = s.x;
+        this.dustPositions[i * 3 + 1] = s.y;
+        this.dustPositions[i * 3 + 2] = s.z;
+        this.dustSizes[i] = s.baseSize + s.grow * Math.pow(t, 0.54);
+        this.dustAlphas[i] = s.baseAlpha * fadeIn * fadeOut;
+        this.dustRots[i] = s.rot;
+        this.dustAges[i] = t;
+        this.dustHeats[i] = s.heatInit > 0 ? s.heatInit * Math.exp(-s.heatDecay * s.age) : 0;
+        activeDustCount++;
+        maxActiveDustIdx = i;
+        if (i > dustDirtyEnd) dustDirtyEnd = i;
         anyDustDirty = true;
-        continue;
       }
-
-      // Divergence-free analytic 3D curl-noise vortex advection (zero GC)
-      evalCurlNoise3D(s.x + s.swirlPhase * 4.0, s.y, s.z - s.swirlPhase * 3.0, this.elapsed);
-      const swirlEnv = Math.min(1, t * 2.1) * (1 - t * 0.28) * s.swirlAmp * 0.62;
-      s.x += (s.vx + s.wx + _curlX * swirlEnv) * dt;
-      s.y += (s.vy + s.wy + _curlY * swirlEnv * 0.55) * dt;
-      s.z += (s.vz + s.wz + _curlZ * swirlEnv) * dt;
-      s.rot += s.rotSpeed * dt;
-
-      const fInRaw = Math.min(1, t / 0.12);
-      const fadeIn = fInRaw * fInRaw * (3 - 2 * fInRaw);
-      const fadeOut = Math.pow(1 - t, 1.38);
-
-      this.dustPositions[i * 3] = s.x;
-      this.dustPositions[i * 3 + 1] = s.y;
-      this.dustPositions[i * 3 + 2] = s.z;
-      this.dustSizes[i] = s.baseSize + s.grow * Math.pow(t, 0.54);
-      this.dustAlphas[i] = s.baseAlpha * fadeIn * fadeOut;
-      this.dustRots[i] = s.rot;
-      this.dustAges[i] = t;
-      this.dustHeats[i] = s.heatInit > 0 ? s.heatInit * Math.exp(-s.heatDecay * s.age) : 0;
-      activeDustCount++;
-      maxActiveDustIdx = i;
-      anyDustDirty = true;
+      if (activeDustCount === 0) this.dustLive = false;
     }
 
     this.dustPoints.visible = activeDustCount > 0;
     this.dustGeo.setDrawRange(0, maxActiveDustIdx + 1);
-    if (anyDustDirty) {
-      (this.dustGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aRot as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aSmoke as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aAge as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aHeat as THREE.BufferAttribute).needsUpdate = true;
+    if (anyDustDirty && dustDirtyEnd >= 0) {
+      const dustVertCount = dustDirtyEnd + 1;
+      setUploadRange(this.dustGeo.attributes.position as THREE.BufferAttribute, 0, dustVertCount * 3);
+      setUploadRange(this.dustGeo.attributes.aSize as THREE.BufferAttribute, 0, dustVertCount);
+      setUploadRange(this.dustGeo.attributes.aAlpha as THREE.BufferAttribute, 0, dustVertCount);
+      setUploadRange(this.dustGeo.attributes.aRot as THREE.BufferAttribute, 0, dustVertCount);
+      setUploadRange(this.dustGeo.attributes.aAge as THREE.BufferAttribute, 0, dustVertCount);
+      setUploadRange(this.dustGeo.attributes.aHeat as THREE.BufferAttribute, 0, dustVertCount);
+      // Only upload immutable per-emit attributes for indices that actually spawned!
+      if (this.dustEmitDirty && this.dustEmitMax >= this.dustEmitMin) {
+        const emitStart = this.dustEmitMin;
+        const emitCount = this.dustEmitMax - emitStart + 1;
+        setUploadRange(this.dustGeo.attributes.aColor as THREE.BufferAttribute, emitStart * 3, emitCount * 3);
+        setUploadRange(this.dustGeo.attributes.aSmoke as THREE.BufferAttribute, emitStart, emitCount);
+        this.dustEmitMin = Infinity;
+        this.dustEmitMax = -1;
+        this.dustEmitDirty = false;
+      }
     }
 
-    // HDR blackbody-cooled velocity-stretched sparks with dynamic tight bounding sphere & drawRange
+    // HDR blackbody-cooled velocity-stretched sparks with idle skip, dynamic tight bounding sphere & partial upload
     let maxActiveSparkIdx = -1;
-    let sMinX = 1e9, sMinY = 1e9, sMinZ = 1e9;
-    let sMaxX = -1e9, sMaxY = -1e9, sMaxZ = -1e9;
-    let anySparkDirty = false;
-    for (let i = 0; i < this.maxSparks; i++) {
-      const s = this.sparkSlots[i];
-      if (!s.active) continue;
-      s.age += dt;
-      if (s.age >= s.life) {
-        s.active = false;
-        this.sparkPositions[i * 6 + 1] = -9999;
-        this.sparkPositions[i * 6 + 4] = -9999;
+    if (this.sparkLive) {
+      let sMinX = 1e9, sMinY = 1e9, sMinZ = 1e9;
+      let sMaxX = -1e9, sMaxY = -1e9, sMaxZ = -1e9;
+      let anySparkDirty = false;
+      for (let i = 0; i < this.maxSparks; i++) {
+        const s = this.sparkSlots[i];
+        if (!s.active) continue;
+        s.age += dt;
+        if (s.age >= s.life) {
+          s.active = false;
+          this.sparkPositions[i * 6 + 1] = -9999;
+          this.sparkPositions[i * 6 + 4] = -9999;
+          anySparkDirty = true;
+          continue;
+        }
+        s.vy -= 12.6 * dt;
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        s.z += s.vz * dt;
+        if (s.y < s.groundY + 0.05 && s.vy < 0) {
+          s.y = s.groundY + 0.05;
+          s.vy *= -s.restitution;
+          const jitter = (Math.random() - 0.5) * 4.6;
+          s.vx = s.vx * 0.78 + jitter;
+          s.vz = s.vz * 0.78 - jitter * 0.7;
+          s.intensity = Math.min(1.4, s.intensity * 1.12);
+        }
+        const t = s.age / s.life;
+        const fade = 1 - t;
+        const tailLen = s.tailScale * (0.72 + fade * 0.68);
+        const tx = s.x - s.vx * tailLen;
+        const ty = s.y - s.vy * tailLen;
+        const tz = s.z - s.vz * tailLen;
+        const base = i * 6;
+        this.sparkPositions[base] = s.x;
+        this.sparkPositions[base + 1] = s.y;
+        this.sparkPositions[base + 2] = s.z;
+        this.sparkPositions[base + 3] = tx;
+        this.sparkPositions[base + 4] = ty;
+        this.sparkPositions[base + 5] = tz;
+
+        if (s.x < sMinX) sMinX = s.x;
+        if (tx < sMinX) sMinX = tx;
+        if (s.y < sMinY) sMinY = s.y;
+        if (ty < sMinY) sMinY = ty;
+        if (s.z < sMinZ) sMinZ = s.z;
+        if (tz < sMinZ) sMinZ = tz;
+        if (s.x > sMaxX) sMaxX = s.x;
+        if (tx > sMaxX) sMaxX = tx;
+        if (s.y > sMaxY) sMaxY = s.y;
+        if (ty > sMaxY) sMaxY = ty;
+        if (s.z > sMaxZ) sMaxZ = s.z;
+        if (tz > sMaxZ) sMaxZ = tz;
+
+        const k = s.intensity * Math.pow(fade, 0.7);
+        const whitePhase = Math.max(0, 1 - t * 2.5);
+        const amberPhase = Math.max(0, 1 - t * 1.18);
+        this.sparkColors[base] = (1.35 + 1.45 * amberPhase + 0.8 * whitePhase) * k;
+        this.sparkColors[base + 1] = (0.24 + 1.38 * amberPhase + 1.25 * whitePhase) * k;
+        this.sparkColors[base + 2] = (0.02 + 0.18 * amberPhase + 1.72 * whitePhase * whitePhase) * k;
+
+        const tk = k * 0.64;
+        this.sparkColors[base + 3] = (1.05 + 1.05 * amberPhase) * tk;
+        this.sparkColors[base + 4] = (0.14 + 0.85 * amberPhase) * tk;
+        this.sparkColors[base + 5] = (0.015 + 0.18 * whitePhase) * tk;
+
+        maxActiveSparkIdx = i;
         anySparkDirty = true;
-        continue;
       }
-      s.vy -= 12.6 * dt;
-      s.x += s.vx * dt;
-      s.y += s.vy * dt;
-      s.z += s.vz * dt;
-      if (s.y < s.groundY + 0.05 && s.vy < 0) {
-        s.y = s.groundY + 0.05;
-        s.vy *= -s.restitution;
-        const jitter = (Math.random() - 0.5) * 4.6;
-        s.vx = s.vx * 0.78 + jitter;
-        s.vz = s.vz * 0.78 - jitter * 0.7;
-        s.intensity = Math.min(1.4, s.intensity * 1.12);
+
+      if (maxActiveSparkIdx >= 0) {
+        this.sparkLines.visible = true;
+        this.sparkGeo.setDrawRange(0, (maxActiveSparkIdx + 1) * 2);
+        const bs = this.sparkGeo.boundingSphere!;
+        bs.center.set((sMinX + sMaxX) * 0.5, (sMinY + sMaxY) * 0.5, (sMinZ + sMaxZ) * 0.5);
+        const rx = (sMaxX - sMinX) * 0.5;
+        const ry = (sMaxY - sMinY) * 0.5;
+        const rz = (sMaxZ - sMinZ) * 0.5;
+        bs.radius = Math.sqrt(rx * rx + ry * ry + rz * rz) + 1.5;
+        if (anySparkDirty) {
+          const uploadFloats = (maxActiveSparkIdx + 1) * 6;
+          setUploadRange(this.sparkGeo.attributes.position as THREE.BufferAttribute, 0, uploadFloats);
+          setUploadRange(this.sparkGeo.attributes.color as THREE.BufferAttribute, 0, uploadFloats);
+        }
+      } else {
+        this.sparkLive = false;
+        this.sparkLines.visible = false;
+        this.sparkGeo.setDrawRange(0, 0);
       }
-      const t = s.age / s.life;
-      const fade = 1 - t;
-      const tailLen = s.tailScale * (0.72 + fade * 0.68);
-      const tx = s.x - s.vx * tailLen;
-      const ty = s.y - s.vy * tailLen;
-      const tz = s.z - s.vz * tailLen;
-      const base = i * 6;
-      this.sparkPositions[base] = s.x;
-      this.sparkPositions[base + 1] = s.y;
-      this.sparkPositions[base + 2] = s.z;
-      this.sparkPositions[base + 3] = tx;
-      this.sparkPositions[base + 4] = ty;
-      this.sparkPositions[base + 5] = tz;
-
-      if (s.x < sMinX) sMinX = s.x;
-      if (tx < sMinX) sMinX = tx;
-      if (s.y < sMinY) sMinY = s.y;
-      if (ty < sMinY) sMinY = ty;
-      if (s.z < sMinZ) sMinZ = s.z;
-      if (tz < sMinZ) sMinZ = tz;
-      if (s.x > sMaxX) sMaxX = s.x;
-      if (tx > sMaxX) sMaxX = tx;
-      if (s.y > sMaxY) sMaxY = s.y;
-      if (ty > sMaxY) sMaxY = ty;
-      if (s.z > sMaxZ) sMaxZ = s.z;
-      if (tz > sMaxZ) sMaxZ = tz;
-
-      const k = s.intensity * Math.pow(fade, 0.7);
-      const whitePhase = Math.max(0, 1 - t * 2.5);
-      const amberPhase = Math.max(0, 1 - t * 1.18);
-      this.sparkColors[base] = (1.35 + 1.45 * amberPhase + 0.8 * whitePhase) * k;
-      this.sparkColors[base + 1] = (0.24 + 1.38 * amberPhase + 1.25 * whitePhase) * k;
-      this.sparkColors[base + 2] = (0.02 + 0.18 * amberPhase + 1.72 * whitePhase * whitePhase) * k;
-
-      const tk = k * 0.64;
-      this.sparkColors[base + 3] = (1.05 + 1.05 * amberPhase) * tk;
-      this.sparkColors[base + 4] = (0.14 + 0.85 * amberPhase) * tk;
-      this.sparkColors[base + 5] = (0.015 + 0.18 * whitePhase) * tk;
-
-      maxActiveSparkIdx = i;
-      anySparkDirty = true;
-    }
-
-    if (maxActiveSparkIdx >= 0) {
-      this.sparkLines.visible = true;
-      this.sparkGeo.setDrawRange(0, (maxActiveSparkIdx + 1) * 2);
-      const bs = this.sparkGeo.boundingSphere!;
-      bs.center.set((sMinX + sMaxX) * 0.5, (sMinY + sMaxY) * 0.5, (sMinZ + sMaxZ) * 0.5);
-      const rx = (sMaxX - sMinX) * 0.5;
-      const ry = (sMaxY - sMinY) * 0.5;
-      const rz = (sMaxZ - sMinZ) * 0.5;
-      bs.radius = Math.sqrt(rx * rx + ry * ry + rz * rz) + 1.5;
-    } else {
-      this.sparkLines.visible = false;
-      this.sparkGeo.setDrawRange(0, 0);
-    }
-    if (anySparkDirty) {
-      (this.sparkGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-      (this.sparkGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
     }
 
     // Dual concentric ground-hugging crater-blast shockwave rings with frustum & distance culling
@@ -1350,72 +2252,188 @@ export class WastelandParticlePool {
       om.uniforms.uAlpha.value = 0.42 * Math.min(1, t / 0.1) * Math.pow(1 - t, 1.35) * this.densityScale;
     }
 
-    // Update zero-GC tumbling basalt rock-chip debris InstancedMesh pool
-    let maxActiveDebrisIdx = -1;
-    let anyDebrisDirty = false;
-    let dMinX = 1e9, dMinY = 1e9, dMinZ = 1e9;
-    let dMaxX = -1e9, dMaxY = -1e9, dMaxZ = -1e9;
-    for (let i = 0; i < this.maxDebris; i++) {
-      const d = this.debrisSlots[i];
-      if (!d.active) continue;
-      d.age += dt;
-      if (d.age >= d.life) {
-        d.active = false;
-        this.debrisDummy.position.set(0, -9999, 0);
-        this.debrisDummy.scale.setScalar(0);
+    // Update zero-GC tumbling basalt rock-chip debris InstancedMesh pool (O(1) idle skip + partial upload!)
+    if (this.debrisLive) {
+      let maxActiveDebrisIdx = -1;
+      let anyDebrisDirty = false;
+      let dMinX = 1e9, dMinY = 1e9, dMinZ = 1e9;
+      let dMaxX = -1e9, dMaxY = -1e9, dMaxZ = -1e9;
+      for (let i = 0; i < this.maxDebris; i++) {
+        const d = this.debrisSlots[i];
+        if (!d.active) continue;
+        d.age += dt;
+        if (d.age >= d.life) {
+          d.active = false;
+          this.debrisDummy.position.set(0, -9999, 0);
+          this.debrisDummy.scale.setScalar(0);
+          this.debrisDummy.updateMatrix();
+          this.debrisMesh.setMatrixAt(i, this.debrisDummy.matrix);
+          anyDebrisDirty = true;
+          continue;
+        }
+        d.vy -= 13.8 * dt;
+        d.x += d.vx * dt;
+        d.y += d.vy * dt;
+        d.z += d.vz * dt;
+        d.rx += d.rvx * dt;
+        d.ry += d.rvy * dt;
+        d.rz += d.rvz * dt;
+        if (d.y < d.groundY + 0.08 && d.vy < 0) {
+          d.y = d.groundY + 0.08;
+          d.vy *= -d.restitution;
+          d.vx *= 0.72;
+          d.vz *= 0.72;
+          d.rvx *= 0.65;
+          d.rvy *= 0.65;
+          d.rvz *= 0.65;
+        }
+        const t = d.age / d.life;
+        const shrink = t > 0.72 ? Math.max(0.01, (1 - t) / 0.28) : 1.0;
+        this.debrisDummy.position.set(d.x, d.y, d.z);
+        this.debrisDummy.rotation.set(d.rx, d.ry, d.rz);
+        this.debrisDummy.scale.setScalar(d.scale * shrink);
         this.debrisDummy.updateMatrix();
         this.debrisMesh.setMatrixAt(i, this.debrisDummy.matrix);
-        anyDebrisDirty = true;
-        continue;
-      }
-      d.vy -= 13.8 * dt;
-      d.x += d.vx * dt;
-      d.y += d.vy * dt;
-      d.z += d.vz * dt;
-      d.rx += d.rvx * dt;
-      d.ry += d.rvy * dt;
-      d.rz += d.rvz * dt;
-      if (d.y < d.groundY + 0.08 && d.vy < 0) {
-        d.y = d.groundY + 0.08;
-        d.vy *= -d.restitution;
-        d.vx *= 0.72;
-        d.vz *= 0.72;
-        d.rvx *= 0.65;
-        d.rvy *= 0.65;
-        d.rvz *= 0.65;
-      }
-      const t = d.age / d.life;
-      const shrink = t > 0.72 ? Math.max(0.01, (1 - t) / 0.28) : 1.0;
-      this.debrisDummy.position.set(d.x, d.y, d.z);
-      this.debrisDummy.rotation.set(d.rx, d.ry, d.rz);
-      this.debrisDummy.scale.setScalar(d.scale * shrink);
-      this.debrisDummy.updateMatrix();
-      this.debrisMesh.setMatrixAt(i, this.debrisDummy.matrix);
 
-      if (d.x < dMinX) dMinX = d.x;
-      if (d.y < dMinY) dMinY = d.y;
-      if (d.z < dMinZ) dMinZ = d.z;
-      if (d.x > dMaxX) dMaxX = d.x;
-      if (d.y > dMaxY) dMaxY = d.y;
-      if (d.z > dMaxZ) dMaxZ = d.z;
-      maxActiveDebrisIdx = i;
-      anyDebrisDirty = true;
+        if (d.x < dMinX) dMinX = d.x;
+        if (d.y < dMinY) dMinY = d.y;
+        if (d.z < dMinZ) dMinZ = d.z;
+        if (d.x > dMaxX) dMaxX = d.x;
+        if (d.y > dMaxY) dMaxY = d.y;
+        if (d.z > dMaxZ) dMaxZ = d.z;
+        maxActiveDebrisIdx = i;
+        anyDebrisDirty = true;
+      }
+      if (maxActiveDebrisIdx >= 0) {
+        this.debrisMesh.visible = true;
+        this.debrisMesh.count = maxActiveDebrisIdx + 1;
+        const bs = this.debrisGeo.boundingSphere!;
+        bs.center.set((dMinX + dMaxX) * 0.5, (dMinY + dMaxY) * 0.5, (dMinZ + dMaxZ) * 0.5);
+        const rx = (dMaxX - dMinX) * 0.5;
+        const ry = (dMaxY - dMinY) * 0.5;
+        const rz = (dMaxZ - dMinZ) * 0.5;
+        bs.radius = Math.sqrt(rx * rx + ry * ry + rz * rz) + 1.5;
+        if (anyDebrisDirty) {
+          setUploadRange(this.debrisMesh.instanceMatrix, 0, (maxActiveDebrisIdx + 1) * 16);
+        }
+      } else {
+        this.debrisLive = false;
+        this.debrisMesh.visible = false;
+        this.debrisMesh.count = 0;
+      }
     }
-    if (maxActiveDebrisIdx >= 0) {
-      this.debrisMesh.visible = true;
-      this.debrisMesh.count = maxActiveDebrisIdx + 1;
-      const bs = this.debrisGeo.boundingSphere!;
-      bs.center.set((dMinX + dMaxX) * 0.5, (dMinY + dMaxY) * 0.5, (dMinZ + dMaxZ) * 0.5);
-      const rx = (dMaxX - dMinX) * 0.5;
-      const ry = (dMaxY - dMinY) * 0.5;
-      const rz = (dMaxZ - dMinZ) * 0.5;
-      bs.radius = Math.sqrt(rx * rx + ry * ry + rz * rz) + 1.5;
-    } else {
-      this.debrisMesh.visible = false;
-      this.debrisMesh.count = 0;
+
+    // Update HDR additive glowing spark-heads, plasma embers & water droplets (O(1) idle skip + partial upload!)
+    let maxGlowIdx = -1;
+    let glowDirtyEnd = -1;
+    let anyGlowDirty = false;
+    if (this.glowLive) {
+      for (let i = 0; i < this.maxGlowSparks; i++) {
+        const gs = this.glowSlots[i];
+        if (!gs.active) {
+          if (this.glowAlphas[i] !== 0) {
+            this.glowAlphas[i] = 0;
+            if (i > glowDirtyEnd) glowDirtyEnd = i;
+            anyGlowDirty = true;
+          }
+          continue;
+        }
+        gs.age += dt;
+        if (gs.age >= gs.life) {
+          gs.active = false;
+          this.glowPositions[i * 3 + 1] = -9999;
+          this.glowAlphas[i] = 0;
+          if (i > glowDirtyEnd) glowDirtyEnd = i;
+          anyGlowDirty = true;
+          continue;
+        }
+        gs.vy -= gs.gravity * dt;
+        const d = Math.exp(-gs.drag * dt);
+        gs.vx *= d;
+        gs.vz *= d;
+        gs.x += gs.vx * dt;
+        gs.y += gs.vy * dt;
+        gs.z += gs.vz * dt;
+        if (gs.y < gs.groundY + 0.06 && gs.vy < 0) {
+          gs.y = gs.groundY + 0.06;
+          gs.vy *= -gs.restitution;
+          gs.vx *= 0.72;
+          gs.vz *= 0.72;
+        }
+        const t = gs.age / gs.life;
+        const fade = Math.pow(1 - t, 1.15);
+        this.glowPositions[i * 3] = gs.x;
+        this.glowPositions[i * 3 + 1] = gs.y;
+        this.glowPositions[i * 3 + 2] = gs.z;
+        this.glowSizes[i] = gs.baseSize * (gs.mode === 2 ? 1.0 + t * 0.9 : 1.0 - t * 0.45);
+        this.glowAlphas[i] = fade * (gs.mode === 2 ? 0.58 : 0.95);
+        this.glowModes[i] = gs.mode;
+
+        if (gs.mode === 1) {
+          const w = Math.max(0, 1 - t * 2.2);
+          this.glowColors[i * 3] = 0.25 + w * 2.0;
+          this.glowColors[i * 3 + 1] = 1.25 + w * 1.4;
+          this.glowColors[i * 3 + 2] = 2.6 + w * 0.9;
+        } else if (gs.mode === 2) {
+          this.glowColors[i * 3] = 0.78;
+          this.glowColors[i * 3 + 1] = 1.18;
+          this.glowColors[i * 3 + 2] = 1.38;
+        } else {
+          const white = Math.max(0, 1 - t * 2.8);
+          const amber = Math.max(0, 1 - t * 1.25);
+          this.glowColors[i * 3] = 1.45 + amber * 1.35 + white * 1.1;
+          this.glowColors[i * 3 + 1] = 0.22 + amber * 1.15 + white * 1.5;
+          this.glowColors[i * 3 + 2] = 0.04 + white * 1.45;
+        }
+        maxGlowIdx = i;
+        if (i > glowDirtyEnd) glowDirtyEnd = i;
+        anyGlowDirty = true;
+      }
+      if (maxGlowIdx < 0) this.glowLive = false;
     }
-    if (anyDebrisDirty) {
-      this.debrisMesh.instanceMatrix.needsUpdate = true;
+    this.glowPoints.visible = maxGlowIdx >= 0;
+    this.glowGeo.setDrawRange(0, maxGlowIdx + 1);
+    if (anyGlowDirty && glowDirtyEnd >= 0) {
+      const glowVertCount = glowDirtyEnd + 1;
+      setUploadRange(this.glowGeo.attributes.position as THREE.BufferAttribute, 0, glowVertCount * 3);
+      setUploadRange(this.glowGeo.attributes.aColor as THREE.BufferAttribute, 0, glowVertCount * 3);
+      setUploadRange(this.glowGeo.attributes.aSize as THREE.BufferAttribute, 0, glowVertCount);
+      setUploadRange(this.glowGeo.attributes.aAlpha as THREE.BufferAttribute, 0, glowVertCount);
+      if (this.glowEmitDirty && this.glowEmitMax >= this.glowEmitMin) {
+        const gStart = this.glowEmitMin;
+        setUploadRange(this.glowGeo.attributes.aMode as THREE.BufferAttribute, gStart, this.glowEmitMax - gStart + 1);
+        this.glowEmitMin = Infinity;
+        this.glowEmitMax = -1;
+        this.glowEmitDirty = false;
+      }
+    }
+
+    // Update expanding vertical Mach sonic-boom rings (O(1) idle skip!)
+    if (this.sonicLive) {
+      let anySonic = false;
+      for (let i = 0; i < this.maxSonicBursts; i++) {
+        const sb = this.sonicBursts[i];
+        const mesh = this.sonicMeshes[i];
+        if (!sb.active) {
+          mesh.visible = false;
+          continue;
+        }
+        sb.age += dt;
+        if (sb.age >= sb.life) {
+          sb.active = false;
+          mesh.visible = false;
+          continue;
+        }
+        anySonic = true;
+        const t = sb.age / sb.life;
+        const ease = 1 - Math.pow(1 - t, 2.5);
+        mesh.visible = true;
+        mesh.scale.setScalar(0.8 + sb.maxScale * ease);
+        const mat = mesh.material as THREE.ShaderMaterial;
+        mat.uniforms.uProgress.value = t;
+        mat.uniforms.uAlpha.value = Math.pow(1 - t, 1.45) * 0.85 * sb.strength * this.densityScale;
+      }
+      if (!anySonic) this.sonicLive = false;
     }
   }
 
@@ -1455,14 +2473,21 @@ export class WastelandParticlePool {
     const enabled = clamped > 0.01;
     this.dustMat.uniforms.uDensity.value = Math.min(1.25, clamped);
     this.ambientMat.uniforms.uDensity.value = Math.min(1.25, clamped);
+    this.glowMat.uniforms.uDensity.value = Math.min(1.25, clamped);
     this.dustPoints.visible = enabled;
     this.ambientPoints.visible = enabled;
     this.sparkLines.visible = enabled;
+    this.glowPoints.visible = enabled;
     if (!enabled) {
       for (let i = 0; i < this.maxShockwaves; i++) {
         this.innerWaveMeshes[i].visible = false;
         this.outerWaveMeshes[i].visible = false;
       }
+      for (let i = 0; i < this.maxSonicBursts; i++) {
+        this.sonicMeshes[i].visible = false;
+      }
+      this.ribbonMesh.visible = false;
+      this.streakMesh.visible = false;
     }
   }
 
@@ -1500,10 +2525,56 @@ export class WastelandParticlePool {
     this.dustGeo.setDrawRange(0, 0);
     this.sparkLines.visible = false;
     this.sparkGeo.setDrawRange(0, 0);
-    (this.dustGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (this.dustGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
-    (this.dustGeo.attributes.aHeat as THREE.BufferAttribute).needsUpdate = true;
-    (this.sparkGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    for (let i = 0; i < this.maxGlowSparks; i++) {
+      this.glowSlots[i].active = false;
+      this.glowPositions[i * 3 + 1] = -9999;
+      this.glowAlphas[i] = 0;
+    }
+    this.glowPoints.visible = false;
+    this.glowGeo.setDrawRange(0, 0);
+    (this.glowGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (this.glowGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
+    for (let i = 0; i < this.maxSonicBursts; i++) {
+      this.sonicBursts[i].active = false;
+      this.sonicMeshes[i].visible = false;
+    }
+    this.ribbonHead = 0;
+    this.ribbonFilled = 0;
+    this.ribbonAlphaHist.fill(0);
+    this.ribbonMesh.visible = false;
+    this.ribbonGeo.setDrawRange(0, 0);
+    this.streakMesh.visible = false;
+    this.dustLive = false;
+    this.sparkLive = false;
+    this.glowLive = false;
+    this.debrisLive = false;
+    this.sonicLive = false;
+    this.dustEmitDirty = false;
+    this.dustEmitMin = Infinity;
+    this.dustEmitMax = -1;
+    this.glowEmitDirty = false;
+    this.glowEmitMin = Infinity;
+    this.glowEmitMax = -1;
+    const dPosAttr = this.dustGeo.attributes.position as THREE.BufferAttribute;
+    const dAlphaAttr = this.dustGeo.attributes.aAlpha as THREE.BufferAttribute;
+    const dHeatAttr = this.dustGeo.attributes.aHeat as THREE.BufferAttribute;
+    const sPosAttr = this.sparkGeo.attributes.position as THREE.BufferAttribute;
+    const gPosAttr = this.glowGeo.attributes.position as THREE.BufferAttribute;
+    const gAlphaAttr = this.glowGeo.attributes.aAlpha as THREE.BufferAttribute;
+    dPosAttr.clearUpdateRanges();
+    dAlphaAttr.clearUpdateRanges();
+    dHeatAttr.clearUpdateRanges();
+    sPosAttr.clearUpdateRanges();
+    gPosAttr.clearUpdateRanges();
+    gAlphaAttr.clearUpdateRanges();
+    this.debrisMesh.instanceMatrix.clearUpdateRanges();
+    dPosAttr.needsUpdate = true;
+    dAlphaAttr.needsUpdate = true;
+    dHeatAttr.needsUpdate = true;
+    sPosAttr.needsUpdate = true;
+    gPosAttr.needsUpdate = true;
+    gAlphaAttr.needsUpdate = true;
+    this.debrisMesh.instanceMatrix.needsUpdate = true;
   }
 
   public dispose(): void {
@@ -1519,6 +2590,14 @@ export class WastelandParticlePool {
     this.ambientMat.dispose();
     this.debrisGeo.dispose();
     this.debrisMat.dispose();
+    this.glowGeo.dispose();
+    this.glowMat.dispose();
+    this.sonicGeo.dispose();
+    for (const m of this.sonicMeshes) (m.material as THREE.Material).dispose();
+    this.ribbonGeo.dispose();
+    this.ribbonMat.dispose();
+    this.streakGeo.dispose();
+    this.streakMat.dispose();
   }
 }
 
@@ -1691,11 +2770,16 @@ export class TireTrackPool {
     this.dummy.rotation.order = 'YXZ';
     const heat = drifting ? 1.0 : offTrack ? 0.16 : 0.0;
 
-    for (let i = 0; i < TireTrackPool.WHEEL_OFFSETS.length; i++) {
+    const sinP = Math.sin(pitch);
+    const sinR = Math.sin(bankRoll);
+    const startCursor = this.cursor;
+    const wheelCount = TireTrackPool.WHEEL_OFFSETS.length;
+    for (let i = 0; i < wheelCount; i++) {
       const [sideX, axleZ, widthScale] = TireTrackPool.WHEEL_OFFSETS[i];
       const wx = x + rightX * sideX + backX * axleZ;
+      const wy = y + sinR * sideX - sinP * axleZ + 0.085;
       const wz = z + rightZ * sideX + backZ * axleZ;
-      this.dummy.position.set(wx, y + 0.115, wz);
+      this.dummy.position.set(wx, wy, wz);
       this.dummy.rotation.set(pitch, yaw, bankRoll);
       const slideBoost = drifting || offTrack ? 1.32 : 1.08;
       this.dummy.scale.set(widthScale * slideBoost, 1, drifting ? 1.22 : 0.98);
@@ -1707,6 +2791,25 @@ export class TireTrackPool {
       if (this.activeCount < this.maxMarks) this.activeCount++;
     }
     this.mesh.count = this.activeCount;
+    this.mesh.instanceMatrix.clearUpdateRanges();
+    this.birthAttr.clearUpdateRanges();
+    this.heatAttr.clearUpdateRanges();
+    if (startCursor + wheelCount <= this.maxMarks) {
+      this.mesh.instanceMatrix.addUpdateRange(startCursor * 16, wheelCount * 16);
+      this.birthAttr.addUpdateRange(startCursor, wheelCount);
+      this.heatAttr.addUpdateRange(startCursor, wheelCount);
+    } else {
+      const tailCount = this.maxMarks - startCursor;
+      const headCount = wheelCount - tailCount;
+      this.mesh.instanceMatrix.addUpdateRange(startCursor * 16, tailCount * 16);
+      this.birthAttr.addUpdateRange(startCursor, tailCount);
+      this.heatAttr.addUpdateRange(startCursor, tailCount);
+      if (headCount > 0) {
+        this.mesh.instanceMatrix.addUpdateRange(0, headCount * 16);
+        this.birthAttr.addUpdateRange(0, headCount);
+        this.heatAttr.addUpdateRange(0, headCount);
+      }
+    }
     this.mesh.instanceMatrix.needsUpdate = true;
     this.birthAttr.needsUpdate = true;
     this.heatAttr.needsUpdate = true;
@@ -1720,6 +2823,9 @@ export class TireTrackPool {
       this.birthData[i] = -999;
       this.heatData[i] = 0;
     }
+    this.mesh.instanceMatrix.clearUpdateRanges();
+    this.birthAttr.clearUpdateRanges();
+    this.heatAttr.clearUpdateRanges();
     this.mesh.instanceMatrix.needsUpdate = true;
     this.birthAttr.needsUpdate = true;
     this.heatAttr.needsUpdate = true;

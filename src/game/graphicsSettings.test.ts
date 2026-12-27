@@ -48,9 +48,9 @@ test('matchGraphicsPreset matches every preset and switches to custom on overrid
     const preset = getPresetGraphics(tier);
     assert.equal(matchGraphicsPreset(preset), tier);
 
-    // Changing FPS cap or FPS counter keeps the matched preset label
+    // Changing FPS cap, FPS counter, or Frame Boost keeps the matched preset label
     assert.equal(
-      matchGraphicsPreset({ ...preset, showFps: !preset.showFps, fpsCap: 60 }),
+      matchGraphicsPreset({ ...preset, showFps: !preset.showFps, fpsCap: 60, frameBoost: 'turbo' }),
       tier
     );
 
