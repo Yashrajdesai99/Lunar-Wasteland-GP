@@ -5637,7 +5637,6 @@ export function buildLunarWorld(
   const dynamicWorldObjs = new Set<THREE.Object3D>();
   for (let i = 0; i < swayingChains.length; i++) dynamicWorldObjs.add(swayingChains[i].grp);
   for (let i = 0; i < rotatingRadars.length; i++) dynamicWorldObjs.add(rotatingRadars[i].obj);
-  for (let i = 0; i < reactorEntries.length; i++) dynamicWorldObjs.add(reactorEntries[i].grp);
   for (let i = 0; i < flareClusters.length; i++) dynamicWorldObjs.add(flareClusters[i].grp);
   for (let i = 0; i < flareSmokePuffs.length; i++) dynamicWorldObjs.add(flareSmokePuffs[i].mesh);
   for (let i = 0; i < dustBankEntries.length; i++) dynamicWorldObjs.add(dustBankEntries[i].mesh);
