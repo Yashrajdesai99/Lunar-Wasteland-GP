@@ -1290,6 +1290,7 @@ export function buildMdxWorld(
   let isReflecting = false;
   let reflFrameCount = 0;
   let hasInitialRefl = false;
+  let lastReflMs = 0;
   const lastReflCamPos = new THREE.Vector3(1e9, 1e9, 1e9);
   const reflCadence = isLight ? 3 : 2;
   const savedShaftVis: boolean[] = [];
@@ -1309,13 +1310,19 @@ export function buildMdxWorld(
     view.subVectors(reflectorWorldPosition, cameraWorldPosition);
     if (view.dot(normal) > 0) return; // Camera below water plane
 
-    // Throttle secondary mirror pass (instant refresh on frame 0 or camera jump > 8m -> zero stale frames!)
-    const camJumped = cameraWorldPosition.distanceToSquared(lastReflCamPos) > 64;
+    // Throttle secondary mirror pass with min wall-clock interval (breaks camJumped FPS death spiral!)
+    const nowMs = performance.now();
+    const teleported = cameraWorldPosition.distanceToSquared(lastReflCamPos) > 900; // >30m jump/reset
     reflFrameCount++;
-    if (hasInitialRefl && !camJumped && reflFrameCount % reflCadence !== 0) {
+    if (
+      hasInitialRefl &&
+      !teleported &&
+      (nowMs - lastReflMs < 24 || reflFrameCount % reflCadence !== 0)
+    ) {
       return;
     }
     hasInitialRefl = true;
+    lastReflMs = nowMs;
     lastReflCamPos.copy(cameraWorldPosition);
 
     view.reflect(normal).negate().add(reflectorWorldPosition);
@@ -1366,7 +1373,6 @@ export function buildMdxWorld(
     const prevRT = renderer.getRenderTarget();
     const prevXr = renderer.xr.enabled;
     const prevShadow = renderer.shadowMap.autoUpdate;
-    const prevTone = renderer.toneMapping;
     const prevMotes = motes.visible;
     const prevBase = basePlane.visible;
     for (let i = 0; i < shaftMeshes.length; i++) {
@@ -1387,7 +1393,6 @@ export function buildMdxWorld(
     try {
       renderer.xr.enabled = false;
       renderer.shadowMap.autoUpdate = false;
-      renderer.toneMapping = THREE.NoToneMapping;
       renderer.setRenderTarget(reflectionRT);
       renderer.state.buffers.depth.setMask(true);
       renderer.clear();
@@ -1399,7 +1404,6 @@ export function buildMdxWorld(
       for (let i = 0; i < shaftMeshes.length; i++) shaftMeshes[i].visible = savedShaftVis[i];
       for (let i = 0; i < wisps.length; i++) wisps[i].mesh.visible = savedWispVis[i];
       for (let i = 0; i < distantOuterRings.length; i++) distantOuterRings[i].visible = savedOuterVis[i];
-      renderer.toneMapping = prevTone;
       renderer.xr.enabled = prevXr;
       renderer.shadowMap.autoUpdate = prevShadow;
       renderer.setRenderTarget(prevRT);
