@@ -213,6 +213,7 @@ export class LunarGameEngine {
   private paintId: PlayerPaintId = 'rust';
   private vehicleId: PlayerVehicleId = 'war_rig';
   private vehicleSwapSeq = 0;
+  private vehicleAbortController: AbortController | null = null;
   private playerCarIsGlb = false;
   private qualityMode: GraphicsPresetMode = 'auto';
   private activeQuality: QualityTier = 'high';
@@ -664,46 +665,44 @@ export class LunarGameEngine {
     const initialVehicleOpt = PLAYER_VEHICLES.find((v) => v.id === this.vehicleId);
     if (initialVehicleOpt?.source === 'glb' && initialVehicleOpt.modelUrl) {
       const bootSeq = ++this.vehicleSwapSeq;
+      this.vehicleAbortController?.abort();
+      const abortCtrl = new AbortController();
+      this.vehicleAbortController = abortCtrl;
       const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
       this.emitBoot('LOADING 3D CAR · 0%', 70);
       this.callbacks.onVehicleStatus?.({ loading: true, progress: 0, error: null });
       try {
-        let glbTimeoutId = 0;
-        const glbRig = await Promise.race([
-          loadGlbWarCar({
-            url: initialVehicleOpt.modelUrl,
-            targetLength: initialVehicleOpt.targetLength ?? PHYSICS_CONSTANTS.carLength,
-            defaultYaw: initialVehicleOpt.defaultYaw ?? 0,
-            textures: this.textures,
-            isPlayer: true,
-            bodyHex: paint.bodyHex,
-            accentHex: paint.accentHex,
-            fallbackSizeMb: initialVehicleOpt.sizeMb,
-            onProgress: (pct) => {
-              if (bootSeq !== this.vehicleSwapSeq || this.destroyed) return;
-              const rounded = Math.round(pct);
-              this.emitBoot(`LOADING 3D CAR · ${rounded}%`, 70 + (rounded / 100) * 20);
-              this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
-            },
-          }),
-          new Promise<never>((_, reject) => {
-            glbTimeoutId = window.setTimeout(
-              () => reject(new Error('3D vehicle timed out; fell back to War Rig.')),
-              15000
-            );
-          }),
-        ]).finally(() => {
-          if (glbTimeoutId) window.clearTimeout(glbTimeoutId);
+        const glbRig = await loadGlbWarCar({
+          url: initialVehicleOpt.modelUrl,
+          targetLength: initialVehicleOpt.targetLength ?? PHYSICS_CONSTANTS.carLength,
+          defaultYaw: initialVehicleOpt.defaultYaw ?? 0,
+          textures: this.textures,
+          isPlayer: true,
+          bodyHex: paint.bodyHex,
+          accentHex: paint.accentHex,
+          fallbackSizeMb: initialVehicleOpt.sizeMb,
+          signal: abortCtrl.signal,
+          timeoutMs: 15000,
+          onProgress: (pct) => {
+            if (bootSeq !== this.vehicleSwapSeq || this.destroyed) return;
+            const rounded = Math.round(pct);
+            this.emitBoot(`LOADING 3D CAR · ${rounded}%`, 70 + (rounded / 100) * 20);
+            this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
+          },
         });
         if (bootSeq === this.vehicleSwapSeq && !this.destroyed) {
           this.swapPlayerCarRig(glbRig, true);
           this.callbacks.onVehicleStatus?.({ loading: false, progress: 100, error: null });
         }
       } catch (err: unknown) {
-        if (!this.destroyed) {
+        if (!this.destroyed && bootSeq === this.vehicleSwapSeq) {
           const msg = err instanceof Error ? err.message : 'Unable to load 3D vehicle.';
           this.vehicleId = 'war_rig';
           this.callbacks.onVehicleStatus?.({ loading: false, progress: 0, error: msg });
+        }
+      } finally {
+        if (this.vehicleAbortController === abortCtrl) {
+          this.vehicleAbortController = null;
         }
       }
       if (this.destroyed) return;
@@ -1538,6 +1537,8 @@ export class LunarGameEngine {
 
   public setVehicle(id: PlayerVehicleId): void {
     const seq = ++this.vehicleSwapSeq;
+    this.vehicleAbortController?.abort();
+    this.vehicleAbortController = null;
     this.vehicleId = id;
     if (!this.initialized || !this.scene || !this.textures) return;
 
@@ -1577,6 +1578,8 @@ export class LunarGameEngine {
       return;
     }
 
+    const abortCtrl = new AbortController();
+    this.vehicleAbortController = abortCtrl;
     this.callbacks.onVehicleStatus?.({ loading: true, progress: 0, error: null });
     void loadGlbWarCar({
       url: opt.modelUrl,
@@ -1587,6 +1590,8 @@ export class LunarGameEngine {
       bodyHex: paint.bodyHex,
       accentHex: paint.accentHex,
       fallbackSizeMb: opt.sizeMb,
+      signal: abortCtrl.signal,
+      timeoutMs: 15000,
       onProgress: (pct) => {
         if (seq !== this.vehicleSwapSeq || this.destroyed) return;
         this.callbacks.onVehicleStatus?.({ loading: true, progress: pct, error: null });
@@ -1600,8 +1605,14 @@ export class LunarGameEngine {
       })
       .catch((err: unknown) => {
         if (seq !== this.vehicleSwapSeq || this.destroyed) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         const msg = err instanceof Error ? err.message : 'Unable to load 3D vehicle.';
         this.callbacks.onVehicleStatus?.({ loading: false, progress: 0, error: msg });
+      })
+      .finally(() => {
+        if (this.vehicleAbortController === abortCtrl) {
+          this.vehicleAbortController = null;
+        }
       });
   }
 
@@ -3809,6 +3820,8 @@ export class LunarGameEngine {
     this.destroyed = true;
     this.initialized = false;
     this.pendingStart = null;
+    this.vehicleAbortController?.abort();
+    this.vehicleAbortController = null;
     cancelAnimationFrame(this.rafId);
     window.clearTimeout(this.rafId);
     window.removeEventListener('keydown', this.onKeyDownBound);

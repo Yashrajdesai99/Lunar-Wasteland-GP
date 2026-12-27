@@ -14,6 +14,8 @@ export interface GlbWarCarOptions {
   accentHex?: string;
   onProgress?: (pct: number) => void;
   fallbackSizeMb?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 interface CachedGlbPrototype {
@@ -28,10 +30,14 @@ interface CachedGlbPrototype {
 
 // ── Shared module-level caches (zero leaked geometries across swaps) ──
 const prototypeCache = new Map<string, CachedGlbPrototype>();
-const inFlightCache = new Map<
-  string,
-  { promise: Promise<CachedGlbPrototype>; listeners: Set<(pct: number) => void> }
->();
+interface InFlightEntry {
+  promise: Promise<CachedGlbPrototype>;
+  listeners: Set<(pct: number) => void>;
+  controller: AbortController;
+  refCount: number;
+}
+const inFlightCache = new Map<string, InFlightEntry>();
+let cacheEpoch = 0;
 const sharedLoader = new GLTFLoader();
 let meshoptReadyPromise: Promise<void> | null = null;
 
@@ -415,6 +421,91 @@ function buildPrototype(
   return { group, halfW, height, frontZ, rearZ, targetLength, rawInfo };
 }
 
+function disposePrototypeGroup(group: THREE.Group): void {
+  const disposedMats = new Set<THREE.Material>();
+  const disposedGeos = new Set<THREE.BufferGeometry>();
+  const disposedTex = new Set<THREE.Texture>();
+  const texKeys = [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'emissiveMap',
+    'aoMap',
+    'bumpMap',
+    'alphaMap',
+  ] as const;
+
+  group.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+      disposedGeos.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      if (!mat || disposedMats.has(mat)) continue;
+      disposedMats.add(mat);
+      const rec = mat as unknown as Record<string, unknown>;
+      for (const k of texKeys) {
+        const tex = rec[k];
+        if (tex instanceof THREE.Texture && !disposedTex.has(tex)) {
+          disposedTex.add(tex);
+          tex.dispose();
+        }
+      }
+      mat.dispose();
+    }
+  });
+}
+
+async function fetchArrayBufferWithProgress(
+  url: string,
+  fallbackTotal: number,
+  signal: AbortSignal,
+  onProgress: (pct: number) => void
+): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} loading ${url}`);
+  }
+  const contentLen = Number(res.headers.get('content-length')) || 0;
+  const total = contentLen > 0 ? contentLen : fallbackTotal;
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    onProgress(99);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress(Math.min(99, Math.max(0, (loaded / total) * 100)));
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore already released lock
+    }
+  }
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
 function getOrLoadPrototype(opts: GlbWarCarOptions): Promise<CachedGlbPrototype> {
   const key = `${opts.url}|${opts.targetLength.toFixed(3)}|${(opts.defaultYaw ?? 0).toFixed(4)}`;
   const cached = prototypeCache.get(key);
@@ -422,53 +513,141 @@ function getOrLoadPrototype(opts: GlbWarCarOptions): Promise<CachedGlbPrototype>
     opts.onProgress?.(100);
     return Promise.resolve(cached);
   }
+  if (opts.signal?.aborted) {
+    return Promise.reject(new DOMException('3D vehicle load aborted.', 'AbortError'));
+  }
+
+  const wrapWithCallerSignal = (entry: InFlightEntry): Promise<CachedGlbPrototype> => {
+    const listener = opts.onProgress;
+    if (listener) entry.listeners.add(listener);
+    entry.refCount += 1;
+
+    const timeoutMs = opts.timeoutMs ?? 15000;
+    return new Promise<CachedGlbPrototype>((resolve, reject) => {
+      let settled = false;
+      let timerId = 0;
+      const cleanup = () => {
+        if (timerId) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+        if (listener) entry.listeners.delete(listener);
+        opts.signal?.removeEventListener('abort', onAbort);
+      };
+      const releaseWaiter = () => {
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        if (entry.refCount === 0 && inFlightCache.get(key) === entry) {
+          inFlightCache.delete(key);
+          entry.controller.abort();
+        }
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        releaseWaiter();
+        reject(new DOMException('3D vehicle load aborted.', 'AbortError'));
+      };
+      if (timeoutMs > 0) {
+        timerId = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          releaseWaiter();
+          reject(new Error('3D vehicle timed out; fell back to War Rig.'));
+        }, timeoutMs);
+      }
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (proto) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(proto);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  };
+
   const existing = inFlightCache.get(key);
   if (existing) {
-    if (opts.onProgress) existing.listeners.add(opts.onProgress);
-    return existing.promise;
+    return wrapWithCallerSignal(existing);
   }
 
   const listeners = new Set<(pct: number) => void>();
-  if (opts.onProgress) listeners.add(opts.onProgress);
+  const controller = new AbortController();
+  const epochAtStart = cacheEpoch;
   const fallbackTotal = Math.max(1, opts.fallbackSizeMb ?? 10) * 1048576;
 
-  const promise = ensureMeshoptReady().then(
-    () =>
-      new Promise<CachedGlbPrototype>((resolve, reject) => {
-        sharedLoader.load(
-          opts.url,
-          (gltf) => {
-            try {
-              const proto = buildPrototype(
-                gltf.scene,
-                opts.url,
-                opts.targetLength,
-                opts.defaultYaw ?? 0
-              );
-              prototypeCache.set(key, proto);
-              for (const cb of listeners) cb(100);
-              inFlightCache.delete(key);
-              resolve(proto);
-            } catch (err) {
-              inFlightCache.delete(key);
-              reject(err);
-            }
-          },
-          (evt) => {
-            const total = evt.lengthComputable && evt.total > 0 ? evt.total : fallbackTotal;
-            const pct = Math.min(99, Math.max(0, (evt.loaded / total) * 100));
-            for (const cb of listeners) cb(pct);
-          },
-          (err) => {
-            inFlightCache.delete(key);
-            reject(err instanceof Error ? err : new Error(String(err)));
-          }
-        );
-      })
-  );
+  const entry: InFlightEntry = {
+    listeners,
+    controller,
+    refCount: 0,
+    promise: Promise.resolve(null as unknown as CachedGlbPrototype),
+  };
+  entry.promise = (async () => {
+    try {
+      await ensureMeshoptReady();
+      if (controller.signal.aborted || epochAtStart !== cacheEpoch) {
+        throw new DOMException('3D vehicle load aborted.', 'AbortError');
+      }
+      const buffer = await fetchArrayBufferWithProgress(
+        opts.url,
+        fallbackTotal,
+        controller.signal,
+        (pct) => {
+          for (const cb of listeners) cb(pct);
+        }
+      );
+      if (controller.signal.aborted || epochAtStart !== cacheEpoch) {
+        throw new DOMException('3D vehicle load aborted.', 'AbortError');
+      }
+      const basePath = opts.url.slice(0, opts.url.lastIndexOf('/') + 1);
+      const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+        try {
+          sharedLoader.parse(
+            buffer,
+            basePath,
+            (parsed) => resolve(parsed),
+            (err) => reject(err instanceof Error ? err : new Error(String(err)))
+          );
+        } catch (syncErr) {
+          reject(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+        }
+      });
+      if (controller.signal.aborted || epochAtStart !== cacheEpoch) {
+        disposePrototypeGroup(gltf.scene);
+        throw new DOMException('3D vehicle load aborted.', 'AbortError');
+      }
+      const proto = buildPrototype(
+        gltf.scene,
+        opts.url,
+        opts.targetLength,
+        opts.defaultYaw ?? 0
+      );
+      if (epochAtStart !== cacheEpoch) {
+        disposePrototypeGroup(proto.group);
+        throw new DOMException('3D vehicle cache disposed.', 'AbortError');
+      }
+      prototypeCache.set(key, proto);
+      for (const cb of listeners) cb(100);
+      return proto;
+    } finally {
+      if (inFlightCache.get(key) === entry) {
+        inFlightCache.delete(key);
+      }
+      listeners.clear();
+    }
+  })();
 
-  inFlightCache.set(key, { promise, listeners });
-  return promise;
+  inFlightCache.set(key, entry);
+  return wrapWithCallerSignal(entry);
 }
 
 function buildWarCarRigFromPrototype(
@@ -816,44 +995,14 @@ export async function loadGlbWarCar(opts: GlbWarCarOptions): Promise<WarCarRig> 
  * Disposes all cached GLB prototypes, geometries, materials, and embedded textures on engine shutdown.
  */
 export function disposeGlbCarCache(): void {
-  const disposedMats = new Set<THREE.Material>();
-  const disposedGeos = new Set<THREE.BufferGeometry>();
-  const disposedTex = new Set<THREE.Texture>();
-  const texKeys = [
-    'map',
-    'normalMap',
-    'roughnessMap',
-    'metalnessMap',
-    'emissiveMap',
-    'aoMap',
-    'bumpMap',
-    'alphaMap',
-  ] as const;
-
+  cacheEpoch += 1;
+  for (const entry of inFlightCache.values()) {
+    entry.controller.abort();
+    entry.listeners.clear();
+  }
+  inFlightCache.clear();
   for (const proto of prototypeCache.values()) {
-    proto.group.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
-        disposedGeos.add(mesh.geometry);
-        mesh.geometry.dispose();
-      }
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      for (const mat of mats) {
-        if (!mat || disposedMats.has(mat)) continue;
-        disposedMats.add(mat);
-        const rec = mat as unknown as Record<string, unknown>;
-        for (const k of texKeys) {
-          const tex = rec[k];
-          if (tex instanceof THREE.Texture && !disposedTex.has(tex)) {
-            disposedTex.add(tex);
-            tex.dispose();
-          }
-        }
-        mat.dispose();
-      }
-    });
+    disposePrototypeGroup(proto.group);
   }
   prototypeCache.clear();
-  inFlightCache.clear();
 }
