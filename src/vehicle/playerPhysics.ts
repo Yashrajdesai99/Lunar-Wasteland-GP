@@ -1,4 +1,4 @@
-import { PHYSICS_CONSTANTS, type InputState, type Vec3 } from '../game/types';
+import { PHYSICS_CONSTANTS, wrapAnglePi, type InputState, type Vec3 } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
 
 export interface PlayerCarState {
@@ -68,6 +68,7 @@ export class PlayerVehiclePhysics {
   public worldRadius = 1520;
   public solidResolver: SolidColliderResolver | null = null;
   private readonly solidHit: SolidCollisionOut = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
+  private readonly slopeOut = { slopePitch: 0, slopeRoll: 0, normalY: 1, nx: 0, nz: 0 };
   private circuit: CraterCircuit;
   private stuckTimer = 0;
   private gapStuckTimer = 0;
@@ -222,7 +223,7 @@ export class PlayerVehiclePhysics {
     const t = Math.min(1, (roadDist - (surface.halfWidth + 4.0)) / 10.0);
     const smooth = t * t * (3 - 2 * t);
     // Offset slightly (+0.08m) so tires ride cleanly atop the rendered regolith terrain mesh!
-    const terrY = this.circuit.terrainHeightAt(x, z) + 0.08;
+    const terrY = this.circuit.terrainHeightAt(x, z, surface.sampleIndex) + 0.08;
     return surface.groundY * (1 - smooth) + terrY * smooth;
   }
 
@@ -235,35 +236,45 @@ export class PlayerVehiclePhysics {
     rightZ: number,
     surface: ReturnType<CraterCircuit['querySurface']>
   ): { slopePitch: number; slopeRoll: number; normalY: number; nx: number; nz: number } {
+    const out = this.slopeOut;
     if (!this.offRoadRoam || !surface.offTrack) {
-      const roadPitch = Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
-      return { slopePitch: roadPitch, slopeRoll: surface.right.y, normalY: surface.surfaceNormal.y, nx: surface.surfaceNormal.x, nz: surface.surfaceNormal.z };
+      out.slopePitch = Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
+      out.slopeRoll = surface.right.y;
+      out.normalY = surface.surfaceNormal.y;
+      out.nx = surface.surfaceNormal.x;
+      out.nz = surface.surfaceNormal.z;
+      return out;
     }
-    const n = this.circuit.terrainNormalAt(x, z, 2.2);
+    const n = this.circuit.terrainNormalAt(x, z, 2.2, surface.sampleIndex);
     // Upward tilt along car forward axis: climbing uphill -> positive slopePitch
     const fwdClimb = -(fwdX * n.x + fwdZ * n.z);
     // Roll tilt along car right axis: ground tilted up on left -> positive roll
     const rightTilt = -(rightX * n.x + rightZ * n.z);
-    return {
-      slopePitch: Math.atan2(fwdClimb, Math.max(0.22, n.y)),
-      slopeRoll: Math.atan2(rightTilt, Math.max(0.22, n.y)),
-      normalY: n.y,
-      nx: n.x,
-      nz: n.z,
-    };
+    out.slopePitch = Math.atan2(fwdClimb, Math.max(0.22, n.y));
+    out.slopeRoll = Math.atan2(rightTilt, Math.max(0.22, n.y));
+    out.normalY = n.y;
+    out.nx = n.x;
+    out.nz = n.z;
+    return out;
   }
 
   public step(rawDt: number, input: InputState, racingActive: boolean, isDrafting = false): void {
     const dt = Math.min(0.05, Math.max(0.001, Number.isFinite(rawDt) ? rawDt : PHYSICS_CONSTANTS.fixedDt));
     const s = this.state;
-    // NaN / runaway safety guard so physics can never corrupt position or vanish
+    // NaN / Infinity safety guard so physics can never corrupt state or hang angle wraps
     if (
       !Number.isFinite(s.pos.x) ||
       !Number.isFinite(s.pos.y) ||
       !Number.isFinite(s.pos.z) ||
       !Number.isFinite(s.vel.x) ||
       !Number.isFinite(s.vel.y) ||
-      !Number.isFinite(s.vel.z)
+      !Number.isFinite(s.vel.z) ||
+      !Number.isFinite(s.yaw) ||
+      !Number.isFinite(s.pitch) ||
+      !Number.isFinite(s.roll) ||
+      !Number.isFinite(s.steerAngle) ||
+      !Number.isFinite(s.suspensionCompression) ||
+      !Number.isFinite(s.suspensionVel)
     ) {
       this.resetToTrack();
       return;
@@ -580,10 +591,8 @@ export class PlayerVehiclePhysics {
             s.vel.z = tz * clampedTan + surface.right.z * outNorm * 0.82;
             // Subtle glance deflection steers nose slightly away from the barrier wall so car never wedges
             const tanYaw = Math.atan2(-tx, -tz);
-            let dyaw = tanYaw - s.yaw;
-            while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-            while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-            s.yaw += dyaw * Math.min(0.24, intoWall * 0.012);
+            const dyaw = wrapAnglePi(tanYaw - s.yaw);
+            s.yaw = wrapAnglePi(s.yaw + dyaw * Math.min(0.24, intoWall * 0.012));
           }
           s.wallScrape = Math.min(1, intoWall / 12);
           if (intoWall > 6) {
@@ -775,58 +784,5 @@ export class PlayerVehiclePhysics {
     const dot = nFwdX * surface.tangent.x + nFwdZ * surface.tangent.z;
     const exploringMountains = this.offRoadRoam && Math.abs(surface.lateralOffset) > surface.halfWidth + 28;
     s.wrongWay = !exploringMountains && s.speedMs > 3.0 && dot < -0.35;
-  }
-}
-
-/**
- * Rapier3D physics adapter for deterministic rigid-body vehicle collision impulses.
- * Uses dynamic WASM bodies stepped in lockstep at 1/60s when initialized; falls back cleanly
- * to analytic elastic collision impulses if WASM cannot load.
- */
-export class RapierCollisionWorld {
-  private rapier: typeof import('@dimforge/rapier3d-compat') | null = null;
-  private world: import('@dimforge/rapier3d-compat').World | null = null;
-  private bodies = new Map<string, import('@dimforge/rapier3d-compat').RigidBody>();
-  public ready = false;
-
-  public async init(racerIds: string[]): Promise<void> {
-    try {
-      const RAPIER = await import('@dimforge/rapier3d-compat');
-      await RAPIER.init();
-      this.rapier = RAPIER;
-      this.world = new RAPIER.World({ x: 0, y: -PHYSICS_CONSTANTS.gravity, z: 0 });
-      for (const id of racerIds) {
-        const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(0, 0, 0);
-        const body = this.world.createRigidBody(bodyDesc);
-        const col = RAPIER.ColliderDesc.cuboid(1.18, 0.72, 2.38).setRestitution(0.45);
-        this.world.createCollider(col, body);
-        this.bodies.set(id, body);
-      }
-      this.ready = true;
-    } catch {
-      this.ready = false;
-    }
-  }
-
-  public syncAndStep(
-    entities: Array<{ id: string; x: number; y: number; z: number; yaw: number }>
-  ): void {
-    if (!this.world || !this.rapier) return;
-    for (const e of entities) {
-      const b = this.bodies.get(e.id);
-      if (!b) continue;
-      b.setNextKinematicTranslation({ x: e.x, y: e.y + 0.75, z: e.z });
-      const hy = e.yaw * 0.5;
-      b.setNextKinematicRotation({ x: 0, y: Math.sin(hy), z: 0, w: Math.cos(hy) });
-    }
-    this.world.step();
-  }
-
-  public dispose(): void {
-    if (this.world) {
-      this.world.free();
-      this.world = null;
-    }
-    this.bodies.clear();
   }
 }

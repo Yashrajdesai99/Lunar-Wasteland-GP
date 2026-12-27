@@ -10,10 +10,13 @@ export interface GlbWarCarOptions {
   defaultYaw?: number; // extra Y rotation (rad) on top of standard glTF +Z -> Lunar -Z conversion
   textures: ProceduralTexturePack;
   isPlayer?: boolean;
+  enableBoostLight?: boolean;
   bodyHex?: string;
   accentHex?: string;
   onProgress?: (pct: number) => void;
   fallbackSizeMb?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 interface CachedGlbPrototype {
@@ -28,10 +31,14 @@ interface CachedGlbPrototype {
 
 // ── Shared module-level caches (zero leaked geometries across swaps) ──
 const prototypeCache = new Map<string, CachedGlbPrototype>();
-const inFlightCache = new Map<
-  string,
-  { promise: Promise<CachedGlbPrototype>; listeners: Set<(pct: number) => void> }
->();
+interface InFlightEntry {
+  promise: Promise<CachedGlbPrototype>;
+  listeners: Set<(pct: number) => void>;
+  controller: AbortController;
+  refCount: number;
+}
+const inFlightCache = new Map<string, InFlightEntry>();
+let cacheEpoch = 0;
 const sharedLoader = new GLTFLoader();
 let meshoptReadyPromise: Promise<void> | null = null;
 
@@ -255,7 +262,7 @@ function createGlbBeamMaterial(colorHex: number, opacity: number): THREE.ShaderM
  * Gently adds dual-tone Fresnel lunar rimlight (Sapphire Earthshine + Warm Apollo Sun)
  * to opaque non-emissive, non-transmissive glTF PBR materials without altering livery textures.
  */
-function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial): void {
+function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial): boolean {
   const isPhys = mat instanceof THREE.MeshPhysicalMaterial;
   const hasTransmission = isPhys && (mat.transmission ?? 0) > 0.01;
   if (
@@ -266,7 +273,7 @@ function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysica
     mat.emissiveIntensity > 0.25 ||
     mat.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile
   ) {
-    return;
+    return false;
   }
   const prevKey = mat.customProgramCacheKey?.bind(mat);
   mat.customProgramCacheKey = () => `${prevKey ? prevKey() : ''}|glb_lunar_rim_v1`;
@@ -315,6 +322,7 @@ function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysica
         #include <opaque_fragment>`
       );
   };
+  return true;
 }
 
 function tunePrototypeMaterials(root: THREE.Group): void {
@@ -348,8 +356,9 @@ function tunePrototypeMaterials(root: THREE.Group): void {
           }
           // Preserve transmission / glass transparency untouched
         }
-        applySubtleLunarRim(rawMat);
-        rawMat.needsUpdate = true;
+        if (applySubtleLunarRim(rawMat)) {
+          rawMat.needsUpdate = true;
+        }
       }
     }
     mesh.castShadow = !hasGlassLike;
@@ -371,48 +380,169 @@ function buildPrototype(
   // Use precise=true so tilted Sketchfab child nodes do not inflate AABB corners!
   const rawBox = new THREE.Box3().setFromObject(rawScene, true);
   const rawSize = rawBox.getSize(new THREE.Vector3());
+  const rawCenter = rawBox.getCenter(new THREE.Vector3());
 
   const pivot = new THREE.Group();
   pivot.add(rawScene);
 
   // Align longest horizontal axis lengthwise along Z, then apply standard glTF +Z -> Lunar -Z flip + defaultYaw
-  let autoRotY = Math.PI + defaultYaw;
-  if (rawSize.x > rawSize.z) {
-    autoRotY += Math.PI / 2;
-  }
+  const swapXZ = rawSize.x > rawSize.z;
+  const autoRotY = Math.PI + defaultYaw + (swapXZ ? Math.PI / 2 : 0);
   pivot.rotation.y = autoRotY;
   pivot.updateMatrixWorld(true);
 
-  const rotBox = new THREE.Box3().setFromObject(pivot, true);
-  const rotSize = rotBox.getSize(new THREE.Vector3());
-  const horizLen = Math.max(0.01, rotSize.z);
-  const uniformScale = targetLength / horizLen;
-  pivot.scale.setScalar(uniformScale);
-  pivot.updateMatrixWorld(true);
+  // Exact O(1) rotated/scaled/translated bounds for axis-aligned defaultYaw; fall back to 1 extra scan only for oblique yaw
+  let finalSize: THREE.Vector3;
+  let finalCenter: THREE.Vector3;
+  let finalMinY: number;
+  let normBoxMinZ: number;
+  let normBoxMaxZ: number;
+  let normBoxMaxY: number;
+  if (Math.abs(defaultYaw) < 1e-6) {
+    const rotLenZ = swapXZ ? rawSize.x : rawSize.z;
+    const rotWidthX = swapXZ ? rawSize.z : rawSize.x;
+    const uniformScale = targetLength / Math.max(0.01, rotLenZ);
+    pivot.scale.setScalar(uniformScale);
 
-  const finalBox = new THREE.Box3().setFromObject(pivot, true);
-  const finalSize = finalBox.getSize(new THREE.Vector3());
-  const finalCenter = finalBox.getCenter(new THREE.Vector3());
+    const cosY = Math.cos(autoRotY);
+    const sinY = Math.sin(autoRotY);
+    const rcx = (rawCenter.x * cosY + rawCenter.z * sinY) * uniformScale;
+    const rcz = (-rawCenter.x * sinY + rawCenter.z * cosY) * uniformScale;
+    const rMinY = rawBox.min.y * uniformScale;
 
-  // Center X & Z, rest tire bottoms cleanly at y = 0.02 above roadbed
-  pivot.position.set(-finalCenter.x, -finalBox.min.y + 0.02, -finalCenter.z);
-  pivot.updateMatrixWorld(true);
+    pivot.position.set(-rcx, -rMinY + 0.02, -rcz);
+    pivot.updateMatrixWorld(true);
 
-  const normBox = new THREE.Box3().setFromObject(pivot, true);
+    finalSize = new THREE.Vector3(
+      rotWidthX * uniformScale,
+      rawSize.y * uniformScale,
+      rotLenZ * uniformScale
+    );
+    finalCenter = new THREE.Vector3(0, finalSize.y * 0.5 + 0.02, 0);
+    finalMinY = 0.02;
+    normBoxMaxY = finalSize.y + 0.02;
+    normBoxMinZ = -finalSize.z * 0.5;
+    normBoxMaxZ = finalSize.z * 0.5;
+  } else {
+    const rotBox = new THREE.Box3().setFromObject(pivot, true);
+    const rotSize = rotBox.getSize(new THREE.Vector3());
+    const uniformScale = targetLength / Math.max(0.01, rotSize.z);
+    pivot.scale.setScalar(uniformScale);
+    const rotCenter = rotBox.getCenter(new THREE.Vector3());
+    pivot.position.set(
+      -rotCenter.x * uniformScale,
+      -rotBox.min.y * uniformScale + 0.02,
+      -rotCenter.z * uniformScale
+    );
+    pivot.updateMatrixWorld(true);
+    finalSize = rotSize.multiplyScalar(uniformScale);
+    finalCenter = new THREE.Vector3(0, finalSize.y * 0.5 + 0.02, 0);
+    finalMinY = 0.02;
+    normBoxMaxY = finalSize.y + 0.02;
+    normBoxMinZ = -finalSize.z * 0.5;
+    normBoxMaxZ = finalSize.z * 0.5;
+  }
+  void finalCenter;
+
   const halfW = Math.max(0.75, finalSize.x * 0.5);
-  const height = Math.max(0.95, normBox.max.y);
-  const frontZ = normBox.min.z;
-  const rearZ = normBox.max.z;
+  const height = Math.max(0.95, normBoxMaxY);
+  const frontZ = normBoxMinZ;
+  const rearZ = normBoxMaxZ;
 
   const group = new THREE.Group();
   group.add(pivot);
   tunePrototypeMaterials(group);
 
   const rotDeg = Math.round(((autoRotY * 180) / Math.PI) % 360);
-  const rawInfo = `raw=[${rawSize.x.toFixed(2)},${rawSize.y.toFixed(2)},${rawSize.z.toFixed(2)}] norm=[${finalSize.x.toFixed(2)},${finalSize.y.toFixed(2)},${finalSize.z.toFixed(2)}] yaw=${rotDeg}deg minY=${normBox.min.y.toFixed(3)}`;
+  const rawInfo = `raw=[${rawSize.x.toFixed(2)},${rawSize.y.toFixed(2)},${rawSize.z.toFixed(2)}] norm=[${finalSize.x.toFixed(2)},${finalSize.y.toFixed(2)},${finalSize.z.toFixed(2)}] yaw=${rotDeg}deg minY=${finalMinY.toFixed(3)}`;
   console.info(`[glbCarAdapter] Loaded ${url} ${rawInfo}`);
 
   return { group, halfW, height, frontZ, rearZ, targetLength, rawInfo };
+}
+
+function disposePrototypeGroup(group: THREE.Group): void {
+  const disposedMats = new Set<THREE.Material>();
+  const disposedGeos = new Set<THREE.BufferGeometry>();
+  const disposedTex = new Set<THREE.Texture>();
+  const texKeys = [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'emissiveMap',
+    'aoMap',
+    'bumpMap',
+    'alphaMap',
+  ] as const;
+
+  group.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+      disposedGeos.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      if (!mat || disposedMats.has(mat)) continue;
+      disposedMats.add(mat);
+      const rec = mat as unknown as Record<string, unknown>;
+      for (const k of texKeys) {
+        const tex = rec[k];
+        if (tex instanceof THREE.Texture && !disposedTex.has(tex)) {
+          disposedTex.add(tex);
+          tex.dispose();
+        }
+      }
+      mat.dispose();
+    }
+  });
+}
+
+async function fetchArrayBufferWithProgress(
+  url: string,
+  fallbackTotal: number,
+  signal: AbortSignal,
+  onProgress: (pct: number) => void
+): Promise<ArrayBuffer> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} loading ${url}`);
+  }
+  const contentLen = Number(res.headers.get('content-length')) || 0;
+  const total = contentLen > 0 ? contentLen : fallbackTotal;
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    onProgress(99);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress(Math.min(99, Math.max(0, (loaded / total) * 100)));
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore already released lock
+    }
+  }
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
 }
 
 function getOrLoadPrototype(opts: GlbWarCarOptions): Promise<CachedGlbPrototype> {
@@ -422,53 +552,141 @@ function getOrLoadPrototype(opts: GlbWarCarOptions): Promise<CachedGlbPrototype>
     opts.onProgress?.(100);
     return Promise.resolve(cached);
   }
+  if (opts.signal?.aborted) {
+    return Promise.reject(new DOMException('3D vehicle load aborted.', 'AbortError'));
+  }
+
+  const wrapWithCallerSignal = (entry: InFlightEntry): Promise<CachedGlbPrototype> => {
+    const listener = opts.onProgress;
+    if (listener) entry.listeners.add(listener);
+    entry.refCount += 1;
+
+    const timeoutMs = opts.timeoutMs ?? 15000;
+    return new Promise<CachedGlbPrototype>((resolve, reject) => {
+      let settled = false;
+      let timerId = 0;
+      const cleanup = () => {
+        if (timerId) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+        if (listener) entry.listeners.delete(listener);
+        opts.signal?.removeEventListener('abort', onAbort);
+      };
+      const releaseWaiter = () => {
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        if (entry.refCount === 0 && inFlightCache.get(key) === entry) {
+          inFlightCache.delete(key);
+          entry.controller.abort();
+        }
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        releaseWaiter();
+        reject(new DOMException('3D vehicle load aborted.', 'AbortError'));
+      };
+      if (timeoutMs > 0) {
+        timerId = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          releaseWaiter();
+          reject(new Error('3D vehicle timed out; fell back to War Rig.'));
+        }, timeoutMs);
+      }
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (proto) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(proto);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  };
+
   const existing = inFlightCache.get(key);
   if (existing) {
-    if (opts.onProgress) existing.listeners.add(opts.onProgress);
-    return existing.promise;
+    return wrapWithCallerSignal(existing);
   }
 
   const listeners = new Set<(pct: number) => void>();
-  if (opts.onProgress) listeners.add(opts.onProgress);
+  const controller = new AbortController();
+  const epochAtStart = cacheEpoch;
   const fallbackTotal = Math.max(1, opts.fallbackSizeMb ?? 10) * 1048576;
 
-  const promise = ensureMeshoptReady().then(
-    () =>
-      new Promise<CachedGlbPrototype>((resolve, reject) => {
-        sharedLoader.load(
-          opts.url,
-          (gltf) => {
-            try {
-              const proto = buildPrototype(
-                gltf.scene,
-                opts.url,
-                opts.targetLength,
-                opts.defaultYaw ?? 0
-              );
-              prototypeCache.set(key, proto);
-              for (const cb of listeners) cb(100);
-              inFlightCache.delete(key);
-              resolve(proto);
-            } catch (err) {
-              inFlightCache.delete(key);
-              reject(err);
-            }
-          },
-          (evt) => {
-            const total = evt.lengthComputable && evt.total > 0 ? evt.total : fallbackTotal;
-            const pct = Math.min(99, Math.max(0, (evt.loaded / total) * 100));
-            for (const cb of listeners) cb(pct);
-          },
-          (err) => {
-            inFlightCache.delete(key);
-            reject(err instanceof Error ? err : new Error(String(err)));
-          }
-        );
-      })
-  );
+  const entry: InFlightEntry = {
+    listeners,
+    controller,
+    refCount: 0,
+    promise: Promise.resolve(null as unknown as CachedGlbPrototype),
+  };
+  entry.promise = (async () => {
+    try {
+      await ensureMeshoptReady();
+      if (controller.signal.aborted || epochAtStart !== cacheEpoch) {
+        throw new DOMException('3D vehicle load aborted.', 'AbortError');
+      }
+      const buffer = await fetchArrayBufferWithProgress(
+        opts.url,
+        fallbackTotal,
+        controller.signal,
+        (pct) => {
+          for (const cb of listeners) cb(pct);
+        }
+      );
+      if (controller.signal.aborted || epochAtStart !== cacheEpoch) {
+        throw new DOMException('3D vehicle load aborted.', 'AbortError');
+      }
+      const basePath = opts.url.slice(0, opts.url.lastIndexOf('/') + 1);
+      const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+        try {
+          sharedLoader.parse(
+            buffer,
+            basePath,
+            (parsed) => resolve(parsed),
+            (err) => reject(err instanceof Error ? err : new Error(String(err)))
+          );
+        } catch (syncErr) {
+          reject(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+        }
+      });
+      if (controller.signal.aborted || epochAtStart !== cacheEpoch) {
+        disposePrototypeGroup(gltf.scene);
+        throw new DOMException('3D vehicle load aborted.', 'AbortError');
+      }
+      const proto = buildPrototype(
+        gltf.scene,
+        opts.url,
+        opts.targetLength,
+        opts.defaultYaw ?? 0
+      );
+      if (epochAtStart !== cacheEpoch) {
+        disposePrototypeGroup(proto.group);
+        throw new DOMException('3D vehicle cache disposed.', 'AbortError');
+      }
+      prototypeCache.set(key, proto);
+      for (const cb of listeners) cb(100);
+      return proto;
+    } finally {
+      if (inFlightCache.get(key) === entry) {
+        inFlightCache.delete(key);
+      }
+      listeners.clear();
+    }
+  })();
 
-  inFlightCache.set(key, { promise, listeners });
-  return promise;
+  inFlightCache.set(key, entry);
+  return wrapWithCallerSignal(entry);
 }
 
 function buildWarCarRigFromPrototype(
@@ -652,7 +870,10 @@ function buildWarCarRigFromPrototype(
   flagMesh.visible = false;
   chassis.add(flagMesh);
 
-  const boostLight = opts.isPlayer ? new THREE.PointLight(0x3ba8ff, 0, 24, 1.55) : null;
+  const boostLight =
+    opts.isPlayer && opts.enableBoostLight !== false
+      ? new THREE.PointLight(0x3ba8ff, 0, 24, 1.55)
+      : null;
   if (boostLight) {
     boostLight.position.set(0, Math.max(0.65, height * 0.52), rearZ + 1.15);
     chassis.add(boostLight);
@@ -664,6 +885,26 @@ function buildWarCarRigFromPrototype(
   let exhaustHeat = 0;
   let boostPower = 0;
   let lastLodTier = -1;
+
+  const ownedMats: THREE.Material[] = [
+    csMat,
+    boostGlowMat,
+    sootRingMat,
+    ...plasmaMats,
+    ...heatHazeMats,
+    goodBeamMat,
+    dimBeamMat,
+  ];
+  for (const tf of thrusterFlames) {
+    if (tf.material instanceof THREE.Material && !ownedMats.includes(tf.material)) {
+      ownedMats.push(tf.material);
+    }
+  }
+  if (goodHeadlight.material instanceof THREE.Material) ownedMats.push(goodHeadlight.material);
+  for (const bl of brakeLights) {
+    if (bl.material instanceof THREE.Material) ownedMats.push(bl.material);
+  }
+  if (flagMesh.material instanceof THREE.Material) ownedMats.push(flagMesh.material);
 
   return {
     root,
@@ -682,6 +923,16 @@ function buildWarCarRigFromPrototype(
     looseArmor: [],
     contactShadow,
     boostLight,
+    dispose() {
+      const seen = new Set<THREE.Material>();
+      for (const m of ownedMats) {
+        if (!seen.has(m)) {
+          seen.add(m);
+          m.dispose();
+        }
+      }
+      boostLight?.dispose();
+    },
     applyLod(distToCamera: number) {
       // Disable shadow-casting on tiny sub-0.25m interior/caliper/trim meshes beyond 75m
       const tier = distToCamera < 75 ? 0 : 1;
@@ -816,44 +1067,14 @@ export async function loadGlbWarCar(opts: GlbWarCarOptions): Promise<WarCarRig> 
  * Disposes all cached GLB prototypes, geometries, materials, and embedded textures on engine shutdown.
  */
 export function disposeGlbCarCache(): void {
-  const disposedMats = new Set<THREE.Material>();
-  const disposedGeos = new Set<THREE.BufferGeometry>();
-  const disposedTex = new Set<THREE.Texture>();
-  const texKeys = [
-    'map',
-    'normalMap',
-    'roughnessMap',
-    'metalnessMap',
-    'emissiveMap',
-    'aoMap',
-    'bumpMap',
-    'alphaMap',
-  ] as const;
-
+  cacheEpoch += 1;
+  for (const entry of inFlightCache.values()) {
+    entry.controller.abort();
+    entry.listeners.clear();
+  }
+  inFlightCache.clear();
   for (const proto of prototypeCache.values()) {
-    proto.group.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
-        disposedGeos.add(mesh.geometry);
-        mesh.geometry.dispose();
-      }
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      for (const mat of mats) {
-        if (!mat || disposedMats.has(mat)) continue;
-        disposedMats.add(mat);
-        const rec = mat as unknown as Record<string, unknown>;
-        for (const k of texKeys) {
-          const tex = rec[k];
-          if (tex instanceof THREE.Texture && !disposedTex.has(tex)) {
-            disposedTex.add(tex);
-            tex.dispose();
-          }
-        }
-        mat.dispose();
-      }
-    });
+    disposePrototypeGroup(proto.group);
   }
   prototypeCache.clear();
-  inFlightCache.clear();
 }

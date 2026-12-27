@@ -343,11 +343,6 @@ export default defineConfig(() => {
                 priority: 30,
               },
               {
-                name: 'rapier',
-                test: /[\\/]node_modules[\\/]@dimforge[\\/]rapier3d-compat[\\/]/,
-                priority: 25,
-              },
-              {
                 name: 'react',
                 test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
                 priority: 20,

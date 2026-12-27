@@ -128,6 +128,38 @@ function evalCurlNoise3D(x: number, y: number, z: number, t: number): void {
   _curlZ = dPsiY_dx - dPsiX_dy;
 }
 
+function applyRingUpdateRange(
+  attr: THREE.BufferAttribute,
+  startSlot: number,
+  count: number,
+  capacity: number,
+  itemSize: number
+): void {
+  attr.clearUpdateRanges();
+  if (count <= 0) return;
+  if (count >= capacity) {
+    attr.addUpdateRange(0, capacity * itemSize);
+  } else if (startSlot + count <= capacity) {
+    attr.addUpdateRange(startSlot * itemSize, count * itemSize);
+  } else {
+    const first = capacity - startSlot;
+    attr.addUpdateRange(startSlot * itemSize, first * itemSize);
+    attr.addUpdateRange(0, (count - first) * itemSize);
+  }
+  attr.needsUpdate = true;
+}
+
+function applySpanUpdateRange(
+  attr: THREE.BufferAttribute,
+  minSlot: number,
+  maxSlot: number,
+  itemSize: number
+): void {
+  attr.clearUpdateRanges();
+  attr.addUpdateRange(minSlot * itemSize, (maxSlot - minSlot + 1) * itemSize);
+  attr.needsUpdate = true;
+}
+
 /**
  * High-craft zero-GC pooled particle system:
  * - Analytic 3D curl-noise advected billowing dust & smoke plumes with aerodynamic wake
@@ -152,6 +184,8 @@ export class WastelandParticlePool {
   private readonly dustMat: THREE.ShaderMaterial;
   public readonly dustPoints: THREE.Points;
   private dustCursor = 0;
+  private dustEmitStart = 0;
+  private dustEmitCount = 0;
   private dustTintRgb: [number, number, number] = [0.96, 0.91, 0.81];
   private densityScale = 1.0;
   private elapsed = 0;
@@ -241,14 +275,14 @@ export class WastelandParticlePool {
     }
 
     this.dustGeo = new THREE.BufferGeometry();
-    this.dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3));
-    this.dustGeo.setAttribute('aColor', new THREE.BufferAttribute(this.dustColors, 3));
-    this.dustGeo.setAttribute('aSize', new THREE.BufferAttribute(this.dustSizes, 1));
-    this.dustGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.dustAlphas, 1));
-    this.dustGeo.setAttribute('aRot', new THREE.BufferAttribute(this.dustRots, 1));
-    this.dustGeo.setAttribute('aSmoke', new THREE.BufferAttribute(this.dustSmokeFlags, 1));
-    this.dustGeo.setAttribute('aAge', new THREE.BufferAttribute(this.dustAges, 1));
-    this.dustGeo.setAttribute('aHeat', new THREE.BufferAttribute(this.dustHeats, 1));
+    this.dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aColor', new THREE.BufferAttribute(this.dustColors, 3).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aSize', new THREE.BufferAttribute(this.dustSizes, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aAlpha', new THREE.BufferAttribute(this.dustAlphas, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aRot', new THREE.BufferAttribute(this.dustRots, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aSmoke', new THREE.BufferAttribute(this.dustSmokeFlags, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aAge', new THREE.BufferAttribute(this.dustAges, 1).setUsage(THREE.DynamicDrawUsage));
+    this.dustGeo.setAttribute('aHeat', new THREE.BufferAttribute(this.dustHeats, 1).setUsage(THREE.DynamicDrawUsage));
 
     this.dustMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -451,8 +485,8 @@ export class WastelandParticlePool {
       this.sparkPositions[i * 6 + 4] = -9999;
     }
     this.sparkGeo = new THREE.BufferGeometry();
-    this.sparkGeo.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3));
-    this.sparkGeo.setAttribute('color', new THREE.BufferAttribute(this.sparkColors, 3));
+    this.sparkGeo.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.sparkGeo.setAttribute('color', new THREE.BufferAttribute(this.sparkColors, 3).setUsage(THREE.DynamicDrawUsage));
     this.sparkGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1);
     this.sparkGeo.setDrawRange(0, 0);
     this.sparkMat = new THREE.LineBasicMaterial({
@@ -752,6 +786,7 @@ export class WastelandParticlePool {
       flatShading: true,
     });
     this.debrisMesh = new THREE.InstancedMesh(this.debrisGeo, this.debrisMat, this.maxDebris);
+    this.debrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.debrisMesh.castShadow = false;
     this.debrisMesh.receiveShadow = false;
     this.debrisMesh.frustumCulled = true;
@@ -858,6 +893,7 @@ export class WastelandParticlePool {
     isSmoke = false,
     kind: DustKind = isSmoke ? 'hoodSmoke' : 'wheel'
   ): void {
+    if (this.densityScale <= 0.01) return;
     const slot = this.dustSlots[this.dustCursor];
     const idx = this.dustCursor;
     this.dustCursor = (this.dustCursor + 1) % this.maxDust;
@@ -955,9 +991,16 @@ export class WastelandParticlePool {
     this.dustSmokeFlags[idx] = slot.isDarkSmoke;
     this.dustAges[idx] = 0.0;
     this.dustHeats[idx] = slot.heatInit;
+    if (this.dustEmitCount === 0) {
+      this.dustEmitStart = idx;
+      this.dustEmitCount = 1;
+    } else if (this.dustEmitCount < this.maxDust) {
+      this.dustEmitCount++;
+    }
   }
 
   public emitLandingExplosion(x: number, y: number, z: number, count = 34, impactStrength = 1.0): void {
+    if (this.densityScale <= 0.01) return;
     const scale = Math.max(0.6, Math.min(1.75, impactStrength));
     const sw = this.shockwaves[this.shockwaveCursor];
     const swIdx = this.shockwaveCursor;
@@ -1030,6 +1073,7 @@ export class WastelandParticlePool {
     count = 8,
     groundY = y - 0.55
   ): void {
+    if (this.densityScale <= 0.01) return;
     const n = Math.min(count, this.maxDebris);
     for (let i = 0; i < n; i++) {
       const s = this.debrisSlots[this.debrisCursor];
@@ -1066,6 +1110,7 @@ export class WastelandParticlePool {
     dirZ = 0,
     groundY = y - 0.8
   ): void {
+    if (this.densityScale <= 0.01) return;
     for (let i = 0; i < count; i++) {
       const slot = this.sparkSlots[this.sparkCursor];
       this.sparkCursor = (this.sparkCursor + 1) % this.maxSparks;
@@ -1091,6 +1136,17 @@ export class WastelandParticlePool {
 
   public update(dt: number, camera?: THREE.Camera): void {
     this.elapsed += dt;
+    if (this.densityScale <= 0.01) {
+      this.dustPoints.visible = false;
+      this.sparkLines.visible = false;
+      this.ambientPoints.visible = false;
+      this.debrisMesh.visible = false;
+      for (let i = 0; i < this.maxShockwaves; i++) {
+        this.innerWaveMeshes[i].visible = false;
+        this.outerWaveMeshes[i].visible = false;
+      }
+      return;
+    }
     this.ambientMat.uniforms.uTime.value = this.elapsed;
 
     let activeFrustum: THREE.Frustum | null = this.externalFrustum;
@@ -1106,13 +1162,15 @@ export class WastelandParticlePool {
     const wakeDamp = Math.exp(-2.6 * dt);
     let activeDustCount = 0;
     let maxActiveDustIdx = -1;
-    let anyDustDirty = false;
+    let dustDirtyMin = this.maxDust;
+    let dustDirtyMax = -1;
     for (let i = 0; i < this.maxDust; i++) {
       const s = this.dustSlots[i];
       if (!s.active) {
         if (this.dustAlphas[i] !== 0) {
           this.dustAlphas[i] = 0;
-          anyDustDirty = true;
+          if (i < dustDirtyMin) dustDirtyMin = i;
+          if (i > dustDirtyMax) dustDirtyMax = i;
         }
         continue;
       }
@@ -1122,7 +1180,8 @@ export class WastelandParticlePool {
         this.dustPositions[i * 3 + 1] = -9999;
         this.dustAlphas[i] = 0;
         this.dustHeats[i] = 0;
-        anyDustDirty = true;
+        if (i < dustDirtyMin) dustDirtyMin = i;
+        if (i > dustDirtyMax) dustDirtyMax = i;
         continue;
       }
 
@@ -1154,54 +1213,81 @@ export class WastelandParticlePool {
         s.x += (s.vx + s.wx) * dt;
         s.y += (s.vy + s.wy) * dt;
         s.z += (s.vz + s.wz) * dt;
-        this.dustAlphas[i] = 0;
-        anyDustDirty = true;
+        if (this.dustAlphas[i] !== 0) {
+          this.dustAlphas[i] = 0;
+          if (i < dustDirtyMin) dustDirtyMin = i;
+          if (i > dustDirtyMax) dustDirtyMax = i;
+        }
         continue;
       }
-
-      // Divergence-free analytic 3D curl-noise vortex advection (zero GC)
-      evalCurlNoise3D(s.x + s.swirlPhase * 4.0, s.y, s.z - s.swirlPhase * 3.0, this.elapsed);
-      const swirlEnv = Math.min(1, t * 2.1) * (1 - t * 0.28) * s.swirlAmp * 0.62;
-      s.x += (s.vx + s.wx + _curlX * swirlEnv) * dt;
-      s.y += (s.vy + s.wy + _curlY * swirlEnv * 0.55) * dt;
-      s.z += (s.vz + s.wz + _curlZ * swirlEnv) * dt;
-      s.rot += s.rotSpeed * dt;
 
       const fInRaw = Math.min(1, t / 0.12);
       const fadeIn = fInRaw * fInRaw * (3 - 2 * fInRaw);
       const fadeOut = Math.pow(1 - t, 1.38);
+      const nextAlpha = s.baseAlpha * fadeIn * fadeOut;
+
+      // Skip analytic 3D curl-noise evaluation when swirl is zero or particle is imperceptible
+      if (s.swirlAmp > 0.001 && s.baseAlpha >= 0.01 && (t <= 0.15 || nextAlpha > 0.004)) {
+        evalCurlNoise3D(s.x + s.swirlPhase * 4.0, s.y, s.z - s.swirlPhase * 3.0, this.elapsed);
+        const swirlEnv = Math.min(1, t * 2.1) * (1 - t * 0.28) * s.swirlAmp * 0.62;
+        s.x += (s.vx + s.wx + _curlX * swirlEnv) * dt;
+        s.y += (s.vy + s.wy + _curlY * swirlEnv * 0.55) * dt;
+        s.z += (s.vz + s.wz + _curlZ * swirlEnv) * dt;
+      } else {
+        s.x += (s.vx + s.wx) * dt;
+        s.y += (s.vy + s.wy) * dt;
+        s.z += (s.vz + s.wz) * dt;
+      }
+      s.rot += s.rotSpeed * dt;
 
       this.dustPositions[i * 3] = s.x;
       this.dustPositions[i * 3 + 1] = s.y;
       this.dustPositions[i * 3 + 2] = s.z;
       this.dustSizes[i] = s.baseSize + s.grow * Math.pow(t, 0.54);
-      this.dustAlphas[i] = s.baseAlpha * fadeIn * fadeOut;
+      this.dustAlphas[i] = nextAlpha;
       this.dustRots[i] = s.rot;
       this.dustAges[i] = t;
       this.dustHeats[i] = s.heatInit > 0 ? s.heatInit * Math.exp(-s.heatDecay * s.age) : 0;
       activeDustCount++;
       maxActiveDustIdx = i;
-      anyDustDirty = true;
+      if (i < dustDirtyMin) dustDirtyMin = i;
+      if (i > dustDirtyMax) dustDirtyMax = i;
     }
 
     this.dustPoints.visible = activeDustCount > 0;
     this.dustGeo.setDrawRange(0, maxActiveDustIdx + 1);
-    if (anyDustDirty) {
-      (this.dustGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aRot as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aSmoke as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aAge as THREE.BufferAttribute).needsUpdate = true;
-      (this.dustGeo.attributes.aHeat as THREE.BufferAttribute).needsUpdate = true;
+    if (this.dustEmitCount > 0) {
+      applyRingUpdateRange(
+        this.dustGeo.attributes.aColor as THREE.BufferAttribute,
+        this.dustEmitStart,
+        this.dustEmitCount,
+        this.maxDust,
+        3
+      );
+      applyRingUpdateRange(
+        this.dustGeo.attributes.aSmoke as THREE.BufferAttribute,
+        this.dustEmitStart,
+        this.dustEmitCount,
+        this.maxDust,
+        1
+      );
+      this.dustEmitCount = 0;
+    }
+    if (dustDirtyMax >= dustDirtyMin) {
+      applySpanUpdateRange(this.dustGeo.attributes.position as THREE.BufferAttribute, dustDirtyMin, dustDirtyMax, 3);
+      applySpanUpdateRange(this.dustGeo.attributes.aSize as THREE.BufferAttribute, dustDirtyMin, dustDirtyMax, 1);
+      applySpanUpdateRange(this.dustGeo.attributes.aAlpha as THREE.BufferAttribute, dustDirtyMin, dustDirtyMax, 1);
+      applySpanUpdateRange(this.dustGeo.attributes.aRot as THREE.BufferAttribute, dustDirtyMin, dustDirtyMax, 1);
+      applySpanUpdateRange(this.dustGeo.attributes.aAge as THREE.BufferAttribute, dustDirtyMin, dustDirtyMax, 1);
+      applySpanUpdateRange(this.dustGeo.attributes.aHeat as THREE.BufferAttribute, dustDirtyMin, dustDirtyMax, 1);
     }
 
     // HDR blackbody-cooled velocity-stretched sparks with dynamic tight bounding sphere & drawRange
     let maxActiveSparkIdx = -1;
     let sMinX = 1e9, sMinY = 1e9, sMinZ = 1e9;
     let sMaxX = -1e9, sMaxY = -1e9, sMaxZ = -1e9;
-    let anySparkDirty = false;
+    let sparkDirtyMin = this.maxSparks;
+    let sparkDirtyMax = -1;
     for (let i = 0; i < this.maxSparks; i++) {
       const s = this.sparkSlots[i];
       if (!s.active) continue;
@@ -1210,7 +1296,8 @@ export class WastelandParticlePool {
         s.active = false;
         this.sparkPositions[i * 6 + 1] = -9999;
         this.sparkPositions[i * 6 + 4] = -9999;
-        anySparkDirty = true;
+        if (i < sparkDirtyMin) sparkDirtyMin = i;
+        if (i > sparkDirtyMax) sparkDirtyMax = i;
         continue;
       }
       s.vy -= 12.6 * dt;
@@ -1265,7 +1352,8 @@ export class WastelandParticlePool {
       this.sparkColors[base + 5] = (0.015 + 0.18 * whitePhase) * tk;
 
       maxActiveSparkIdx = i;
-      anySparkDirty = true;
+      if (i < sparkDirtyMin) sparkDirtyMin = i;
+      if (i > sparkDirtyMax) sparkDirtyMax = i;
     }
 
     if (maxActiveSparkIdx >= 0) {
@@ -1281,9 +1369,9 @@ export class WastelandParticlePool {
       this.sparkLines.visible = false;
       this.sparkGeo.setDrawRange(0, 0);
     }
-    if (anySparkDirty) {
-      (this.sparkGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-      (this.sparkGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    if (sparkDirtyMax >= sparkDirtyMin) {
+      applySpanUpdateRange(this.sparkGeo.attributes.position as THREE.BufferAttribute, sparkDirtyMin, sparkDirtyMax, 6);
+      applySpanUpdateRange(this.sparkGeo.attributes.color as THREE.BufferAttribute, sparkDirtyMin, sparkDirtyMax, 6);
     }
 
     // Dual concentric ground-hugging crater-blast shockwave rings with frustum & distance culling
@@ -1352,7 +1440,8 @@ export class WastelandParticlePool {
 
     // Update zero-GC tumbling basalt rock-chip debris InstancedMesh pool
     let maxActiveDebrisIdx = -1;
-    let anyDebrisDirty = false;
+    let debrisDirtyMin = this.maxDebris;
+    let debrisDirtyMax = -1;
     let dMinX = 1e9, dMinY = 1e9, dMinZ = 1e9;
     let dMaxX = -1e9, dMaxY = -1e9, dMaxZ = -1e9;
     for (let i = 0; i < this.maxDebris; i++) {
@@ -1365,7 +1454,8 @@ export class WastelandParticlePool {
         this.debrisDummy.scale.setScalar(0);
         this.debrisDummy.updateMatrix();
         this.debrisMesh.setMatrixAt(i, this.debrisDummy.matrix);
-        anyDebrisDirty = true;
+        if (i < debrisDirtyMin) debrisDirtyMin = i;
+        if (i > debrisDirtyMax) debrisDirtyMax = i;
         continue;
       }
       d.vy -= 13.8 * dt;
@@ -1399,7 +1489,8 @@ export class WastelandParticlePool {
       if (d.y > dMaxY) dMaxY = d.y;
       if (d.z > dMaxZ) dMaxZ = d.z;
       maxActiveDebrisIdx = i;
-      anyDebrisDirty = true;
+      if (i < debrisDirtyMin) debrisDirtyMin = i;
+      if (i > debrisDirtyMax) debrisDirtyMax = i;
     }
     if (maxActiveDebrisIdx >= 0) {
       this.debrisMesh.visible = true;
@@ -1414,8 +1505,8 @@ export class WastelandParticlePool {
       this.debrisMesh.visible = false;
       this.debrisMesh.count = 0;
     }
-    if (anyDebrisDirty) {
-      this.debrisMesh.instanceMatrix.needsUpdate = true;
+    if (debrisDirtyMax >= debrisDirtyMin) {
+      applySpanUpdateRange(this.debrisMesh.instanceMatrix, debrisDirtyMin, debrisDirtyMax, 16);
     }
   }
 
@@ -1455,10 +1546,11 @@ export class WastelandParticlePool {
     const enabled = clamped > 0.01;
     this.dustMat.uniforms.uDensity.value = Math.min(1.25, clamped);
     this.ambientMat.uniforms.uDensity.value = Math.min(1.25, clamped);
-    this.dustPoints.visible = enabled;
     this.ambientPoints.visible = enabled;
-    this.sparkLines.visible = enabled;
     if (!enabled) {
+      this.dustPoints.visible = false;
+      this.sparkLines.visible = false;
+      this.debrisMesh.visible = false;
       for (let i = 0; i < this.maxShockwaves; i++) {
         this.innerWaveMeshes[i].visible = false;
         this.outerWaveMeshes[i].visible = false;
@@ -1493,6 +1585,8 @@ export class WastelandParticlePool {
       this.debrisDummy.updateMatrix();
       this.debrisMesh.setMatrixAt(i, this.debrisDummy.matrix);
     }
+    this.dustEmitCount = 0;
+    this.debrisMesh.instanceMatrix.clearUpdateRanges();
     this.debrisMesh.instanceMatrix.needsUpdate = true;
     this.debrisMesh.visible = false;
     this.debrisMesh.count = 0;
@@ -1500,10 +1594,18 @@ export class WastelandParticlePool {
     this.dustGeo.setDrawRange(0, 0);
     this.sparkLines.visible = false;
     this.sparkGeo.setDrawRange(0, 0);
-    (this.dustGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (this.dustGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
-    (this.dustGeo.attributes.aHeat as THREE.BufferAttribute).needsUpdate = true;
-    (this.sparkGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    const dPosAttr = this.dustGeo.attributes.position as THREE.BufferAttribute;
+    const dAlphaAttr = this.dustGeo.attributes.aAlpha as THREE.BufferAttribute;
+    const dHeatAttr = this.dustGeo.attributes.aHeat as THREE.BufferAttribute;
+    const sPosAttr = this.sparkGeo.attributes.position as THREE.BufferAttribute;
+    dPosAttr.clearUpdateRanges();
+    dAlphaAttr.clearUpdateRanges();
+    dHeatAttr.clearUpdateRanges();
+    sPosAttr.clearUpdateRanges();
+    dPosAttr.needsUpdate = true;
+    dAlphaAttr.needsUpdate = true;
+    dHeatAttr.needsUpdate = true;
+    sPosAttr.needsUpdate = true;
   }
 
   public dispose(): void {
@@ -1556,7 +1658,9 @@ export class TireTrackPool {
     this.birthData.fill(-999);
 
     this.birthAttr = new THREE.InstancedBufferAttribute(this.birthData, 1);
+    this.birthAttr.setUsage(THREE.DynamicDrawUsage);
     this.heatAttr = new THREE.InstancedBufferAttribute(this.heatData, 1);
+    this.heatAttr.setUsage(THREE.DynamicDrawUsage);
     geo.setAttribute('aBirth', this.birthAttr);
     geo.setAttribute('aHeat', this.heatAttr);
 
@@ -1643,6 +1747,7 @@ export class TireTrackPool {
     });
 
     this.mesh = new THREE.InstancedMesh(geo, this.mat, this.maxMarks);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 2;
     this.mesh.count = 0;
@@ -1690,6 +1795,7 @@ export class TireTrackPool {
 
     this.dummy.rotation.order = 'YXZ';
     const heat = drifting ? 1.0 : offTrack ? 0.16 : 0.0;
+    const startSlot = this.cursor;
 
     for (let i = 0; i < TireTrackPool.WHEEL_OFFSETS.length; i++) {
       const [sideX, axleZ, widthScale] = TireTrackPool.WHEEL_OFFSETS[i];
@@ -1707,9 +1813,9 @@ export class TireTrackPool {
       if (this.activeCount < this.maxMarks) this.activeCount++;
     }
     this.mesh.count = this.activeCount;
-    this.mesh.instanceMatrix.needsUpdate = true;
-    this.birthAttr.needsUpdate = true;
-    this.heatAttr.needsUpdate = true;
+    applyRingUpdateRange(this.mesh.instanceMatrix, startSlot, TireTrackPool.WHEEL_OFFSETS.length, this.maxMarks, 16);
+    applyRingUpdateRange(this.birthAttr, startSlot, TireTrackPool.WHEEL_OFFSETS.length, this.maxMarks, 1);
+    applyRingUpdateRange(this.heatAttr, startSlot, TireTrackPool.WHEEL_OFFSETS.length, this.maxMarks, 1);
   }
 
   public clear(): void {
@@ -1720,6 +1826,9 @@ export class TireTrackPool {
       this.birthData[i] = -999;
       this.heatData[i] = 0;
     }
+    this.mesh.instanceMatrix.clearUpdateRanges();
+    this.birthAttr.clearUpdateRanges();
+    this.heatAttr.clearUpdateRanges();
     this.mesh.instanceMatrix.needsUpdate = true;
     this.birthAttr.needsUpdate = true;
     this.heatAttr.needsUpdate = true;

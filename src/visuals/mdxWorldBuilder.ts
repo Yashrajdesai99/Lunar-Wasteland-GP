@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { CraterCircuit } from '../track/circuit';
 import { createMdxTextures } from './mdxTextures';
 import type { ProceduralTexturePack } from './textures';
-import type { BoostZone, SolidCollisionResult, WorldCollider, WorldHandles, WorldLandmarkPin } from './worldBuilder';
+import type { BoostZone, BuildWorldOptions, SolidCollisionResult, WorldCollider, WorldHandles, WorldLandmarkPin } from './worldBuilder';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -188,20 +188,23 @@ export function buildMdxWorld(
   scene: THREE.Scene,
   circuit: CraterCircuit,
   _sharedTextures: ProceduralTexturePack,
-  isLight: boolean
+  isLight: boolean,
+  options?: BuildWorldOptions
 ): WorldHandles {
   const disposables: Array<{ dispose: () => void }> = [];
   const worldRoot = new THREE.Group();
   worldRoot.name = 'mdx_desert_canyon_world';
-  scene.add(worldRoot);
+  if (options?.attachToScene !== false) {
+    scene.add(worldRoot);
+  }
 
   const track = <T extends { dispose: () => void }>(item: T): T => {
     disposables.push(item);
     return item;
   };
 
+  // Cached across map switches (disposed on engine shutdown via disposeCachedMdxTextures)
   const mdxTex = createMdxTextures(isLight ? 2 : 6, isLight);
-  disposables.push(mdxTex);
 
   const crossing = circuit.config.streamCrossing ?? {
     x: 0,
@@ -228,8 +231,16 @@ export function buildMdxWorld(
   };
 
   // Warm golden dusty horizon fog so every receding cliff layer melts into heat & dust!
-  scene.background = new THREE.Color(0xdca06a);
-  scene.fog = new THREE.FogExp2(circuit.config.fogHex ?? 0xd89b65, circuit.config.fogDensity ?? 0.00108);
+  // Only mutate scene background/fog immediately when attaching; staged swaps apply at commit time.
+  const worldBgHex = 0xdca06a;
+  const worldFog = {
+    hex: circuit.config.fogHex ?? 0xd89b65,
+    density: circuit.config.fogDensity ?? 0.00108,
+  };
+  if (options?.attachToScene !== false) {
+    scene.background = new THREE.Color(worldBgHex);
+    scene.fog = new THREE.FogExp2(worldFog.hex, worldFog.density);
+  }
 
   // ── Solid World Collider Spatial Grid (matches WorldHandles contract!) ──
   const colliders: WorldCollider[] = [];
@@ -385,76 +396,79 @@ export function buildMdxWorld(
   worldRoot.add(skyMesh);
 
   // ── 2. Sculpted Canyon Floor & Worn Dirt Racing Path (darker smooth racing line + wet stream banks + caustics!) ──
-  const floorCross = isLight ? 14 : 20;
-  const floorEdgeExtra = 26;
-  const floorVerts = new Float32Array(n * floorCross * 3);
-  const floorNorms = new Float32Array(n * floorCross * 3);
-  const floorUvs = new Float32Array(n * floorCross * 2);
-  const floorIndices: number[] = [];
-
-  for (let i = 0; i < n; i++) {
-    const smp = circuit.samples[i];
-    const totalHalf = smp.halfWidth + floorEdgeExtra;
-    const vCoord = smp.s / 24.0;
-    for (let j = 0; j < floorCross; j++) {
-      const f = j / (floorCross - 1); // 0..1 left -> right across valley floor
-      const lat = (f * 2 - 1) * totalHalf;
-      const absLat = Math.abs(lat);
-      const wx = smp.position.x + smp.right.x * lat;
-      const wz = smp.position.z + smp.right.z * lat;
-
-      // Exact physics surface elevation on the road, gently ramping into dusty canyon apron outside!
-      let wy = smp.position.y + Math.sin(smp.bankAngle) * Math.max(-smp.halfWidth, Math.min(smp.halfWidth, lat));
-      if (smp.isGap) {
-        wy -= smp.gapDepth;
-      }
-      if (absLat > smp.halfWidth) {
-        const over = absLat - smp.halfWidth;
-        // Slight raised dry dusty sand apron & natural floor ripple leading straight under cliff bases
-        const micro = fbm2(wx * 0.08, wz * 0.08) * Math.min(1.4, over * 0.14);
-        const rise = smp.section === 'bone_pass' ? Math.pow(over, 1.25) * 0.42 : over * 0.14 + Math.max(0, over - 7) * 0.25;
-        wy += rise + micro;
-      }
-      // Subtle micro-bed depression inside stream channel near banks for natural organic puddle contour
-      const sdx = (wx - crossing.x) / crossing.halfWidth;
-      const sdz = (wz - crossing.z) / crossing.halfLength;
-      if (Math.abs(sdx) < 1.15 && Math.abs(sdz) < 1.15) {
-        const edgeNoise = fbm2(wx * 0.09 + 1.4, wz * 0.09 - 2.3) * 0.11;
-        const bankMask = Math.max(0, 1 - sdz * sdz) * Math.max(0, 1 - Math.pow(Math.max(0, Math.abs(sdx) - 0.5) / 0.65, 2));
-        wy += edgeNoise * bankMask;
-      }
-
-      const vi = (i * floorCross + j) * 3;
-      floorVerts[vi] = wx;
-      floorVerts[vi + 1] = wy;
-      floorVerts[vi + 2] = wz;
-
-      floorNorms[vi] = smp.up.x;
-      floorNorms[vi + 1] = smp.up.y;
-      floorNorms[vi + 2] = smp.up.z;
-
-      const uCoord = Math.max(0, Math.min(1, lat / (smp.halfWidth * 2.0) + 0.5));
-      const ui = (i * floorCross + j) * 2;
-      floorUvs[ui] = uCoord;
-      floorUvs[ui + 1] = vCoord;
-    }
-  }
-  for (let i = 0; i < n; i++) {
-    const nextI = (i + 1) % n;
-    for (let j = 0; j < floorCross - 1; j++) {
-      const a = i * floorCross + j;
-      const b = nextI * floorCross + j;
-      const c = nextI * floorCross + (j + 1);
-      const d = i * floorCross + (j + 1);
-      floorIndices.push(a, d, b, b, d, c);
-    }
-  }
+  const preFloor = options?.precomputedMdxFloor;
   const floorGeo = track(new THREE.BufferGeometry());
-  floorGeo.setAttribute('position', new THREE.BufferAttribute(floorVerts, 3));
-  floorGeo.setAttribute('normal', new THREE.BufferAttribute(floorNorms, 3));
-  floorGeo.setAttribute('uv', new THREE.BufferAttribute(floorUvs, 2));
-  floorGeo.setIndex(floorIndices);
-  floorGeo.computeVertexNormals();
+  if (preFloor) {
+    floorGeo.setAttribute('position', new THREE.BufferAttribute(preFloor.positions, 3));
+    floorGeo.setAttribute('normal', new THREE.BufferAttribute(preFloor.normals, 3));
+    floorGeo.setAttribute('uv', new THREE.BufferAttribute(preFloor.uvs, 2));
+    floorGeo.setIndex(new THREE.BufferAttribute(preFloor.indices, 1));
+    floorGeo.computeBoundingBox();
+    floorGeo.computeBoundingSphere();
+  } else {
+    const floorCross = isLight ? 14 : 20;
+    const floorEdgeExtra = 26;
+    const floorVerts = new Float32Array(n * floorCross * 3);
+    const floorNorms = new Float32Array(n * floorCross * 3);
+    const floorUvs = new Float32Array(n * floorCross * 2);
+    const floorIndices: number[] = [];
+
+    for (let i = 0; i < n; i++) {
+      const smp = circuit.samples[i];
+      const totalHalf = smp.halfWidth + floorEdgeExtra;
+      const vCoord = smp.s / 24.0;
+      for (let j = 0; j < floorCross; j++) {
+        const f = j / (floorCross - 1);
+        const lat = (f * 2 - 1) * totalHalf;
+        const absLat = Math.abs(lat);
+        const wx = smp.position.x + smp.right.x * lat;
+        const wz = smp.position.z + smp.right.z * lat;
+
+        let wy = smp.position.y + Math.sin(smp.bankAngle) * Math.max(-smp.halfWidth, Math.min(smp.halfWidth, lat));
+        if (smp.isGap) wy -= smp.gapDepth;
+        if (absLat > smp.halfWidth) {
+          const over = absLat - smp.halfWidth;
+          const micro = fbm2(wx * 0.08, wz * 0.08) * Math.min(1.4, over * 0.14);
+          const rise = smp.section === 'bone_pass' ? Math.pow(over, 1.25) * 0.42 : over * 0.14 + Math.max(0, over - 7) * 0.25;
+          wy += rise + micro;
+        }
+        const sdx = (wx - crossing.x) / crossing.halfWidth;
+        const sdz = (wz - crossing.z) / crossing.halfLength;
+        if (Math.abs(sdx) < 1.15 && Math.abs(sdz) < 1.15) {
+          const edgeNoise = fbm2(wx * 0.09 + 1.4, wz * 0.09 - 2.3) * 0.11;
+          const bankMask = Math.max(0, 1 - sdz * sdz) * Math.max(0, 1 - Math.pow(Math.max(0, Math.abs(sdx) - 0.5) / 0.65, 2));
+          wy += edgeNoise * bankMask;
+        }
+
+        const vi = (i * floorCross + j) * 3;
+        floorVerts[vi] = wx;
+        floorVerts[vi + 1] = wy;
+        floorVerts[vi + 2] = wz;
+        floorNorms[vi] = smp.up.x;
+        floorNorms[vi + 1] = smp.up.y;
+        floorNorms[vi + 2] = smp.up.z;
+
+        const ui = (i * floorCross + j) * 2;
+        floorUvs[ui] = Math.max(0, Math.min(1, lat / (smp.halfWidth * 2.0) + 0.5));
+        floorUvs[ui + 1] = vCoord;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const nextI = (i + 1) % n;
+      for (let j = 0; j < floorCross - 1; j++) {
+        const a = i * floorCross + j;
+        const b = nextI * floorCross + j;
+        const c = nextI * floorCross + (j + 1);
+        const d = i * floorCross + (j + 1);
+        floorIndices.push(a, d, b, b, d, c);
+      }
+    }
+    floorGeo.setAttribute('position', new THREE.BufferAttribute(floorVerts, 3));
+    floorGeo.setAttribute('normal', new THREE.BufferAttribute(floorNorms, 3));
+    floorGeo.setAttribute('uv', new THREE.BufferAttribute(floorUvs, 2));
+    floorGeo.setIndex(floorIndices);
+    floorGeo.computeVertexNormals();
+  }
 
   mdxTex.roadAlbedo.repeat.set(1, 1);
   mdxTex.roadNormal.repeat.set(1, 1);
@@ -589,7 +603,6 @@ export function buildMdxWorld(
   const cliffMat = track(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      map: mdxTex.cliffAlbedo,
       normalMap: mdxTex.cliffNormal,
       normalScale: new THREE.Vector2(0.32, 0.32),
       roughness: 1.0,
@@ -684,10 +697,14 @@ export function buildMdxWorld(
   };
   cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v1';
 
-  // Helper to check nearest track sample safely (prevents cliffs poking onto neighboring bends!)
+  // Helper using circuit's 2D spatial grid (only values < 14m matter; max halfWidth = 19.5m -> radius 36m is exact)
+  const nearIdxTmp: number[] = [];
   const minDistToOtherTrack = (wx: number, wz: number, ownIdx: number): number => {
+    const candidates = circuit.getSampleIndicesNear(wx, wz, 36, nearIdxTmp);
     let best = Infinity;
-    for (let k = 0; k < n; k += 4) {
+    for (let j = 0; j < candidates.length; j++) {
+      const k = candidates[j];
+      if ((k & 3) !== 0) continue;
       const diff = Math.min((k - ownIdx + n) % n, (ownIdx - k + n) % n);
       if (diff < 18) continue;
       const p = circuit.samples[k];
@@ -1287,6 +1304,7 @@ export function buildMdxWorld(
   let isReflecting = false;
   let reflFrameCount = 0;
   let hasInitialRefl = false;
+  let lastReflMs = 0;
   const lastReflCamPos = new THREE.Vector3(1e9, 1e9, 1e9);
   const reflCadence = isLight ? 3 : 2;
   const savedShaftVis: boolean[] = [];
@@ -1306,13 +1324,19 @@ export function buildMdxWorld(
     view.subVectors(reflectorWorldPosition, cameraWorldPosition);
     if (view.dot(normal) > 0) return; // Camera below water plane
 
-    // Throttle secondary mirror pass (instant refresh on frame 0 or camera jump > 8m -> zero stale frames!)
-    const camJumped = cameraWorldPosition.distanceToSquared(lastReflCamPos) > 64;
+    // Throttle secondary mirror pass with min wall-clock interval (breaks camJumped FPS death spiral!)
+    const nowMs = performance.now();
+    const teleported = cameraWorldPosition.distanceToSquared(lastReflCamPos) > 900; // >30m jump/reset
     reflFrameCount++;
-    if (hasInitialRefl && !camJumped && reflFrameCount % reflCadence !== 0) {
+    if (
+      hasInitialRefl &&
+      !teleported &&
+      (nowMs - lastReflMs < 24 || reflFrameCount % reflCadence !== 0)
+    ) {
       return;
     }
     hasInitialRefl = true;
+    lastReflMs = nowMs;
     lastReflCamPos.copy(cameraWorldPosition);
 
     view.reflect(normal).negate().add(reflectorWorldPosition);
@@ -1363,7 +1387,6 @@ export function buildMdxWorld(
     const prevRT = renderer.getRenderTarget();
     const prevXr = renderer.xr.enabled;
     const prevShadow = renderer.shadowMap.autoUpdate;
-    const prevTone = renderer.toneMapping;
     const prevMotes = motes.visible;
     const prevBase = basePlane.visible;
     for (let i = 0; i < shaftMeshes.length; i++) {
@@ -1384,7 +1407,6 @@ export function buildMdxWorld(
     try {
       renderer.xr.enabled = false;
       renderer.shadowMap.autoUpdate = false;
-      renderer.toneMapping = THREE.NoToneMapping;
       renderer.setRenderTarget(reflectionRT);
       renderer.state.buffers.depth.setMask(true);
       renderer.clear();
@@ -1396,7 +1418,6 @@ export function buildMdxWorld(
       for (let i = 0; i < shaftMeshes.length; i++) shaftMeshes[i].visible = savedShaftVis[i];
       for (let i = 0; i < wisps.length; i++) wisps[i].mesh.visible = savedWispVis[i];
       for (let i = 0; i < distantOuterRings.length; i++) distantOuterRings[i].visible = savedOuterVis[i];
-      renderer.toneMapping = prevTone;
       renderer.xr.enabled = prevXr;
       renderer.shadowMap.autoUpdate = prevShadow;
       renderer.setRenderTarget(prevRT);
@@ -1902,6 +1923,11 @@ export function buildMdxWorld(
   const cullTmpSphere = new THREE.Sphere();
 
   return {
+    root: worldRoot,
+    disposables,
+    backgroundHex: worldBgHex,
+    fog: worldFog,
+    gantryLightAnchors: [],
     earthGroup: new THREE.Group(),
     flareLights: [],
     boostZones,

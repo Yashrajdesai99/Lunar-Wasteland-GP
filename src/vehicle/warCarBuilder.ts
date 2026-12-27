@@ -20,6 +20,7 @@ export interface WarCarRig {
   looseArmor: THREE.Object3D[]; // rattled / tilted on damage stage >= 1
   contactShadow: THREE.Mesh;
   boostLight: THREE.PointLight | null;
+  dispose?: () => void;
   applyLod?: (distToCamera: number) => void;
   applyVisualState: (params: {
     dt: number;
@@ -139,6 +140,22 @@ quantizeCarGeometry(sharedDringGeo);
 const sharedSpringGeoCache = new Map<string, THREE.TubeGeometry>();
 const sharedTireLatheCache = new Map<string, THREE.LatheGeometry>();
 const sharedLugGeoCache = new Map<string, THREE.BoxGeometry>();
+
+function isSharedCarGeometry(geo: THREE.BufferGeometry): boolean {
+  if (
+    geo === sharedHexBoltGeo ||
+    geo === sharedLugBoltGeo ||
+    geo === sharedChainLinkGeo ||
+    geo === sharedUnitTubeGeo ||
+    geo === sharedDringGeo
+  ) {
+    return true;
+  }
+  for (const g of sharedSpringGeoCache.values()) if (g === geo) return true;
+  for (const g of sharedTireLatheCache.values()) if (g === geo) return true;
+  for (const g of sharedLugGeoCache.values()) if (g === geo) return true;
+  return false;
+}
 
 let cachedCrackedLensTex: THREE.CanvasTexture | null = null;
 let cachedWindshieldTex: THREE.CanvasTexture | null = null;
@@ -488,7 +505,9 @@ function mergeStaticSubtreeByMaterial(
     for (let i = 0; i < meshes.length; i++) {
       if (meshes[i].castShadow) anyCast = true;
       if (meshes[i].receiveShadow) anyRecv = true;
+      const oldGeo = meshes[i].geometry;
       meshes[i].parent?.remove(meshes[i]);
+      if (oldGeo && !isSharedCarGeometry(oldGeo)) oldGeo.dispose();
     }
     quantizeCarGeometry(merged);
     const batch = new THREE.Mesh(merged, mat);
@@ -557,7 +576,9 @@ function mergeStaticGroupByMaterial(
     for (let i = 0; i < meshes.length; i++) {
       if (meshes[i].castShadow) anyCast = true;
       if (meshes[i].receiveShadow) anyRecv = true;
+      const oldGeo = meshes[i].geometry;
       group.remove(meshes[i]);
+      if (oldGeo && !isSharedCarGeometry(oldGeo)) oldGeo.dispose();
     }
     quantizeCarGeometry(merged);
     const batch = new THREE.Mesh(merged, mat);
@@ -2855,6 +2876,11 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
 
   const flagGeo = new THREE.PlaneGeometry(1.48, 0.72, 12, 4);
   flagGeo.translate(0.74, 0, 0);
+  const flagUniforms = {
+    uFlagTime: { value: 0 },
+    uFlagWaveSpeed: { value: 8.2 },
+    uFlagWaveAmp: { value: 0.058 },
+  };
   const flagMat = new THREE.MeshStandardMaterial({
     map: textures.warFlagMap(archetype === 'player' ? '#C75B21' : accentHex),
     alphaTest: 0.4,
@@ -2862,6 +2888,30 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     metalness: 0.05,
     side: THREE.DoubleSide,
   });
+  flagMat.customProgramCacheKey = () => 'war-car-flag-wave-v1';
+  flagMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uFlagTime = flagUniforms.uFlagTime;
+    shader.uniforms.uFlagWaveSpeed = flagUniforms.uFlagWaveSpeed;
+    shader.uniforms.uFlagWaveAmp = flagUniforms.uFlagWaveAmp;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform float uFlagTime;
+uniform float uFlagWaveSpeed;
+uniform float uFlagWaveAmp;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+float flagDist = transformed.x;
+float flagVy = transformed.y;
+float flagPrimary = sin(uFlagTime * uFlagWaveSpeed - flagDist * 4.1) * uFlagWaveAmp;
+float flagSecondary = sin(uFlagTime * (uFlagWaveSpeed * 2.15) - flagDist * 8.6 + flagVy * 3.4) * uFlagWaveAmp * 0.34;
+float flagTipWhip = cos(uFlagTime * (uFlagWaveSpeed * 1.4) + flagVy * 2.2) * 0.022 * flagDist * flagDist;
+transformed.z += (flagPrimary + flagSecondary) * flagDist + flagTipWhip;`
+      );
+  };
   const flagMesh = new THREE.Mesh(flagGeo, flagMat);
   flagMesh.position.set(-hullW * 0.46, bodyLift + 3.3, 2.14);
   flagMesh.rotation.y = Math.PI / 2;
@@ -2959,33 +3009,35 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   dimCone.position.set(hullW * 0.34, bodyLift + 0.54, -hullL * 0.5 - 0.02);
   chassis.add(dimCone);
 
-  // Floating sunlit dust motes swirling inside the headlight cones!
-  const moteCount = opts.isPlayer ? 92 : 18;
-  const motePositions = new Float32Array(moteCount * 3);
-  const moteSeeds = new Float32Array(moteCount);
-  for (let i = 0; i < moteCount; i++) {
-    const t = Math.pow(Math.random(), 0.78);
-    const zDist = 1.4 + t * 20.5;
-    const coneR = 0.28 + t * 3.2;
-    const ang = Math.random() * Math.PI * 2;
-    const rr = Math.sqrt(Math.random()) * coneR;
-    const isGood = i % 3 !== 0;
-    const baseX = isGood ? -hullW * 0.34 : hullW * 0.34;
-    motePositions[i * 3] = baseX + Math.cos(ang) * rr;
-    motePositions[i * 3 + 1] = bodyLift + 0.54 + Math.sin(ang) * rr * 0.7;
-    motePositions[i * 3 + 2] = -hullL * 0.5 - zDist * (isGood ? 1.0 : 0.58);
-    moteSeeds[i] = Math.random() * Math.PI * 2;
-  }
-  const moteGeo = new THREE.BufferGeometry();
-  moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
-  moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeeds, 1));
-  const moteMat = new THREE.ShaderMaterial({
-    uniforms: {
-      uTime: { value: 0 },
-      uIntensity: { value: opts.isPlayer ? 0.72 : 0.25 },
-      uSprite: { value: textures.dustSprite },
-    },
-    vertexShader: `
+  // Floating sunlit dust motes swirling inside the headlight cones! (skipped on lightweight GPUs)
+  let moteMat: THREE.ShaderMaterial | null = null;
+  if (!lightweight) {
+    const moteCount = opts.isPlayer ? 92 : 18;
+    const motePositions = new Float32Array(moteCount * 3);
+    const moteSeeds = new Float32Array(moteCount);
+    for (let i = 0; i < moteCount; i++) {
+      const t = Math.pow(Math.random(), 0.78);
+      const zDist = 1.4 + t * 20.5;
+      const coneR = 0.28 + t * 3.2;
+      const ang = Math.random() * Math.PI * 2;
+      const rr = Math.sqrt(Math.random()) * coneR;
+      const isGood = i % 3 !== 0;
+      const baseX = isGood ? -hullW * 0.34 : hullW * 0.34;
+      motePositions[i * 3] = baseX + Math.cos(ang) * rr;
+      motePositions[i * 3 + 1] = bodyLift + 0.54 + Math.sin(ang) * rr * 0.7;
+      motePositions[i * 3 + 2] = -hullL * 0.5 - zDist * (isGood ? 1.0 : 0.58);
+      moteSeeds[i] = Math.random() * Math.PI * 2;
+    }
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
+    moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeeds, 1));
+    moteMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uIntensity: { value: opts.isPlayer ? 0.72 : 0.25 },
+        uSprite: { value: textures.dustSprite },
+      },
+      vertexShader: `
       attribute float aSeed;
       uniform float uTime;
       varying float vTwinkle;
@@ -3003,7 +3055,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         gl_Position = projectionMatrix * mv;
       }
     `,
-    fragmentShader: `
+      fragmentShader: `
       uniform sampler2D uSprite;
       uniform float uIntensity;
       varying float vTwinkle;
@@ -3015,11 +3067,10 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         gl_FragColor = vec4(vec3(1.0, 0.9, 0.68), a);
       }
     `,
-    transparent: true,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  if (!lightweight) {
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
     const coneDustPoints = new THREE.Points(moteGeo, moteMat);
     coneDustPoints.frustumCulled = false;
     chassis.add(coneDustPoints);
@@ -3139,13 +3190,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   let exhaustHeat = 0;
   let boostPower = 0;
   let lastLodTier = -1;
-  const flagPosAttr = flagMesh.geometry.attributes.position as THREE.BufferAttribute;
-  const flagBaseX = new Float32Array(flagPosAttr.count);
-  const flagBaseY = new Float32Array(flagPosAttr.count);
-  for (let i = 0; i < flagPosAttr.count; i++) {
-    flagBaseX[i] = flagPosAttr.getX(i);
-    flagBaseY[i] = flagPosAttr.getY(i);
-  }
+  const frontSpinMeshes = frontWheels.map((fw) => fw.getObjectByName('spinMesh'));
 
   return {
     root,
@@ -3164,6 +3209,28 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     looseArmor,
     contactShadow,
     boostLight,
+    dispose() {
+      const disposedGeos = new Set<THREE.BufferGeometry>();
+      const disposedMats = new Set<THREE.Material>();
+      root.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh || (obj as THREE.Points).isPoints || (obj as THREE.LineSegments).isLineSegments) {
+          const geo = mesh.geometry;
+          if (geo && !disposedGeos.has(geo) && !isSharedCarGeometry(geo)) {
+            disposedGeos.add(geo);
+            geo.dispose();
+          }
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const m of mats) {
+            if (m && !disposedMats.has(m)) {
+              disposedMats.add(m);
+              m.dispose();
+            }
+          }
+        }
+      });
+      boostLight?.dispose();
+    },
     applyLod(distToCamera: number) {
       // Zero-GC 3-tier distance LOD: <48m hero, 48-105m strip micro rivets/springs/chains/motes, >105m silhouette
       const tier = distToCamera < 48 ? 0 : distToCamera < 105 ? 1 : 2;
@@ -3249,7 +3316,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         fw.rotation.y = steerAngle * 1.18;
         fw.rotation.z = sideSign * camber;
         fw.position.y += (frontRadius + wheelDroop - fw.position.y) * wheelLerp;
-        const spinChild = fw.getObjectByName('spinMesh');
+        const spinChild = frontSpinMeshes[i];
         if (spinChild) spinChild.rotation.x = -wheelSpin;
       }
       for (let i = 0; i < rearWheels.length; i++) {
@@ -3340,19 +3407,11 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         boostLight.intensity = boostPower > 0.02 ? (18 + Math.sin(time * 48) * 5) * boostPower : 0;
       }
 
-      // Upgraded tattered battle-flag wave (skip CPU vertex upload beyond 48m LOD0!)
+      // Upgraded tattered battle-flag wave animated 100% on GPU (zero CPU vertex uploads!)
       if (lastLodTier <= 0) {
-        const waveSpeed = 8.2 + speedMs * 0.48 + (airborne ? 6.0 : 0);
-        const waveAmp = 0.058 + Math.min(0.19, speedMs * 0.0046);
-        for (let i = 0; i < flagPosAttr.count; i++) {
-          const dist = flagBaseX[i];
-          const vy = flagBaseY[i];
-          const primary = Math.sin(time * waveSpeed - dist * 4.1) * waveAmp;
-          const secondary = Math.sin(time * (waveSpeed * 2.15) - dist * 8.6 + vy * 3.4) * waveAmp * 0.34;
-          const tipWhip = Math.cos(time * (waveSpeed * 1.4) + vy * 2.2) * 0.022 * dist * dist;
-          flagPosAttr.setZ(i, (primary + secondary) * dist + tipWhip);
-        }
-        flagPosAttr.needsUpdate = true;
+        flagUniforms.uFlagTime.value = time;
+        flagUniforms.uFlagWaveSpeed.value = 8.2 + speedMs * 0.48 + (airborne ? 6.0 : 0);
+        flagUniforms.uFlagWaveAmp.value = 0.058 + Math.min(0.19, speedMs * 0.0046);
       }
 
       // Crisp rear HDR LED brake bar pop (calibrated to avoid tail-panel washout!)
@@ -3431,9 +3490,11 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       goodBeamMat.uniforms.uTime.value = time;
       goodBeamMat.uniforms.uOpacity.value = goodBeamBaseOpacity * (0.44 + raceLightScale * 0.56);
       dimBeamMat.uniforms.uTime.value = time;
-      moteMat.uniforms.uTime.value = time;
-      const moteBoost = goodAlive ? 0.48 + raceLightScale * 0.35 + dustIntensity * 0.42 + (boosting ? 0.25 : 0) : 0.14;
-      moteMat.uniforms.uIntensity.value = (opts.isPlayer ? 0.84 : 0.26) * moteBoost;
+      if (moteMat) {
+        moteMat.uniforms.uTime.value = time;
+        const moteBoost = goodAlive ? 0.48 + raceLightScale * 0.35 + dustIntensity * 0.42 + (boosting ? 0.25 : 0) : 0.14;
+        moteMat.uniforms.uIntensity.value = (opts.isPlayer ? 0.84 : 0.26) * moteBoost;
+      }
 
       const hazePower = Math.min(1.0, throttle * 0.38 + boostPower * 0.92 + exhaustHeat * 0.3);
       for (let i = 0; i < heatHazeMats.length; i++) {

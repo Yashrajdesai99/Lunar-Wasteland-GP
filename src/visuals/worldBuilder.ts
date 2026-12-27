@@ -1,10 +1,12 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
+import { wrapAnglePi } from '../game/types';
 import { quantizeGeometryAttributes } from './meshQuantize';
 import { buildMdxWorld } from './mdxWorldBuilder';
 import { TerrainOcclusionCuller } from './occlusionCuller';
 import type { ProceduralTexturePack } from './textures';
+import type { LunarTerrainBuffers, MdxFloorBuffers } from './terrainBuffers';
 
 export interface BoostZone {
   id: string;
@@ -38,7 +40,25 @@ export interface SolidCollisionResult {
   kind: string;
 }
 
+export interface BuildWorldOptions {
+  /** If false, returns worldRoot detached so caller can compile/warm offscreen before adding to scene. */
+  attachToScene?: boolean;
+  /** Precomputed terrain vertex buffers from geometryGenWorker.ts (lunar/mars/europa). */
+  precomputedTerrain?: LunarTerrainBuffers | null;
+  /** Precomputed canyon floor buffers from geometryGenWorker.ts (mdx). */
+  precomputedMdxFloor?: MdxFloorBuffers | null;
+  /** Optional main-thread yield hook so lunar world building slices work under ~8 ms. */
+  yieldToMain?: () => Promise<void>;
+  /** Optional abort signal to cancel offscreen world construction cleanly. */
+  signal?: AbortSignal;
+}
+
 export interface WorldHandles {
+  root?: THREE.Group;
+  disposables?: Array<{ dispose: () => void }>;
+  backgroundHex?: number;
+  fog?: { hex: number; density: number } | null;
+  gantryLightAnchors?: Array<{ x: number; y: number; z: number }>;
   earthGroup: THREE.Group;
   flareLights: THREE.Mesh[];
   boostZones: BoostZone[];
@@ -76,19 +96,43 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-export function buildLunarWorld(
+export async function buildLunarWorld(
   scene: THREE.Scene,
   circuit: CraterCircuit,
   textures: ProceduralTexturePack,
-  isSoftwareGl: boolean
-): WorldHandles {
+  isSoftwareGl: boolean,
+  options?: BuildWorldOptions
+): Promise<WorldHandles> {
   if (circuit.config.environment === 'mdx') {
-    return buildMdxWorld(scene, circuit, textures, isSoftwareGl);
+    return buildMdxWorld(scene, circuit, textures, isSoftwareGl, options);
   }
   const disposables: Array<{ dispose: () => void }> = [];
   const worldRoot = new THREE.Group();
   worldRoot.name = `lunar_world_${circuit.mapId}`;
-  scene.add(worldRoot);
+  if (options?.attachToScene !== false) {
+    scene.add(worldRoot);
+  }
+  let sliceStart = performance.now();
+  const abortAndDispose = (): never => {
+    scene.remove(worldRoot);
+    for (let i = 0; i < disposables.length; i++) {
+      try {
+        disposables[i].dispose();
+      } catch {
+        // Ignore already-disposed items
+      }
+    }
+    throw new DOMException('World build cancelled', 'AbortError');
+  };
+  const maybeYield = async (force = false): Promise<void> => {
+    if (options?.signal?.aborted) abortAndDispose();
+    if (!options?.yieldToMain) return;
+    if (force || performance.now() - sliceStart >= 6) {
+      await options.yieldToMain();
+      if (options?.signal?.aborted) abortAndDispose();
+      sliceStart = performance.now();
+    }
+  };
 
   // ── Solid World Collider Spatial Grid (O(1) zero-GC lookup across all structures, rocks & spires) ──
   const colliders: WorldCollider[] = [];
@@ -566,7 +610,6 @@ export function buildLunarWorld(
     uLwSunDir: { value: sunDirVec.clone() },
     uLwEarthDir: { value: earthDirVec.clone() },
   };
-  const weatherCacheId = { next: 0 };
 
   // Shared CSM-safe Lunar Weathering Hook (Upward dust settling + fwidth Edge Wear + Dual-Tone Fresnel Rimlight!)
   const applyLunarWeathering = (
@@ -584,7 +627,6 @@ export function buildLunarWorld(
       uLodFar: { value: number };
     }
   ) => {
-    const id = weatherCacheId.next++;
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uLwSunDir = lwSharedUniforms.uLwSunDir;
       shader.uniforms.uLwEarthDir = lwSharedUniforms.uLwEarthDir;
@@ -692,19 +734,21 @@ export function buildLunarWorld(
           totalEmissiveRadiance += lwRimCol * lwFres * uLwRimStr;`
         );
     };
-    mat.customProgramCacheKey = () => `lunar-weather-${opts.tag}-${opts.withRockLod ? 'lod' : 'std'}-v1-${id}`;
+    mat.customProgramCacheKey = () => `lunar-weather-${opts.withRockLod ? 'lod' : 'std'}-v1`;
   };
 
   // ── 1. Environment-Specific Sky Dome (Lunar Vacuum | Mars Dust Sky | Europa Cryo Sky) ──
-  if (isMars) {
-    scene.background = new THREE.Color(circuit.config.fogHex ?? 0x9e5633);
-    scene.fog = new THREE.FogExp2(circuit.config.fogHex ?? 0x9e5633, circuit.config.fogDensity ?? 0.00056);
-  } else if (isEuropa) {
-    scene.background = new THREE.Color(0x051020);
-    scene.fog = new THREE.FogExp2(circuit.config.fogHex ?? 0x0b1f38, circuit.config.fogDensity ?? 0.00034);
-  } else {
-    scene.background = new THREE.Color(0x000000);
-    scene.fog = null;
+  // Keep FogExp2 active with density 0 on lunar maps (visually identical to fog=null: exp(0)=1)
+  // so switching Moon <-> Mars <-> Europa <-> MDX never toggles USE_FOG and recompiles all shaders!
+  const worldBgHex = isMars ? (circuit.config.fogHex ?? 0x9e5633) : isEuropa ? 0x051020 : 0x000000;
+  const worldFog = isMars
+    ? { hex: circuit.config.fogHex ?? 0x9e5633, density: circuit.config.fogDensity ?? 0.00056 }
+    : isEuropa
+      ? { hex: circuit.config.fogHex ?? 0x0b1f38, density: circuit.config.fogDensity ?? 0.00034 }
+      : { hex: 0x000000, density: 0.0 };
+  if (options?.attachToScene !== false) {
+    scene.background = new THREE.Color(worldBgHex);
+    scene.fog = new THREE.FogExp2(worldFog.hex, worldFog.density);
   }
 
   const skyDomeGeo = trackGeom(new THREE.SphereGeometry(5600, isSoftwareGl ? 24 : 48, isSoftwareGl ? 14 : 32));
@@ -894,7 +938,8 @@ export function buildLunarWorld(
     })
   );
   const skyDome = new THREE.Mesh(skyDomeGeo, skyDomeMat);
-  skyDome.renderOrder = -20;
+  // Draw after opaque terrain/mountains/earth so hardware Early-Z skips occluded sky shader pixels
+  skyDome.renderOrder = 2;
   skyDome.frustumCulled = false;
   worldRoot.add(skyDome);
 
@@ -1026,7 +1071,7 @@ export function buildLunarWorld(
   heroStarInst.instanceMatrix.needsUpdate = true;
   if (heroStarInst.instanceColor) heroStarInst.instanceColor.needsUpdate = true;
   heroStarInst.frustumCulled = false;
-  heroStarInst.renderOrder = -14;
+  heroStarInst.renderOrder = 3;
   heroStarInst.visible = !isMars;
   worldRoot.add(heroStarInst);
 
@@ -1219,7 +1264,7 @@ export function buildLunarWorld(
   sunGroup.add(sunFlareQuad);
   worldRoot.add(sunGroup);
 
-  // ── 3. Jaw-Dropping Crescent Earth (Night-Side City Lights + Cloud Shadows + Dusk Terminator + Orbital Wreckage Ring) ──
+  // ── 3. Jaw-Dropping Crescent Earth (skipped on Mars/Europa to avoid allocating & clearing 16k tris!) ──
   const earthGroup = new THREE.Group();
   earthGroup.position.set(
     EARTH_DIRECTION.x * 1650 + 60,
@@ -1227,6 +1272,9 @@ export function buildLunarWorld(
     EARTH_DIRECTION.z * 1650
   );
 
+  let earthMesh: THREE.Mesh | null = null;
+  let earthClouds: THREE.Mesh | null = null;
+  let orbitalSpinner: THREE.Group | null = null;
   const earthUniforms = {
     uEarthMap: { value: textures.earthMap },
     uCloudMap: { value: textures.earthCloudMap },
@@ -1234,6 +1282,7 @@ export function buildLunarWorld(
     uCloudDeltaU: { value: -0.7 / (Math.PI * 2) },
     uTime: { value: 0 },
   };
+  if (!isMars && !isEuropa) {
   const earthGeo = trackGeom(new THREE.SphereGeometry(325, isSoftwareGl ? 48 : 64, isSoftwareGl ? 36 : 48));
   const earthMat = trackMat(
     new THREE.ShaderMaterial({
@@ -1387,7 +1436,7 @@ export function buildLunarWorld(
       fog: false,
     })
   );
-  const earthMesh = new THREE.Mesh(earthGeo, earthMat);
+  earthMesh = new THREE.Mesh(earthGeo, earthMat);
   earthMesh.rotation.set(0.24, -1.3, -0.26);
   earthGroup.add(earthMesh);
 
@@ -1432,7 +1481,7 @@ export function buildLunarWorld(
       fog: false,
     })
   );
-  const earthClouds = new THREE.Mesh(cloudGeo, cloudMat);
+  earthClouds = new THREE.Mesh(cloudGeo, cloudMat);
   earthClouds.rotation.set(0.24, -0.6, -0.26);
   earthGroup.add(earthClouds);
 
@@ -1533,7 +1582,7 @@ export function buildLunarWorld(
   // Tilted Orbital Wreckage Ring (inner spinner rotates strictly inside its inclined orbital plane!)
   const orbitalRingGroup = new THREE.Group();
   orbitalRingGroup.rotation.set(0.32, 0.2, -0.44);
-  const orbitalSpinner = new THREE.Group();
+  orbitalSpinner = new THREE.Group();
   orbitalRingGroup.add(orbitalSpinner);
   const debrisRng = mulberry32(7751);
   const panelCount = isSoftwareGl ? 64 : 138;
@@ -1620,6 +1669,7 @@ export function buildLunarWorld(
   glintInst.computeBoundingSphere();
   orbitalSpinner.add(glintInst);
   earthGroup.add(orbitalRingGroup);
+  }
 
   // Swap hero celestial horizon body cleanly for Mars (Phobos + Deimos) and Europa (Colossal Jupiter + Io)!
   let jupiterMesh: THREE.Mesh | null = null;
@@ -1861,72 +1911,19 @@ export function buildLunarWorld(
   worldRoot.add(earthGroup);
 
   // ── 4. Sculpted Lunar Crater Heightmap Terrain (Terraced Craters + Rilles + Baked Cavity AO + 4-Layer GPU Splatting!) ──
+  await maybeYield();
+  const pre = options?.precomputedTerrain;
   const mapSpan = Math.max(
     circuit.bounds.maxX - circuit.bounds.minX,
     circuit.bounds.maxZ - circuit.bounds.minZ
   );
-  const terrainCx = circuit.terrainCenterX;
-  const terrainCz = circuit.terrainCenterZ;
-  const terrainSize = Math.max(3840, Math.ceil((mapSpan + 2600) / 320) * 320);
-  const terrainSegs = isSoftwareGl ? 96 : 168;
-  const terrainGeo = trackGeom(new THREE.PlaneGeometry(terrainSize, terrainSize, terrainSegs, terrainSegs));
-  terrainGeo.rotateX(-Math.PI / 2);
-  const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
-  const vertCount = posAttr.count;
+  const terrainCx = pre ? pre.terrainCx : circuit.terrainCenterX;
+  const terrainCz = pre ? pre.terrainCz : circuit.terrainCenterZ;
+  const terrainSize = pre ? pre.terrainSize : Math.max(3840, Math.ceil((mapSpan + 2600) / 320) * 320);
+  const terrainSegs = pre ? pre.terrainSegs : (isSoftwareGl ? 96 : 168);
   const rowLen = terrainSegs + 1;
-  const rawHeights = new Float32Array(vertCount);
-  const biomeBasalt = new Float32Array(vertCount);
-  const biomeEjecta = new Float32Array(vertCount);
-  const biomeRim = new Float32Array(vertCount);
-  const biomeRoadDist = new Float32Array(vertCount);
-  const biomeEdge = new Float32Array(vertCount);
-  const terrainData = new Float32Array(vertCount * 4); // x: basalt, y: ejecta, z: shoulder, w: cavityAO
-
-  for (let i = 0; i < vertCount; i++) {
-    const x = posAttr.getX(i) + terrainCx;
-    const z = posAttr.getZ(i) + terrainCz;
-    const b = circuit.sampleTerrainBiome(x, z);
-    let h = b.height;
-    // Hard safety depress across roadbed + wide shoulder apron anchored to TRUE ROAD ELEVATION (no fake berm rise!)
-    if (b.roadDist <= b.trackEdge + 44) {
-      const qSafe = circuit.querySurface(x, z);
-      const roadY =
-        circuit.samples[qSafe.sampleIndex].position.y +
-        Math.sin(qSafe.bankAngle) * Math.max(-qSafe.halfWidth, Math.min(qSafe.halfWidth, qSafe.lateralOffset));
-      const apronT = Math.max(0, Math.min(1, (b.roadDist - (b.trackEdge + 18)) / 26));
-      const maxBedY = (roadY - 1.35) * (1 - apronT) + h * apronT;
-      h = Math.min(h, maxBedY);
-    }
-
-    // Safely sculpt off-road terraced crater slump benches & sinuous lunar rille lava channels (roadbed 100% untouched!)
-    const over = Math.max(0, b.roadDist - (b.trackEdge + 8));
-    const offMask = Math.min(1, over / 28);
-    const smoothOff = offMask * offMask * (3 - 2 * offMask);
-    if (smoothOff > 0.001) {
-      // Crisp terraced inner crater wall steps
-      if (b.rimFactor > 0.08 && b.rimFactor < 0.85) {
-        h += Math.sin(h * 0.65) * 0.72 * b.rimFactor * smoothOff;
-      }
-      // Subtle sinuous lunar rille groove sweeping across far plains
-      const rilleWave = Math.sin(x * 0.0075 + Math.cos(z * 0.0055) * 2.1 + 0.8);
-      const rilleDist = Math.abs(rilleWave);
-      if (rilleDist < 0.085) {
-        const rg = 1 - rilleDist / 0.085;
-        h -= rg * rg * 4.2 * smoothOff;
-      }
-    }
-
-    rawHeights[i] = h;
-    posAttr.setXYZ(i, x, h, z);
-    biomeBasalt[i] = b.basalt;
-    biomeEjecta[i] = b.ejecta;
-    biomeRim[i] = b.rimFactor;
-    biomeRoadDist[i] = b.roadDist;
-    biomeEdge[i] = b.trackEdge;
-  }
-  terrainGeo.computeVertexNormals();
-
-  // Bake fast O(1) bilinear heightfield sampler directly from generated terrain vertices for occlusion ray-marching & impostors
+  let terrainGeo: THREE.BufferGeometry;
+  let rawHeights: Float32Array;
   const terrainMinX = terrainCx - terrainSize * 0.5;
   const terrainMinZ = terrainCz - terrainSize * 0.5;
   const terrainInvCell = terrainSegs / terrainSize;
@@ -1947,123 +1944,173 @@ export function buildLunarWorld(
     const h11 = rawHeights[i00 + rowLen + 1];
     return (h00 + (h10 - h00) * fx) * (1 - fz) + (h01 + (h11 - h01) * fx) * fz;
   };
-  const occlusionCuller = new TerrainOcclusionCuller(sampleBakedHeight, 2.0, 42.0);
-  const cSolarShadow = new THREE.Color(pal.solarShadowHex); // Cool Earthshine shadow bounce
-  const cSodiumBounce = new THREE.Color(pal.sodiumBounceHex); // Warm Colony sodium ambient bounce
+  let occlusionCuller!: TerrainOcclusionCuller;
 
-  // Compute baked geometric vertex cavity AO + directional Apollo solar horizon occlusion + multi-bounce Earthshine & sodium bounce!
-  const normAttr = terrainGeo.attributes.normal as THREE.BufferAttribute;
-  const terrainColors = new Float32Array(vertCount * 3);
-  const cHighland = new THREE.Color(pal.highlandHex);
-  const cBasalt = new THREE.Color(pal.basaltHex);
-  const cEjecta = new THREE.Color(pal.ejectaHex);
-  const cCliff = new THREE.Color(pal.cliffHex);
-  const cColonyDust = new THREE.Color(pal.colonyDustHex);
-  const cRoadEdge = new THREE.Color(pal.roadEdgeHex);
-  const vCol = new THREE.Color();
+  if (pre) {
+    // Fast zero-CPU path: attach worker-generated typed arrays straight onto BufferGeometry
+    terrainGeo = trackGeom(new THREE.BufferGeometry());
+    rawHeights = pre.rawHeights;
+    terrainGeo.setAttribute('position', new THREE.BufferAttribute(pre.positions, 3));
+    terrainGeo.setAttribute('normal', new THREE.BufferAttribute(pre.normals, 3));
+    terrainGeo.setAttribute('uv', new THREE.BufferAttribute(pre.uvs, 2));
+    terrainGeo.setAttribute('color', new THREE.BufferAttribute(pre.colors, 3));
+    terrainGeo.setAttribute('aTerrainData', new THREE.BufferAttribute(pre.terrainData, 4));
+    terrainGeo.setIndex(new THREE.BufferAttribute(pre.indices, 1));
+    terrainGeo.computeBoundingBox();
+    terrainGeo.computeBoundingSphere();
+    occlusionCuller = new TerrainOcclusionCuller(sampleBakedHeight, 2.0, 42.0);
+    quantizeTracked(terrainGeo);
+  } else {
+    terrainGeo = trackGeom(new THREE.PlaneGeometry(terrainSize, terrainSize, terrainSegs, terrainSegs));
+    terrainGeo.rotateX(-Math.PI / 2);
+    const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
+    const vertCount = posAttr.count;
+    rawHeights = new Float32Array(vertCount);
+    const biomeBasalt = new Float32Array(vertCount);
+    const biomeEjecta = new Float32Array(vertCount);
+    const biomeRim = new Float32Array(vertCount);
+    const biomeRoadDist = new Float32Array(vertCount);
+    const biomeEdge = new Float32Array(vertCount);
+    const terrainData = new Float32Array(vertCount * 4); // x: basalt, y: ejecta, z: shoulder, w: cavityAO
 
-  for (let i = 0; i < vertCount; i++) {
-    const row = Math.floor(i / rowLen);
-    const col = i - row * rowLen;
-    const hc = rawHeights[i];
-    let avgDiff = 0;
-    let taps = 0;
-    for (const st of [1, 3]) {
-      const r0 = Math.max(0, row - st);
-      const r1 = Math.min(terrainSegs, row + st);
-      const c0 = Math.max(0, col - st);
-      const c1 = Math.min(terrainSegs, col + st);
-      const avgN =
-        0.25 * (rawHeights[r0 * rowLen + col] + rawHeights[r1 * rowLen + col] + rawHeights[row * rowLen + c0] + rawHeights[row * rowLen + c1]);
-      avgDiff += Math.max(0, avgN - hc) * (st === 1 ? 0.65 : 0.35);
-      taps++;
-    }
-    const cavityAO = Math.max(0.42, Math.min(1.0, 1.0 - (avgDiff / Math.max(1, taps)) * 0.12));
-
-    const vx = posAttr.getX(i);
-    const vy = rawHeights[i];
-    const vz = posAttr.getZ(i);
-    const ny = Math.max(0, Math.min(1, normAttr.getY(i)));
-    const slope = 1 - ny;
-    const basalt = biomeBasalt[i];
-    const ejecta = biomeEjecta[i];
-    const rim = biomeRim[i];
-    const roadDist = biomeRoadDist[i];
-    const roadEdge = biomeEdge[i];
-    // Compacted shoulder gravel apron right beside road ribbon
-    const shoulder =
-      roadDist > roadEdge - 1 && roadDist < roadEdge + 17
-        ? Math.max(0, Math.min(1, 1 - Math.abs(roadDist - (roadEdge + 4.5)) / 12.5))
-        : 0;
-
-    const elevLift = Math.max(-0.1, Math.min(0.14, (vy + 4) / 96));
-    vCol.copy(cHighland).offsetHSL(0, 0, elevLift * 0.48);
-
-    if (basalt > 0.01) {
-      vCol.lerp(cBasalt, Math.min(0.64, basalt * 0.66));
-    }
-    if (ejecta > 0.01) {
-      vCol.lerp(cEjecta, Math.min(0.56, ejecta * 0.52));
-    }
-    if (rim > 0.02 && slope < 0.36) {
-      vCol.lerp(cEjecta, Math.min(0.36, rim * 0.36));
-    }
-
-    if (slope > 0.09) {
-      const strata = 0.89 + 0.11 * Math.sin(vy * 0.65 + Math.sin(vx * 0.04) * 1.3);
-      const cliffMix = Math.min(0.58, (slope - 0.09) * 1.65);
-      vCol.lerp(cCliff, cliffMix);
-      vCol.multiplyScalar(0.92 + strata * 0.12);
-    }
-
-    const colonyDist = Math.hypot(vx - 4, vz + 115);
-    if (colonyDist < 130) {
-      const cw = (1 - colonyDist / 130) * 0.38;
-      vCol.lerp(cColonyDust, cw);
-    }
-
-    if (roadDist < roadEdge + 6) {
-      const rw = Math.max(0, Math.min(1, 1 - (roadDist - roadEdge) / 6));
-      vCol.lerp(cRoadEdge, rw * 0.88);
-    }
-
-    // Baked static 4-tap Apollo solar horizon occlusion (deep crater shadows tint toward sapphire Earthshine!)
-    let horOcc = 0;
-    const sunStepDists = [20, 46, 88, 150];
-    for (let s = 0; s < sunStepDists.length; s++) {
-      const sd = sunStepDists[s];
-      const sh = sampleBakedHeight(vx + sunDirVec.x * sd, vz + sunDirVec.z * sd);
-      const rayH = vy + sunDirVec.y * sd;
-      if (sh > rayH + 0.8) {
-        horOcc += Math.min(1, (sh - rayH) / (sd * 0.25 + 6)) * 0.34;
+    for (let i = 0; i < vertCount; i++) {
+      const x = posAttr.getX(i) + terrainCx;
+      const z = posAttr.getZ(i) + terrainCz;
+      const b = circuit.sampleTerrainBiome(x, z);
+      let h = b.height;
+      if (b.roadDist <= b.trackEdge + 44) {
+        const qSafe = circuit.querySurface(x, z);
+        const roadY =
+          circuit.samples[qSafe.sampleIndex].position.y +
+          Math.sin(qSafe.bankAngle) * Math.max(-qSafe.halfWidth, Math.min(qSafe.halfWidth, qSafe.lateralOffset));
+        const apronT = Math.max(0, Math.min(1, (b.roadDist - (b.trackEdge + 18)) / 26));
+        const maxBedY = (roadY - 1.35) * (1 - apronT) + h * apronT;
+        h = Math.min(h, maxBedY);
       }
+
+      const over = Math.max(0, b.roadDist - (b.trackEdge + 8));
+      const offMask = Math.min(1, over / 28);
+      const smoothOff = offMask * offMask * (3 - 2 * offMask);
+      if (smoothOff > 0.001) {
+        if (b.rimFactor > 0.08 && b.rimFactor < 0.85) {
+          h += Math.sin(h * 0.65) * 0.72 * b.rimFactor * smoothOff;
+        }
+        const rilleWave = Math.sin(x * 0.0075 + Math.cos(z * 0.0055) * 2.1 + 0.8);
+        const rilleDist = Math.abs(rilleWave);
+        if (rilleDist < 0.085) {
+          const rg = 1 - rilleDist / 0.085;
+          h -= rg * rg * 4.2 * smoothOff;
+        }
+      }
+
+      rawHeights[i] = h;
+      posAttr.setXYZ(i, x, h, z);
+      biomeBasalt[i] = b.basalt;
+      biomeEjecta[i] = b.ejecta;
+      biomeRim[i] = b.rimFactor;
+      biomeRoadDist[i] = b.roadDist;
+      biomeEdge[i] = b.trackEdge;
     }
-    if (horOcc > 0.01) {
-      vCol.lerp(cSolarShadow, Math.min(0.46, horOcc * 0.55));
+    terrainGeo.computeVertexNormals();
+
+    occlusionCuller = new TerrainOcclusionCuller(sampleBakedHeight, 2.0, 42.0);
+    const cSolarShadow = new THREE.Color(pal.solarShadowHex);
+    const cSodiumBounce = new THREE.Color(pal.sodiumBounceHex);
+    const normAttr = terrainGeo.attributes.normal as THREE.BufferAttribute;
+    const terrainColors = new Float32Array(vertCount * 3);
+    const cHighland = new THREE.Color(pal.highlandHex);
+    const cBasalt = new THREE.Color(pal.basaltHex);
+    const cEjecta = new THREE.Color(pal.ejectaHex);
+    const cCliff = new THREE.Color(pal.cliffHex);
+    const cColonyDust = new THREE.Color(pal.colonyDustHex);
+    const cRoadEdge = new THREE.Color(pal.roadEdgeHex);
+    const vCol = new THREE.Color();
+
+    for (let i = 0; i < vertCount; i++) {
+      const row = Math.floor(i / rowLen);
+      const col = i - row * rowLen;
+      const hc = rawHeights[i];
+      let avgDiff = 0;
+      let taps = 0;
+      for (const st of [1, 3]) {
+        const r0 = Math.max(0, row - st);
+        const r1 = Math.min(terrainSegs, row + st);
+        const c0 = Math.max(0, col - st);
+        const c1 = Math.min(terrainSegs, col + st);
+        const avgN =
+          0.25 * (rawHeights[r0 * rowLen + col] + rawHeights[r1 * rowLen + col] + rawHeights[row * rowLen + c0] + rawHeights[row * rowLen + c1]);
+        avgDiff += Math.max(0, avgN - hc) * (st === 1 ? 0.65 : 0.35);
+        taps++;
+      }
+      const cavityAO = Math.max(0.42, Math.min(1.0, 1.0 - (avgDiff / Math.max(1, taps)) * 0.12));
+
+      const vx = posAttr.getX(i);
+      const vy = rawHeights[i];
+      const vz = posAttr.getZ(i);
+      const ny = Math.max(0, Math.min(1, normAttr.getY(i)));
+      const slope = 1 - ny;
+      const basalt = biomeBasalt[i];
+      const ejecta = biomeEjecta[i];
+      const rim = biomeRim[i];
+      const roadDist = biomeRoadDist[i];
+      const roadEdge = biomeEdge[i];
+      const shoulder =
+        roadDist > roadEdge - 1 && roadDist < roadEdge + 17
+          ? Math.max(0, Math.min(1, 1 - Math.abs(roadDist - (roadEdge + 4.5)) / 12.5))
+          : 0;
+
+      const elevLift = Math.max(-0.1, Math.min(0.14, (vy + 4) / 96));
+      vCol.copy(cHighland).offsetHSL(0, 0, elevLift * 0.48);
+
+      if (basalt > 0.01) vCol.lerp(cBasalt, Math.min(0.64, basalt * 0.66));
+      if (ejecta > 0.01) vCol.lerp(cEjecta, Math.min(0.56, ejecta * 0.52));
+      if (rim > 0.02 && slope < 0.36) vCol.lerp(cEjecta, Math.min(0.36, rim * 0.36));
+
+      if (slope > 0.09) {
+        const strata = 0.89 + 0.11 * Math.sin(vy * 0.65 + Math.sin(vx * 0.04) * 1.3);
+        const cliffMix = Math.min(0.58, (slope - 0.09) * 1.65);
+        vCol.lerp(cCliff, cliffMix);
+        vCol.multiplyScalar(0.92 + strata * 0.12);
+      }
+
+      const colonyDist = Math.hypot(vx - 4, vz + 115);
+      if (colonyDist < 130) vCol.lerp(cColonyDust, (1 - colonyDist / 130) * 0.38);
+
+      if (roadDist < roadEdge + 6) {
+        const rw = Math.max(0, Math.min(1, 1 - (roadDist - roadEdge) / 6));
+        vCol.lerp(cRoadEdge, rw * 0.88);
+      }
+
+      let horOcc = 0;
+      const sunStepDists = [20, 46, 88, 150];
+      for (let s = 0; s < sunStepDists.length; s++) {
+        const sd = sunStepDists[s];
+        const sh = sampleBakedHeight(vx + sunDirVec.x * sd, vz + sunDirVec.z * sd);
+        const rayH = vy + sunDirVec.y * sd;
+        if (sh > rayH + 0.8) {
+          horOcc += Math.min(1, (sh - rayH) / (sd * 0.25 + 6)) * 0.34;
+        }
+      }
+      if (horOcc > 0.01) vCol.lerp(cSolarShadow, Math.min(0.46, horOcc * 0.55));
+
+      const plazaDist = Math.hypot(vx, vz + 8);
+      if (plazaDist < 95) vCol.lerp(cSodiumBounce, Math.pow(1 - plazaDist / 95, 1.8) * 0.22);
+
+      vCol.multiplyScalar(0.62 + 0.38 * cavityAO);
+
+      terrainColors[i * 3] = vCol.r;
+      terrainColors[i * 3 + 1] = vCol.g;
+      terrainColors[i * 3 + 2] = vCol.b;
+
+      terrainData[i * 4] = basalt;
+      terrainData[i * 4 + 1] = ejecta;
+      terrainData[i * 4 + 2] = shoulder;
+      terrainData[i * 4 + 3] = cavityAO;
     }
-
-    // Multi-bounce Scrap Colony warm sodium ambient bounce on plaza floor (zero dynamic PointLights!)
-    const plazaDist = Math.hypot(vx, vz + 8);
-    if (plazaDist < 95) {
-      const sw = Math.pow(1 - plazaDist / 95, 1.8) * 0.22;
-      vCol.lerp(cSodiumBounce, sw);
-    }
-
-    // Bake subtle cavity AO directly into vertex color for smooth geological depth without polka-dot crushing!
-    vCol.multiplyScalar(0.62 + 0.38 * cavityAO);
-
-    terrainColors[i * 3] = vCol.r;
-    terrainColors[i * 3 + 1] = vCol.g;
-    terrainColors[i * 3 + 2] = vCol.b;
-
-    terrainData[i * 4] = basalt;
-    terrainData[i * 4 + 1] = ejecta;
-    terrainData[i * 4 + 2] = shoulder;
-    terrainData[i * 4 + 3] = cavityAO;
+    terrainGeo.setAttribute('color', new THREE.BufferAttribute(terrainColors, 3));
+    terrainGeo.setAttribute('aTerrainData', new THREE.BufferAttribute(terrainData, 4));
+    quantizeTracked(terrainGeo);
   }
-  terrainGeo.setAttribute('color', new THREE.BufferAttribute(terrainColors, 3));
-  terrainGeo.setAttribute('aTerrainData', new THREE.BufferAttribute(terrainData, 4));
-  quantizeTracked(terrainGeo);
 
   let fastTerrainMap: THREE.Texture | null = null;
   if (isSoftwareGl) {
@@ -2160,22 +2207,31 @@ export function buildLunarWorld(
           vec2 pXZDetail = vWorldPosTri.xz * 0.135 + vec2(warp * 0.14, -warp * 0.11);
           float sCliff = 0.068;
 
-          vec3 colX = mix(
-            texture2D(map, vWorldPosTri.zy * sCliff).rgb,
-            texture2D(map, triRot(vWorldPosTri.zy * 0.14)).rgb,
-            0.45
-          );
-          vec3 colY = mix(
-            texture2D(map, pXZMacro).rgb,
-            texture2D(map, pXZDetail).rgb,
-            0.48
-          );
-          vec3 colZ = mix(
-            texture2D(map, vWorldPosTri.xy * sCliff).rgb,
-            texture2D(map, triRot(vWorldPosTri.xy * 0.14)).rgb,
-            0.45
-          );
-          vec3 triAlbedo = colX * twMap.x + colY * twMap.y + colZ * twMap.z;
+          vec3 triAlbedo = vec3(0.0);
+          if (twMap.x > 0.004) {
+            vec3 colX = mix(
+              texture2D(map, vWorldPosTri.zy * sCliff).rgb,
+              texture2D(map, triRot(vWorldPosTri.zy * 0.14)).rgb,
+              0.45
+            );
+            triAlbedo += colX * twMap.x;
+          }
+          if (twMap.y > 0.004) {
+            vec3 colY = mix(
+              texture2D(map, pXZMacro).rgb,
+              texture2D(map, pXZDetail).rgb,
+              0.48
+            );
+            triAlbedo += colY * twMap.y;
+          }
+          if (twMap.z > 0.004) {
+            vec3 colZ = mix(
+              texture2D(map, vWorldPosTri.xy * sCliff).rgb,
+              texture2D(map, triRot(vWorldPosTri.xy * 0.14)).rgb,
+              0.45
+            );
+            triAlbedo += colZ * twMap.z;
+          }
 
           float mnFine = triNoise(vWorldPosTri.xz * 1.15) * 0.52 + triNoise(vWorldPosTri.xz * 3.8) * 0.48;
           float mnMacro = triNoise(vWorldPosTri.xz * 0.044 + vec2(13.7, 7.3));
@@ -2242,10 +2298,10 @@ export function buildLunarWorld(
         `float roughnessFactor = roughness;
         #ifdef USE_ROUGHNESSMAP
           vec3 twR = triWeights(vWorldNormTri);
-          float rX = texture2D(roughnessMap, vWorldPosTri.zy * 0.085).g;
-          float rY = texture2D(roughnessMap, triRot(vWorldPosTri.xz * 0.085)).g;
-          float rZ = texture2D(roughnessMap, vWorldPosTri.xy * 0.085).g;
-          float triRough = rX * twR.x + rY * twR.y + rZ * twR.z;
+          float triRough = 0.0;
+          if (twR.x > 0.004) triRough += texture2D(roughnessMap, vWorldPosTri.zy * 0.085).g * twR.x;
+          if (twR.y > 0.004) triRough += texture2D(roughnessMap, triRot(vWorldPosTri.xz * 0.085)).g * twR.y;
+          if (twR.z > 0.004) triRough += texture2D(roughnessMap, vWorldPosTri.xy * 0.085).g * twR.z;
           // Dark basalt mare floors catch slightly sharper pyroclastic sheen (~0.72); bone dust stays dead matte (~0.98)
           float rBasalt = clamp(vTerrainData.x, 0.0, 1.0);
           float rEjecta = clamp(vTerrainData.y, 0.0, 1.0);
@@ -2260,18 +2316,24 @@ export function buildLunarWorld(
           vec3 twN = triWeights(vWorldNormTri);
           float nScale = 0.092;
           float cliffBoost = 1.0 + smoothstep(0.16, 0.48, 1.0 - clamp(vWorldNormTri.y, 0.0, 1.0)) * 0.42;
-          vec3 tNormX = texture2D(normalMap, vWorldPosTri.zy * nScale).xyz * 2.0 - 1.0;
-          vec3 tNormY = texture2D(normalMap, triRot(vWorldPosTri.xz * nScale)).xyz * 2.0 - 1.0;
-          vec3 tNormZ = texture2D(normalMap, vWorldPosTri.xy * nScale).xyz * 2.0 - 1.0;
-          tNormX.xy *= normalScale * cliffBoost;
-          tNormY.xy *= normalScale;
-          tNormZ.xy *= normalScale * cliffBoost;
-
           vec3 wN = normalize(vWorldNormTri);
-          vec3 nX = vec3(0.0, tNormX.y, tNormX.x);
-          vec3 nY = vec3(tNormY.x, 0.0, tNormY.y);
-          vec3 nZ = vec3(tNormZ.x, tNormZ.y, 0.0);
-          vec3 triWorldN = normalize(wN + nX * twN.x + nY * twN.y + nZ * twN.z);
+          vec3 triWorldN = wN;
+          if (twN.x > 0.004) {
+            vec3 tNormX = texture2D(normalMap, vWorldPosTri.zy * nScale).xyz * 2.0 - 1.0;
+            tNormX.xy *= normalScale * cliffBoost;
+            triWorldN += vec3(0.0, tNormX.y, tNormX.x) * twN.x;
+          }
+          if (twN.y > 0.004) {
+            vec3 tNormY = texture2D(normalMap, triRot(vWorldPosTri.xz * nScale)).xyz * 2.0 - 1.0;
+            tNormY.xy *= normalScale;
+            triWorldN += vec3(tNormY.x, 0.0, tNormY.y) * twN.y;
+          }
+          if (twN.z > 0.004) {
+            vec3 tNormZ = texture2D(normalMap, vWorldPosTri.xy * nScale).xyz * 2.0 - 1.0;
+            tNormZ.xy *= normalScale * cliffBoost;
+            triWorldN += vec3(tNormZ.x, tNormZ.y, 0.0) * twN.z;
+          }
+          triWorldN = normalize(triWorldN);
           normal = normalize(mat3(viewMatrix) * triWorldN);
         #endif`
       )
@@ -2296,6 +2358,7 @@ export function buildLunarWorld(
   worldRoot.add(terrainMesh);
 
   // ── 4b. Distant 360° Lunar Mountain Range Ring (Colossal Hadley-Apennine / Olympus / Europa massifs framing horizon!) ──
+  await maybeYield();
   const mtnRadSegs = isSoftwareGl ? 96 : 224;
   const mtnRingSegs = isSoftwareGl ? 10 : 24;
   const mtnInnerR = Math.max(1560, mapSpan * 1.15);
@@ -2326,9 +2389,7 @@ export function buildLunarWorld(
       const terrace = Math.sin(r1 * 5.2 + rf * 4.0) * 0.04;
       const ridgeShape = r1 * r1 * 0.45 + r2 * r2 * 0.27 + r3 * r3 * 0.15 + r4 * r4 * 0.09 + r5 * 0.04 + terrace;
 
-      let dAng = ang - earthAng;
-      while (dAng > Math.PI) dAng -= Math.PI * 2;
-      while (dAng < -Math.PI) dAng += Math.PI * 2;
+      const dAng = wrapAnglePi(ang - earthAng);
       const earthNotch = 1 - Math.exp(-Math.pow(dAng / 0.22, 2)) * 0.68;
       const flankBoost = Math.exp(-Math.pow((Math.abs(dAng) - 0.36) / 0.13, 2)) * 0.58;
 
@@ -2395,6 +2456,7 @@ export function buildLunarWorld(
   worldRoot.add(mountainMesh);
 
   // ── 5. Sculpted Organic Lunar Sand Track Ribbon ──
+  await maybeYield();
   const n = circuit.samples.length;
   const cols = 9;
   const roadVerts: number[] = [];
@@ -2964,7 +3026,7 @@ export function buildLunarWorld(
     glowPool.position.y = 0.16;
     fg.add(glowPool);
 
-    parent.updateMatrixWorld(true);
+    if (parent !== worldRoot) parent.updateMatrixWorld(true);
     tmpWorldAnchor.set(x, y + flameY + 0.65 * scale, z).applyMatrix4(parent.matrixWorld);
     emberAnchors.push({ x: tmpWorldAnchor.x, y: tmpWorldAnchor.y, z: tmpWorldAnchor.z, scale });
 
@@ -3012,6 +3074,7 @@ export function buildLunarWorld(
     beaconPositions.push({ x: tmpWorldAnchor.x, y: tmpWorldAnchor.y, z: tmpWorldAnchor.z, phase, size });
   };
 
+  const flagTimeUniform = { value: 0 };
   const addTatteredBanner = (
     parent: THREE.Object3D,
     x: number,
@@ -3021,35 +3084,53 @@ export function buildLunarWorld(
     h: number,
     accentHex: string,
     rotY = 0,
-    customTex?: THREE.CanvasTexture
+    customTex?: THREE.Texture
   ) => {
     const geo = trackGeom(new THREE.PlaneGeometry(w, h, 6, 3));
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const baseX = new Float32Array(pos.count);
-    const baseY = new Float32Array(pos.count);
-    for (let i = 0; i < pos.count; i++) {
-      baseX[i] = pos.getX(i);
-      baseY[i] = pos.getY(i);
-    }
+    const phase = x * 0.4 + z * 0.19;
     const mat = trackMat(
-      new THREE.MeshBasicMaterial({
-        map: customTex ?? textures.warFlagMap(accentHex),
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uMap: { value: customTex ?? textures.warFlagMap(accentHex) },
+          uTime: flagTimeUniform,
+          uPhase: { value: phase },
+        },
+        vertexShader: `
+          uniform float uTime;
+          uniform float uPhase;
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            vec3 pos = position;
+            float edge = max(0.0, 0.5 - pos.y * 0.25) + abs(pos.x) * 0.18;
+            pos.z += sin(uTime * 5.2 + uPhase + pos.y * 1.8 + pos.x * 2.1) * 0.22 * edge;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uMap;
+          varying vec2 vUv;
+          void main() {
+            vec4 tex = texture2D(uMap, vUv);
+            if (tex.a < 0.12) discard;
+            gl_FragColor = tex;
+          }
+        `,
         side: THREE.DoubleSide,
         transparent: true,
-        alphaTest: 0.12,
       })
     );
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.set(x, y, z);
     mesh.rotation.y = rotY;
     parent.add(mesh);
-    parent.updateMatrixWorld(true);
+    if (parent !== worldRoot) parent.updateMatrixWorld(true);
     cullWorldTmp.set(x, y, z).applyMatrix4(parent.matrixWorld);
     wavingFlags.push({
       mesh,
-      baseX,
-      baseY,
-      phase: x * 0.4 + z * 0.19,
+      baseX: new Float32Array(0),
+      baseY: new Float32Array(0),
+      phase,
       wx: cullWorldTmp.x,
       wy: cullWorldTmp.y,
       wz: cullWorldTmp.z,
@@ -3057,6 +3138,8 @@ export function buildLunarWorld(
   };
 
   // ── 6. Supercharged Scrap Colony Start/Finish Gantries (Floodlight Cones, Checkered Banner, Radar, Beacons) ──
+  await maybeYield();
+  const gantryLightAnchors: Array<{ x: number; y: number; z: number }> = [];
   const buildGantry = (sPos: number, signLabel: string, isFinish: boolean) => {
     const smp = circuit.getSampleAtS(sPos);
     const g = new THREE.Group();
@@ -3168,9 +3251,9 @@ export function buildLunarWorld(
       g.add(beamPivot);
 
       if (isFinish && !isSoftwareGl) {
-        const fLight = new THREE.PointLight(0xff822c, 34, 52, 1.6);
-        fLight.position.set(side * (smp.halfWidth - 1.0), 5.6, 3.8);
-        g.add(fLight);
+        g.updateMatrixWorld(true);
+        tmpWorldAnchor.set(side * (smp.halfWidth - 1.0), 5.6, 3.8).applyMatrix4(g.matrixWorld);
+        gantryLightAnchors.push({ x: tmpWorldAnchor.x, y: tmpWorldAnchor.y, z: tmpWorldAnchor.z });
       }
     }
 
@@ -3370,6 +3453,7 @@ export function buildLunarWorld(
   buildGantry(circuit.totalLength - 220, 'EARTHRISE STRAIGHT', false);
 
   // ── 6b. Iconic Wasteland Skyline: Cooling Towers, Construction Cranes, Habitat Domes, Landers, Rovers, Reactor Pylons ──
+  await maybeYield();
   const domeInteriorMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x0c0a09,
@@ -3770,6 +3854,7 @@ export function buildLunarWorld(
   buildHabitatDome(-46, 130, 17, 0.5, 0.9);
 
   // Crashed Apollo Lunar Landers
+  await maybeYield();
   const buildCrashedLander = (x: number, z: number, tiltX: number, tiltZ: number) => {
     const y = circuit.terrainHeightAt(x, z);
     const lg = new THREE.Group();
@@ -3847,6 +3932,7 @@ export function buildLunarWorld(
   buildCrashedLander(250, -300, 0.55, 0.22);
 
   // Bare tubular Lunar Rover Skeleton Wrecks
+  await maybeYield();
   const roverWheelGeo = trackGeom(new THREE.TorusGeometry(0.62, 0.16, 6, 12));
   const roverSpokeGeo = trackGeom(new THREE.BoxGeometry(1.18, 0.08, 0.08));
   const buildRoverSkeleton = (x: number, z: number, rotY: number, tiltZ: number) => {
@@ -3932,6 +4018,7 @@ export function buildLunarWorld(
   }
 
   // Tilted lattice comm towers with blinking red aviation warning beacons!
+  await maybeYield();
   const buildCommTower = (x: number, z: number, height: number, tiltX: number, tiltZ: number) => {
     const y = circuit.terrainHeightAt(x, z);
     const tg = new THREE.Group();
@@ -4105,6 +4192,7 @@ export function buildLunarWorld(
   }
 
   // Dramatic Canyon Rock Arches framing the horizon & towering cleanly above Bone Pass entry!
+  await maybeYield();
   const buildCanyonArch = (x: number, z: number, span: number, archH: number, thick: number, yaw: number, seed: number) => {
     const r = mulberry32(seed);
     const baseY = Math.min(
@@ -4175,6 +4263,7 @@ export function buildLunarWorld(
   buildCanyonArch(110, 980, 152, 76, 10.6, 0.14, 5557);
 
   // ── 7. Track Surface Readability: Marker Posts, Hazard Barriers, Tire Walls, Apex Chevrons & Solar Flares ──
+  await maybeYield();
   const markerRng = mulberry32(3141);
   const postGeo = trackGeom(new THREE.CylinderGeometry(0.11, 0.16, 2.8, 6));
   const lampGeo = trackGeom(new THREE.BoxGeometry(0.46, 0.30, 0.56));
@@ -4447,7 +4536,7 @@ export function buildLunarWorld(
   worldRoot.add(jumpBoard);
   for (const side of [-1, 1]) {
     const fz = lipSmp.position.z + side * (lipSmp.halfWidth + 1.4);
-    addBurningFlare(scene, lipSmp.position.x, lipSmp.position.y, fz, 1.4, true, true);
+    addBurningFlare(worldRoot, lipSmp.position.x, lipSmp.position.y, fz, 1.4, true, true);
     registerCollider(lipSmp.position.x, fz, 1.1, lipSmp.position.y - 1, lipSmp.position.y + 3.2, 'pillar', true);
   }
 
@@ -4498,6 +4587,7 @@ export function buildLunarWorld(
   worldRoot.add(beaconCoreInst, beaconHaloInst);
 
   // Single batched GPU ember-spark particle cloud rising from ALL fire-barrel braziers!
+  await maybeYield();
   const embersPerFlare = isSoftwareGl ? 6 : 12;
   const totalEmbers = Math.max(1, emberAnchors.length * embersPerFlare);
   const emberOrigin = new Float32Array(totalEmbers * 3);
@@ -4560,9 +4650,14 @@ export function buildLunarWorld(
   worldRoot.add(emberPoints);
 
   // ── 8. Scattered Instanced Lunar Rocks (3 archetypes + crater rim aprons + GPU dithered LOD) ──
+  await maybeYield();
   const rockRng = mulberry32(8842);
   const makeLunarRockGeo = (detail: number, seed: number, squashY: number, ridgeAmp: number): THREE.BufferGeometry => {
-    const g = trackGeom(new THREE.IcosahedronGeometry(1.0, detail));
+    const raw = new THREE.IcosahedronGeometry(1.0, detail);
+    raw.deleteAttribute('normal');
+    // Index shared vertices (~5x fewer VS invocations at exact same rockDetail=2 poly count!)
+    const g = trackGeom(mergeVertices(raw, 1e-4));
+    raw.dispose();
     const p = g.attributes.position as THREE.BufferAttribute;
     const r = mulberry32(seed);
     const planes: Array<{ nx: number; ny: number; nz: number; d: number }> = [];
@@ -4703,6 +4798,7 @@ export function buildLunarWorld(
     }
   }
   for (let attempt = 0; attempt < 4600 && (bPlaced < boulderCapTotal || slPlaced < slabCapTotal || ocPlaced < outcropCapTotal); attempt++) {
+    if (attempt > 0 && (attempt & 255) === 0) await maybeYield();
     const rx = (rockRng() - 0.5) * 2650 + qCentroidX;
     const rz = (rockRng() - 0.5) * 2650 + qCentroidZ;
     const q = circuit.querySurface(rx, rz);
@@ -4726,6 +4822,7 @@ export function buildLunarWorld(
 
   const quadrantRockGroups: Array<{ grp: THREE.Group; sphere: THREE.Sphere }> = [];
   for (let qIdx = 0; qIdx < 4; qIdx++) {
+    await maybeYield();
     const bkt = rockBuckets[qIdx];
     const qGrp = new THREE.Group();
     const fillRockInst = (geo: THREE.BufferGeometry, list: RockPlacement[]) => {
@@ -5249,18 +5346,21 @@ export function buildLunarWorld(
           float edgeMask = smoothstep(1.0, 0.28, r);
           if (edgeMask < 0.01) discard;
 
+          // Reject fragments outside fade range before running 2x 3-octave dbFbm (24 hashes/px)
+          vec3 toFrag = vWorldPos - uCamPos;
+          float camDist = length(toFrag);
+          float nearFade = smoothstep(5.0, 22.0, camDist);
+          float farFade = 1.0 - smoothstep(uMaxDist * 0.55, uMaxDist, camDist);
+          if (nearFade * farFade < 0.005) discard;
+
           vec2 flowUv = vWorldPos.xz * 0.019 + vec2(uTime * 0.032, -uTime * 0.018);
           float nA = ${isSoftwareGl ? 'dbNoise(flowUv)' : 'dbFbm(flowUv)'};
           float nB = ${isSoftwareGl ? 'dbNoise(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025))' : 'dbFbm(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025))'};
           float billow = smoothstep(0.32, 0.80, nA * 0.6 + nB * 0.48);
 
           // Grazing Apollo-sun Mie forward scattering (golden-bone backlit crest vs obsidian underside!)
-          vec3 toFrag = vWorldPos - uCamPos;
-          float camDist = length(toFrag);
           vec3 viewDir = toFrag / max(0.001, camDist);
           float mie = pow(max(0.0, dot(viewDir, normalize(uSunDir))), 3.5);
-          float nearFade = smoothstep(5.0, 22.0, camDist);
-          float farFade = 1.0 - smoothstep(uMaxDist * 0.55, uMaxDist, camDist);
 
           vec3 shadowCol = vec3(${pal.dustBankShadowRgb[0].toFixed(2)}, ${pal.dustBankShadowRgb[1].toFixed(2)}, ${pal.dustBankShadowRgb[2].toFixed(2)});
           vec3 litCol = vec3(${pal.dustBankLitRgb[0].toFixed(2)}, ${pal.dustBankLitRgb[1].toFixed(2)}, ${pal.dustBankLitRgb[2].toFixed(2)});
@@ -5380,6 +5480,7 @@ export function buildLunarWorld(
   }
 
   // ── 12. Baked Zero-Cost Scrap Colony Ground Lightmap & Single-Draw-Call Distant Billboard Impostors ──
+  await maybeYield();
   const colonyLightmapTex =
     textures.colonyLightmap ??
     makeWorldTexture(256, 256, (ctx, w, h) => {
@@ -5420,6 +5521,7 @@ export function buildLunarWorld(
   worldRoot.add(colonyLightmapMesh);
 
   // Single-draw-call InstancedMesh cylindrical billboard impostors framing distant lunar horizon (340m–1180m)
+  await maybeYield();
   const impostorCount = isSoftwareGl ? 120 : 280;
   const impostorGeo = trackGeom(new THREE.PlaneGeometry(1, 1));
   // Shift card base to y = 0 so scaling anchors directly on the lunar terrain floor
@@ -5593,7 +5695,6 @@ export function buildLunarWorld(
   const dynamicWorldObjs = new Set<THREE.Object3D>();
   for (let i = 0; i < swayingChains.length; i++) dynamicWorldObjs.add(swayingChains[i].grp);
   for (let i = 0; i < rotatingRadars.length; i++) dynamicWorldObjs.add(rotatingRadars[i].obj);
-  for (let i = 0; i < reactorEntries.length; i++) dynamicWorldObjs.add(reactorEntries[i].grp);
   for (let i = 0; i < flareClusters.length; i++) dynamicWorldObjs.add(flareClusters[i].grp);
   for (let i = 0; i < flareSmokePuffs.length; i++) dynamicWorldObjs.add(flareSmokePuffs[i].mesh);
   for (let i = 0; i < dustBankEntries.length; i++) dynamicWorldObjs.add(dustBankEntries[i].mesh);
@@ -5601,10 +5702,16 @@ export function buildLunarWorld(
   for (let i = 0; i < colonyDustWisps.length; i++) dynamicWorldObjs.add(colonyDustWisps[i].mesh);
   for (let i = 0; i < boostZones.length; i++) dynamicWorldObjs.add(boostZones[i].mesh);
   for (let i = 0; i < cullableLandmarks.length; i++) {
+    await maybeYield();
     batchSubtreeStaticMeshes(cullableLandmarks[i].obj, dynamicWorldObjs);
   }
 
   return {
+    root: worldRoot,
+    disposables,
+    backgroundHex: worldBgHex,
+    fog: worldFog,
+    gantryLightAnchors,
     earthGroup,
     flareLights,
     boostZones,
@@ -5692,11 +5799,11 @@ export function buildLunarWorld(
       } else {
         const earthRotY = -1.3 + time * 0.0038;
         const cloudRotY = -0.6 + time * 0.0062;
-        earthMesh.rotation.y = earthRotY;
-        earthClouds.rotation.y = cloudRotY;
+        if (earthMesh) earthMesh.rotation.y = earthRotY;
+        if (earthClouds) earthClouds.rotation.y = cloudRotY;
         earthUniforms.uCloudDeltaU.value = (cloudRotY - earthRotY) / (Math.PI * 2);
         earthUniforms.uTime.value = time;
-        orbitalSpinner.rotation.y = time * 0.018;
+        if (orbitalSpinner) orbitalSpinner.rotation.y = time * 0.018;
       }
 
       // Spatial landmark & 4-quadrant boulder culling (95m shadow proximity guard!)
@@ -5842,20 +5949,9 @@ export function buildLunarWorld(
         }
       }
 
-      // Fluttering tattered colony & checkered banners (skip vertex upload when culled or in SMOOTH!)
-      if (!isUltraSmooth) {
-        for (let i = 0; i < wavingFlags.length; i++) {
-          const wf = wavingFlags[i];
-          if (!inView(wf.wx, wf.wy, wf.wz, 14, detailAnimDist, false)) continue;
-          const attr = wf.mesh.geometry.attributes.position as THREE.BufferAttribute;
-          for (let v = 0; v < attr.count; v++) {
-            const bx = wf.baseX[v];
-            const by = wf.baseY[v];
-            const edge = Math.max(0, 0.5 - by * 0.25) + Math.abs(bx) * 0.18;
-            attr.setZ(v, Math.sin(time * 5.2 + wf.phase + by * 1.8 + bx * 2.1) * 0.22 * edge);
-          }
-          attr.needsUpdate = true;
-        }
+      // Fluttering tattered colony & checkered banners animated 100% on GPU (zero CPU vertex uploads!)
+      if (!isUltraSmooth && wavingFlags.length > 0) {
+        flagTimeUniform.value = time;
       }
 
       // Giant sunlit dust devils drifting slowly across wasteland plains (hidden in SMOOTH!)
