@@ -149,6 +149,8 @@ export class HelmetAudioEngine {
   private noiseBuffer: AudioBuffer | null = null;
   private muted = false;
   private initialized = false;
+  private unlocking = false;
+  private disposed = false;
   private activeProfile: EngineAudioProfile = 'v8';
   private drumTimer = 0;
   private drumStep = 0;
@@ -162,7 +164,14 @@ export class HelmetAudioEngine {
   private whooshCooldown = 0;
 
   public unlock(): void {
+    if (this.disposed) return;
     if (this.initialized) {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+      return;
+    }
+    if (this.unlocking) {
       if (this.ctx && this.ctx.state === 'suspended') {
         void this.ctx.resume();
       }
@@ -175,43 +184,76 @@ export class HelmetAudioEngine {
     ) {
       return;
     }
+    this.unlocking = true;
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        this.unlocking = false;
+        return;
+      }
+      // Create & resume AudioContext immediately inside the user gesture;
+      // defer heavy buffer synthesis & node graph wiring across micro-slices so Start click stays responsive!
       this.ctx = new AudioCtx();
+      if (this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+      void this.finishAsyncAudioSetup(this.ctx);
+    } catch {
+      this.unlocking = false;
+    }
+  }
 
-      this.masterGain = this.ctx.createGain();
+  private async finishAsyncAudioSetup(ctx: AudioContext): Promise<void> {
+    const yieldTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    try {
+      await yieldTick();
+      if (this.disposed || this.ctx !== ctx) return;
+
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : 0.44;
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.connect(ctx.destination);
 
-      // Shared white noise buffer for radio static, turbo flutter, nitro whoosh, dust hiss, pops, rattle & drums
-      const len = Math.floor(this.ctx.sampleRate * 1.6);
-      this.noiseBuffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      // Slice white-noise buffer generation (~1.6s) into ~16k-sample chunks
+      const len = Math.floor(ctx.sampleRate * 1.6);
+      this.noiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
       const data = this.noiseBuffer.getChannelData(0);
-      for (let i = 0; i < len; i++) {
-        data[i] = Math.random() * 2 - 1;
+      const chunk = 16384;
+      for (let start = 0; start < len; start += chunk) {
+        const end = Math.min(len, start + chunk);
+        for (let i = start; i < end; i++) {
+          data[i] = Math.random() * 2 - 1;
+        }
+        if (end < len) {
+          await yieldTick();
+          if (this.disposed || this.ctx !== ctx) return;
+        }
       }
 
+      await yieldTick();
+      if (this.disposed || this.ctx !== ctx || !this.masterGain) return;
+
       // Helmet-radio chain: oscillators -> brap/pulse mod -> waveshaper -> lowpass -> helmet formant -> gain
-      this.brapGain = this.ctx.createGain();
+      this.brapGain = ctx.createGain();
       this.brapGain.gain.value = 1.0;
 
-      this.engineShaper = this.ctx.createWaveShaper();
+      this.engineShaper = ctx.createWaveShaper();
       this.engineShaper.curve = makeSoftClipCurve(3.8);
       this.engineShaper.oversample = '2x';
 
-      this.engineFilter = this.ctx.createBiquadFilter();
+      this.engineFilter = ctx.createBiquadFilter();
       this.engineFilter.type = 'lowpass';
       this.engineFilter.frequency.value = 340;
       this.engineFilter.Q.value = 2.6;
 
-      this.helmetFormant = this.ctx.createBiquadFilter();
+      this.helmetFormant = ctx.createBiquadFilter();
       this.helmetFormant.type = 'peaking';
       this.helmetFormant.frequency.value = 460;
       this.helmetFormant.Q.value = 1.9;
       this.helmetFormant.gain.value = 4.5;
 
-      this.engineGain = this.ctx.createGain();
+      this.engineGain = ctx.createGain();
       this.engineGain.gain.value = 0.0;
 
       this.brapGain.connect(this.engineShaper);
@@ -220,38 +262,41 @@ export class HelmetAudioEngine {
       this.helmetFormant.connect(this.engineGain);
       this.engineGain.connect(this.masterGain);
 
+      await yieldTick();
+      if (this.disposed || this.ctx !== ctx || !this.brapGain || !this.engineFilter || !this.masterGain || !this.noiseBuffer) return;
+
       // Primary engine oscillators (dynamically switched between V8 & 13B twin-rotor Wankel profiles)
-      this.v8Osc1 = this.ctx.createOscillator();
+      this.v8Osc1 = ctx.createOscillator();
       this.v8Osc1.type = 'sawtooth';
       this.v8Osc1.frequency.value = 52;
       this.v8Osc1.connect(this.brapGain);
       this.v8Osc1.start();
 
-      this.v8Osc2 = this.ctx.createOscillator();
+      this.v8Osc2 = ctx.createOscillator();
       this.v8Osc2.type = 'triangle';
       this.v8Osc2.frequency.value = 26;
       this.v8Osc2.connect(this.brapGain);
       this.v8Osc2.start();
 
-      this.v8Osc3 = this.ctx.createOscillator();
+      this.v8Osc3 = ctx.createOscillator();
       this.v8Osc3.type = 'square';
       this.v8Osc3.frequency.value = 78;
-      this.gritGain = this.ctx.createGain();
+      this.gritGain = ctx.createGain();
       this.gritGain.gain.value = 0.16;
       this.v8Osc3.connect(this.gritGain);
       this.gritGain.connect(this.brapGain);
       this.v8Osc3.start();
 
       // Dual-harmonic supercharger / turbo spool whine
-      this.scOsc = this.ctx.createOscillator();
+      this.scOsc = ctx.createOscillator();
       this.scOsc.type = 'sine';
       this.scOsc.frequency.value = 290;
-      this.scHarmonic = this.ctx.createOscillator();
+      this.scHarmonic = ctx.createOscillator();
       this.scHarmonic.type = 'triangle';
       this.scHarmonic.frequency.value = 580;
-      const scHarmGain = this.ctx.createGain();
+      const scHarmGain = ctx.createGain();
       scHarmGain.gain.value = 0.24;
-      this.scGain = this.ctx.createGain();
+      this.scGain = ctx.createGain();
       this.scGain.gain.value = 0.0;
       this.scOsc.connect(this.scGain);
       this.scHarmonic.connect(scHarmGain);
@@ -261,13 +306,13 @@ export class HelmetAudioEngine {
       this.scHarmonic.start();
 
       // Subtle low-frequency helmet vacuum hull resonance hum
-      this.hullOsc = this.ctx.createOscillator();
+      this.hullOsc = ctx.createOscillator();
       this.hullOsc.type = 'sine';
       this.hullOsc.frequency.value = 44;
-      this.hullFilter = this.ctx.createBiquadFilter();
+      this.hullFilter = ctx.createBiquadFilter();
       this.hullFilter.type = 'lowpass';
       this.hullFilter.frequency.value = 95;
-      this.hullGain = this.ctx.createGain();
+      this.hullGain = ctx.createGain();
       this.hullGain.gain.value = 0.0;
       this.hullOsc.connect(this.hullFilter);
       this.hullFilter.connect(this.hullGain);
@@ -275,14 +320,14 @@ export class HelmetAudioEngine {
       this.hullOsc.start();
 
       // Bandpassed radio static carrier loop
-      this.staticSrc = this.ctx.createBufferSource();
+      this.staticSrc = ctx.createBufferSource();
       this.staticSrc.buffer = this.noiseBuffer;
       this.staticSrc.loop = true;
-      const bp = this.ctx.createBiquadFilter();
+      const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
       bp.frequency.value = 1950;
       bp.Q.value = 1.6;
-      this.staticGain = this.ctx.createGain();
+      this.staticGain = ctx.createGain();
       this.staticGain.gain.value = 0.0;
       this.staticSrc.connect(bp);
       bp.connect(this.staticGain);
@@ -293,6 +338,8 @@ export class HelmetAudioEngine {
       this.initialized = true;
     } catch {
       // Ignore Web Audio init restrictions
+    } finally {
+      this.unlocking = false;
     }
   }
 
@@ -856,6 +903,8 @@ export class HelmetAudioEngine {
     this.masterGain = null;
     this.noiseBuffer = null;
     this.initialized = false;
+    this.unlocking = false;
+    this.disposed = true;
 
     if (this.ctx) {
       void this.ctx.close();
