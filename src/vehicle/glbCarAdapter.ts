@@ -261,7 +261,7 @@ function createGlbBeamMaterial(colorHex: number, opacity: number): THREE.ShaderM
  * Gently adds dual-tone Fresnel lunar rimlight (Sapphire Earthshine + Warm Apollo Sun)
  * to opaque non-emissive, non-transmissive glTF PBR materials without altering livery textures.
  */
-function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial): void {
+function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial): boolean {
   const isPhys = mat instanceof THREE.MeshPhysicalMaterial;
   const hasTransmission = isPhys && (mat.transmission ?? 0) > 0.01;
   if (
@@ -272,7 +272,7 @@ function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysica
     mat.emissiveIntensity > 0.25 ||
     mat.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile
   ) {
-    return;
+    return false;
   }
   const prevKey = mat.customProgramCacheKey?.bind(mat);
   mat.customProgramCacheKey = () => `${prevKey ? prevKey() : ''}|glb_lunar_rim_v1`;
@@ -321,6 +321,7 @@ function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysica
         #include <opaque_fragment>`
       );
   };
+  return true;
 }
 
 function tunePrototypeMaterials(root: THREE.Group): void {
@@ -354,8 +355,9 @@ function tunePrototypeMaterials(root: THREE.Group): void {
           }
           // Preserve transmission / glass transparency untouched
         }
-        applySubtleLunarRim(rawMat);
-        rawMat.needsUpdate = true;
+        if (applySubtleLunarRim(rawMat)) {
+          rawMat.needsUpdate = true;
+        }
       }
     }
     mesh.castShadow = !hasGlassLike;
@@ -377,45 +379,81 @@ function buildPrototype(
   // Use precise=true so tilted Sketchfab child nodes do not inflate AABB corners!
   const rawBox = new THREE.Box3().setFromObject(rawScene, true);
   const rawSize = rawBox.getSize(new THREE.Vector3());
+  const rawCenter = rawBox.getCenter(new THREE.Vector3());
 
   const pivot = new THREE.Group();
   pivot.add(rawScene);
 
   // Align longest horizontal axis lengthwise along Z, then apply standard glTF +Z -> Lunar -Z flip + defaultYaw
-  let autoRotY = Math.PI + defaultYaw;
-  if (rawSize.x > rawSize.z) {
-    autoRotY += Math.PI / 2;
-  }
+  const swapXZ = rawSize.x > rawSize.z;
+  const autoRotY = Math.PI + defaultYaw + (swapXZ ? Math.PI / 2 : 0);
   pivot.rotation.y = autoRotY;
   pivot.updateMatrixWorld(true);
 
-  const rotBox = new THREE.Box3().setFromObject(pivot, true);
-  const rotSize = rotBox.getSize(new THREE.Vector3());
-  const horizLen = Math.max(0.01, rotSize.z);
-  const uniformScale = targetLength / horizLen;
-  pivot.scale.setScalar(uniformScale);
-  pivot.updateMatrixWorld(true);
+  // Exact O(1) rotated/scaled/translated bounds for axis-aligned defaultYaw; fall back to 1 extra scan only for oblique yaw
+  let finalSize: THREE.Vector3;
+  let finalCenter: THREE.Vector3;
+  let finalMinY: number;
+  let normBoxMinZ: number;
+  let normBoxMaxZ: number;
+  let normBoxMaxY: number;
+  if (Math.abs(defaultYaw) < 1e-6) {
+    const rotLenZ = swapXZ ? rawSize.x : rawSize.z;
+    const rotWidthX = swapXZ ? rawSize.z : rawSize.x;
+    const uniformScale = targetLength / Math.max(0.01, rotLenZ);
+    pivot.scale.setScalar(uniformScale);
 
-  const finalBox = new THREE.Box3().setFromObject(pivot, true);
-  const finalSize = finalBox.getSize(new THREE.Vector3());
-  const finalCenter = finalBox.getCenter(new THREE.Vector3());
+    const cosY = Math.cos(autoRotY);
+    const sinY = Math.sin(autoRotY);
+    const rcx = (rawCenter.x * cosY + rawCenter.z * sinY) * uniformScale;
+    const rcz = (-rawCenter.x * sinY + rawCenter.z * cosY) * uniformScale;
+    const rMinY = rawBox.min.y * uniformScale;
 
-  // Center X & Z, rest tire bottoms cleanly at y = 0.02 above roadbed
-  pivot.position.set(-finalCenter.x, -finalBox.min.y + 0.02, -finalCenter.z);
-  pivot.updateMatrixWorld(true);
+    pivot.position.set(-rcx, -rMinY + 0.02, -rcz);
+    pivot.updateMatrixWorld(true);
 
-  const normBox = new THREE.Box3().setFromObject(pivot, true);
+    finalSize = new THREE.Vector3(
+      rotWidthX * uniformScale,
+      rawSize.y * uniformScale,
+      rotLenZ * uniformScale
+    );
+    finalCenter = new THREE.Vector3(0, finalSize.y * 0.5 + 0.02, 0);
+    finalMinY = 0.02;
+    normBoxMaxY = finalSize.y + 0.02;
+    normBoxMinZ = -finalSize.z * 0.5;
+    normBoxMaxZ = finalSize.z * 0.5;
+  } else {
+    const rotBox = new THREE.Box3().setFromObject(pivot, true);
+    const rotSize = rotBox.getSize(new THREE.Vector3());
+    const uniformScale = targetLength / Math.max(0.01, rotSize.z);
+    pivot.scale.setScalar(uniformScale);
+    const rotCenter = rotBox.getCenter(new THREE.Vector3());
+    pivot.position.set(
+      -rotCenter.x * uniformScale,
+      -rotBox.min.y * uniformScale + 0.02,
+      -rotCenter.z * uniformScale
+    );
+    pivot.updateMatrixWorld(true);
+    finalSize = rotSize.multiplyScalar(uniformScale);
+    finalCenter = new THREE.Vector3(0, finalSize.y * 0.5 + 0.02, 0);
+    finalMinY = 0.02;
+    normBoxMaxY = finalSize.y + 0.02;
+    normBoxMinZ = -finalSize.z * 0.5;
+    normBoxMaxZ = finalSize.z * 0.5;
+  }
+  void finalCenter;
+
   const halfW = Math.max(0.75, finalSize.x * 0.5);
-  const height = Math.max(0.95, normBox.max.y);
-  const frontZ = normBox.min.z;
-  const rearZ = normBox.max.z;
+  const height = Math.max(0.95, normBoxMaxY);
+  const frontZ = normBoxMinZ;
+  const rearZ = normBoxMaxZ;
 
   const group = new THREE.Group();
   group.add(pivot);
   tunePrototypeMaterials(group);
 
   const rotDeg = Math.round(((autoRotY * 180) / Math.PI) % 360);
-  const rawInfo = `raw=[${rawSize.x.toFixed(2)},${rawSize.y.toFixed(2)},${rawSize.z.toFixed(2)}] norm=[${finalSize.x.toFixed(2)},${finalSize.y.toFixed(2)},${finalSize.z.toFixed(2)}] yaw=${rotDeg}deg minY=${normBox.min.y.toFixed(3)}`;
+  const rawInfo = `raw=[${rawSize.x.toFixed(2)},${rawSize.y.toFixed(2)},${rawSize.z.toFixed(2)}] norm=[${finalSize.x.toFixed(2)},${finalSize.y.toFixed(2)},${finalSize.z.toFixed(2)}] yaw=${rotDeg}deg minY=${finalMinY.toFixed(3)}`;
   console.info(`[glbCarAdapter] Loaded ${url} ${rawInfo}`);
 
   return { group, halfW, height, frontZ, rearZ, targetLength, rawInfo };
