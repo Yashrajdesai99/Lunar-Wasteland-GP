@@ -11,6 +11,7 @@ import {
   type TextureSuiteId,
 } from './textureSuites';
 import { runTextureJobsInWorkers, supportsTextureWorkers } from './textureWorkerPool';
+import { loadCachedSuiteBitmaps, saveCachedSuiteFromBitmaps } from './indexedDbTextureCache';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -1153,6 +1154,16 @@ const WORKER_SUITES: readonly TextureSuiteId[] = [
   'dust',
 ];
 
+const SUITE_COUNTS: Record<TextureSuiteId, number> = {
+  regolith: 4,
+  track: 2,
+  earth: 2,
+  dust: 1,
+  rust: 6,
+  paint: 5,
+  trim: 4,
+};
+
 export async function createProceduralTexturesAsync(
   maxAnisotropy = 4,
   onProgress?: (completed: number, total: number) => void
@@ -1161,14 +1172,47 @@ export async function createProceduralTexturesAsync(
     return createProceduralTextures(maxAnisotropy);
   }
   try {
-    const raw = await runTextureJobsInWorkers(
-      WORKER_SUITES.map((suite) => ({ suite })),
-      onProgress
-    );
     const bySuite = new Map<TextureSuiteId, ImageBitmap[]>();
-    for (let i = 0; i < WORKER_SUITES.length; i++) {
-      bySuite.set(WORKER_SUITES[i], raw[i]);
+    const missing: TextureSuiteId[] = [];
+    let completed = 0;
+
+    // 1. Check versioned IndexedDB cache first (skips worker CPU baking on repeat visits!)
+    await Promise.all(
+      WORKER_SUITES.map(async (suite) => {
+        const hit = await loadCachedSuiteBitmaps(suite, SUITE_COUNTS[suite]);
+        if (hit) {
+          bySuite.set(suite, hit);
+          completed++;
+          onProgress?.(completed, WORKER_SUITES.length);
+        } else {
+          missing.push(suite);
+        }
+      })
+    );
+
+    // 2. Bake only uncached suites in parallel Web Workers
+    if (missing.length > 0) {
+      const baseDone = completed;
+      const raw = await runTextureJobsInWorkers(
+        missing.map((suite) => ({ suite })),
+        (done) => onProgress?.(baseDone + done, WORKER_SUITES.length)
+      );
+      for (let i = 0; i < missing.length; i++) {
+        bySuite.set(missing[i], raw[i]);
+      }
+      // Persist newly baked suites in background after boot settles (never stalls boot/countdown)
+      if (typeof window !== 'undefined') {
+        const entries = missing.map((suite, i) => [suite, raw[i]] as const);
+        window.setTimeout(() => {
+          void (async () => {
+            for (const [suite, bitmaps] of entries) {
+              await saveCachedSuiteFromBitmaps(suite, bitmaps);
+            }
+          })();
+        }, 2000);
+      }
     }
+
     return assembleProceduralPack(maxAnisotropy, {
       regolith: bySuite.get('regolith')!,
       track: bySuite.get('track')!,
