@@ -68,6 +68,7 @@ export class PlayerVehiclePhysics {
   public worldRadius = 1520;
   public solidResolver: SolidColliderResolver | null = null;
   private readonly solidHit: SolidCollisionOut = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
+  private readonly slopeOut = { slopePitch: 0, slopeRoll: 0, normalY: 1, nx: 0, nz: 0 };
   private circuit: CraterCircuit;
   private stuckTimer = 0;
   private gapStuckTimer = 0;
@@ -222,7 +223,7 @@ export class PlayerVehiclePhysics {
     const t = Math.min(1, (roadDist - (surface.halfWidth + 4.0)) / 10.0);
     const smooth = t * t * (3 - 2 * t);
     // Offset slightly (+0.08m) so tires ride cleanly atop the rendered regolith terrain mesh!
-    const terrY = this.circuit.terrainHeightAt(x, z) + 0.08;
+    const terrY = this.circuit.terrainHeightAt(x, z, surface.sampleIndex) + 0.08;
     return surface.groundY * (1 - smooth) + terrY * smooth;
   }
 
@@ -235,22 +236,26 @@ export class PlayerVehiclePhysics {
     rightZ: number,
     surface: ReturnType<CraterCircuit['querySurface']>
   ): { slopePitch: number; slopeRoll: number; normalY: number; nx: number; nz: number } {
+    const out = this.slopeOut;
     if (!this.offRoadRoam || !surface.offTrack) {
-      const roadPitch = Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
-      return { slopePitch: roadPitch, slopeRoll: surface.right.y, normalY: surface.surfaceNormal.y, nx: surface.surfaceNormal.x, nz: surface.surfaceNormal.z };
+      out.slopePitch = Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
+      out.slopeRoll = surface.right.y;
+      out.normalY = surface.surfaceNormal.y;
+      out.nx = surface.surfaceNormal.x;
+      out.nz = surface.surfaceNormal.z;
+      return out;
     }
-    const n = this.circuit.terrainNormalAt(x, z, 2.2);
+    const n = this.circuit.terrainNormalAt(x, z, 2.2, surface.sampleIndex);
     // Upward tilt along car forward axis: climbing uphill -> positive slopePitch
     const fwdClimb = -(fwdX * n.x + fwdZ * n.z);
     // Roll tilt along car right axis: ground tilted up on left -> positive roll
     const rightTilt = -(rightX * n.x + rightZ * n.z);
-    return {
-      slopePitch: Math.atan2(fwdClimb, Math.max(0.22, n.y)),
-      slopeRoll: Math.atan2(rightTilt, Math.max(0.22, n.y)),
-      normalY: n.y,
-      nx: n.x,
-      nz: n.z,
-    };
+    out.slopePitch = Math.atan2(fwdClimb, Math.max(0.22, n.y));
+    out.slopeRoll = Math.atan2(rightTilt, Math.max(0.22, n.y));
+    out.normalY = n.y;
+    out.nx = n.x;
+    out.nz = n.z;
+    return out;
   }
 
   public step(rawDt: number, input: InputState, racingActive: boolean, isDrafting = false): void {
