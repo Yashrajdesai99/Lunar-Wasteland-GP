@@ -2876,6 +2876,11 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
 
   const flagGeo = new THREE.PlaneGeometry(1.48, 0.72, 12, 4);
   flagGeo.translate(0.74, 0, 0);
+  const flagUniforms = {
+    uFlagTime: { value: 0 },
+    uFlagWaveSpeed: { value: 8.2 },
+    uFlagWaveAmp: { value: 0.058 },
+  };
   const flagMat = new THREE.MeshStandardMaterial({
     map: textures.warFlagMap(archetype === 'player' ? '#C75B21' : accentHex),
     alphaTest: 0.4,
@@ -2883,6 +2888,30 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     metalness: 0.05,
     side: THREE.DoubleSide,
   });
+  flagMat.customProgramCacheKey = () => 'war-car-flag-wave-v1';
+  flagMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uFlagTime = flagUniforms.uFlagTime;
+    shader.uniforms.uFlagWaveSpeed = flagUniforms.uFlagWaveSpeed;
+    shader.uniforms.uFlagWaveAmp = flagUniforms.uFlagWaveAmp;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform float uFlagTime;
+uniform float uFlagWaveSpeed;
+uniform float uFlagWaveAmp;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+float flagDist = transformed.x;
+float flagVy = transformed.y;
+float flagPrimary = sin(uFlagTime * uFlagWaveSpeed - flagDist * 4.1) * uFlagWaveAmp;
+float flagSecondary = sin(uFlagTime * (uFlagWaveSpeed * 2.15) - flagDist * 8.6 + flagVy * 3.4) * uFlagWaveAmp * 0.34;
+float flagTipWhip = cos(uFlagTime * (uFlagWaveSpeed * 1.4) + flagVy * 2.2) * 0.022 * flagDist * flagDist;
+transformed.z += (flagPrimary + flagSecondary) * flagDist + flagTipWhip;`
+      );
+  };
   const flagMesh = new THREE.Mesh(flagGeo, flagMat);
   flagMesh.position.set(-hullW * 0.46, bodyLift + 3.3, 2.14);
   flagMesh.rotation.y = Math.PI / 2;
@@ -3161,14 +3190,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   let exhaustHeat = 0;
   let boostPower = 0;
   let lastLodTier = -1;
-  const flagPosAttr = flagMesh.geometry.attributes.position as THREE.BufferAttribute;
-  const flagBaseX = new Float32Array(flagPosAttr.count);
-  const flagBaseY = new Float32Array(flagPosAttr.count);
   const frontSpinMeshes = frontWheels.map((fw) => fw.getObjectByName('spinMesh'));
-  for (let i = 0; i < flagPosAttr.count; i++) {
-    flagBaseX[i] = flagPosAttr.getX(i);
-    flagBaseY[i] = flagPosAttr.getY(i);
-  }
 
   return {
     root,
@@ -3385,19 +3407,11 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         boostLight.intensity = boostPower > 0.02 ? (18 + Math.sin(time * 48) * 5) * boostPower : 0;
       }
 
-      // Upgraded tattered battle-flag wave (skip CPU vertex upload beyond 48m LOD0!)
+      // Upgraded tattered battle-flag wave animated 100% on GPU (zero CPU vertex uploads!)
       if (lastLodTier <= 0) {
-        const waveSpeed = 8.2 + speedMs * 0.48 + (airborne ? 6.0 : 0);
-        const waveAmp = 0.058 + Math.min(0.19, speedMs * 0.0046);
-        for (let i = 0; i < flagPosAttr.count; i++) {
-          const dist = flagBaseX[i];
-          const vy = flagBaseY[i];
-          const primary = Math.sin(time * waveSpeed - dist * 4.1) * waveAmp;
-          const secondary = Math.sin(time * (waveSpeed * 2.15) - dist * 8.6 + vy * 3.4) * waveAmp * 0.34;
-          const tipWhip = Math.cos(time * (waveSpeed * 1.4) + vy * 2.2) * 0.022 * dist * dist;
-          flagPosAttr.setZ(i, (primary + secondary) * dist + tipWhip);
-        }
-        flagPosAttr.needsUpdate = true;
+        flagUniforms.uFlagTime.value = time;
+        flagUniforms.uFlagWaveSpeed.value = 8.2 + speedMs * 0.48 + (airborne ? 6.0 : 0);
+        flagUniforms.uFlagWaveAmp.value = 0.058 + Math.min(0.19, speedMs * 0.0046);
       }
 
       // Crisp rear HDR LED brake bar pop (calibrated to avoid tail-panel washout!)
