@@ -37,7 +37,7 @@ import {
 import { BotController } from '../opponents/BotController';
 import type { OpponentController } from '../opponents/OpponentController';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
-import { PlayerVehiclePhysics, RapierCollisionWorld } from '../vehicle/playerPhysics';
+import { PlayerVehiclePhysics } from '../vehicle/playerPhysics';
 import { buildWarCar, type WarCarRig } from '../vehicle/warCarBuilder';
 import { disposeGlbCarCache, loadGlbWarCar } from '../vehicle/glbCarAdapter';
 import { TireTrackPool, WastelandParticlePool } from '../visuals/particles';
@@ -187,7 +187,6 @@ export class LunarGameEngine {
   private mapId: MapId = 'crater_circuit';
   private circuit: CraterCircuit = new CraterCircuit(480, 'crater_circuit');
   private readonly playerPhysics = new PlayerVehiclePhysics(this.circuit);
-  private readonly rapier = new RapierCollisionWorld();
   private readonly audio = new HelmetAudioEngine();
   private readonly opponents: OpponentController[] = [];
 
@@ -675,8 +674,6 @@ export class LunarGameEngine {
         this.csm = null;
       }
     }
-
-    // Non-blocking Rapier3D physics init (deferred until after Grid Ready so 10MB dev WASM never stalls boot!)
 
     // Place grid for initial title vista
     this.resetGridPositions();
@@ -3955,7 +3952,6 @@ export class LunarGameEngine {
       domEl.style.touchAction = '';
     }
     this.audio.dispose();
-    this.rapier.dispose();
     this.csm?.remove();
     this.csm?.dispose();
     this.csm = null;
