@@ -175,13 +175,17 @@ async function measureSweep(cdp, { warmup = 18, frames = 120, startFrac = 0.0, s
     })
   `);
   const avgDt = result.dts.reduce((a, b) => a + b, 0) / Math.max(1, result.dts.length);
+  const maxDt = Math.max(0, ...result.dts);
+  const maxWorkMs = Math.max(0, ...result.works);
   return {
     frames: result.dts.length,
     p50Ms: pct(result.dts, 50),
     p95Ms: pct(result.dts, 95),
     p99Ms: pct(result.dts, 99),
+    maxMs: Number(maxDt.toFixed(1)),
     workP50Ms: pct(result.works, 50),
     workP95Ms: pct(result.works, 95),
+    workMaxMs: Number(maxWorkMs.toFixed(1)),
     avgMs: Number(avgDt.toFixed(2)),
     avgFps: Number((1000 / Math.max(0.01, avgDt)).toFixed(1)),
     longTasks: summarizeLongTasks(result.longTasks),
@@ -377,7 +381,7 @@ async function main() {
         ...sweep,
       };
       console.log(
-        `  map=${mapId} switch=${report.maps[mapId].switchMs}ms p50=${sweep.p50Ms}ms p95=${sweep.p95Ms}ms work95=${sweep.workP95Ms}ms p99=${sweep.p99Ms}ms fps=${sweep.avgFps} dc=${sweep.drawCalls} tris=${sweep.triangles} geo=${sweep.geometries} tex=${sweep.textures} heap=${sweep.heapMB}MB`
+        `  map=${mapId} switch=${report.maps[mapId].switchMs}ms p50=${sweep.p50Ms}ms p95=${sweep.p95Ms}ms work95=${sweep.workP95Ms}ms workMax=${sweep.workMaxMs}ms p99=${sweep.p99Ms}ms fps=${sweep.avgFps} dc=${sweep.drawCalls} tris=${sweep.triangles} geo=${sweep.geometries} tex=${sweep.textures} heap=${sweep.heapMB}MB LT=${JSON.stringify(sweep.longTasks)}`
       );
       if (args.shots) {
         const poseFrac = mapId === 'mdx'
@@ -421,7 +425,7 @@ async function main() {
       const sweep = await measureSweep(cdp, { warmup: 16, frames: 90, startFrac: 0.02, spanFrac: 0.16 });
       report.vehicles[vId] = { loadMs, loadLongTasks, ...sweep };
       console.log(
-        `  veh=${vId} load=${loadMs}ms p50=${sweep.p50Ms}ms p95=${sweep.p95Ms}ms work95=${sweep.workP95Ms}ms fps=${sweep.avgFps} dc=${sweep.drawCalls} tris=${sweep.triangles} geo=${sweep.geometries} tex=${sweep.textures} heap=${sweep.heapMB}MB`
+        `  veh=${vId} load=${loadMs}ms p50=${sweep.p50Ms}ms p95=${sweep.p95Ms}ms work95=${sweep.workP95Ms}ms workMax=${sweep.workMaxMs}ms fps=${sweep.avgFps} dc=${sweep.drawCalls} tris=${sweep.triangles} geo=${sweep.geometries} tex=${sweep.textures} heap=${sweep.heapMB}MB LT=${JSON.stringify(sweep.longTasks)}`
       );
       if (args.shots) {
         await cdp.eval(`window.__LUNAR_BENCH__.setBenchPose(0.02, 0)`);
@@ -430,10 +434,18 @@ async function main() {
       }
     }
 
-    // Leak soak test: 20 map switches + 50 car swaps
+    // Leak soak test: 20 map switches + 50 car swaps (warm all 8 vehicles once before baseline)
     if (args.soak) {
-      await cdp.eval(`window.__LUNAR_BENCH__.setVehicle('war_rig')`);
       await cdp.eval(`window.__LUNAR_BENCH__.setMap('crater_circuit')`);
+      for (const v of VEHICLES) {
+        await cdp.eval(`window.__LUNAR_BENCH__.setVehicle(${JSON.stringify(v)})`);
+        if (v === 'rx7_stock' || v === 'rx7_veilside') {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        await cdp.eval(`new Promise(r => requestAnimationFrame(r))`);
+      }
+      await cdp.eval(`window.__LUNAR_BENCH__.setVehicle('war_rig')`);
+      await new Promise((r) => setTimeout(r, 200));
       const baseline = await getHeapAndMem(cdp);
 
       for (let i = 0; i < 20; i++) {
