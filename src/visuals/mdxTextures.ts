@@ -46,7 +46,7 @@ function makeTex(
   const tex = isBitmap
     ? new THREE.Texture(source)
     : new THREE.CanvasTexture(source as HTMLCanvasElement);
-  tex.flipY = true;
+  tex.flipY = !isBitmap;
   tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.wrapS = wrapS;
   tex.wrapT = wrapT;

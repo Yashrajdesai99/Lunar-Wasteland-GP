@@ -27,7 +27,7 @@ const makeOffscreen: CanvasFactory = (w: number, h: number) => {
   return [c, ctx];
 };
 
-self.onmessage = (ev: MessageEvent<WorkerTextureJob>) => {
+self.onmessage = async (ev: MessageEvent<WorkerTextureJob>) => {
   const msg = ev.data;
   try {
     let canvases: OffscreenCanvas[];
@@ -57,7 +57,11 @@ self.onmessage = (ev: MessageEvent<WorkerTextureJob>) => {
         canvases = buildMdxCanvases(msg.isLight, makeOffscreen);
         break;
     }
-    const bitmaps = canvases.map((c) => c.transferToImageBitmap());
+    // WebGL ignores UNPACK_FLIP_Y_WEBGL for ImageBitmap, so bake flipY directly in createImageBitmap
+    // to match HTMLCanvasElement + CanvasTexture(flipY=true) bit-for-bit across all browsers!
+    const bitmaps = await Promise.all(
+      canvases.map((c) => createImageBitmap(c, { imageOrientation: 'flipY' }))
+    );
     const reply: WorkerTextureResponse = { jobId: msg.jobId, ok: true, bitmaps };
     self.postMessage(reply, bitmaps);
   } catch (err) {

@@ -72,7 +72,7 @@ function createConfiguredTexture(
   const tex = isBitmap
     ? new THREE.Texture(source)
     : new THREE.CanvasTexture(source as HTMLCanvasElement);
-  tex.flipY = true;
+  tex.flipY = !isBitmap;
   tex.colorSpace = colorSpace;
   tex.wrapS = wrapS;
   tex.wrapT = wrapT;
