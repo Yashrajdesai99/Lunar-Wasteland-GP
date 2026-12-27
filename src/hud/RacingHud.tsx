@@ -5,6 +5,7 @@ import type { CraterCircuit } from '../track/circuit';
 import { MinimapSvg } from './MinimapSvg';
 import { TouchControls } from './TouchControls';
 import { TrackBlueprintSvg } from './TrackBlueprintSvg';
+import { useIsTouchDevice } from './useIsTouchDevice';
 
 interface RacingHudProps {
   hud: HudSnapshot;
@@ -158,6 +159,7 @@ export function RacingHud({
   onResetTrack,
   onTouchControl,
 }: RacingHudProps) {
+  const isTouch = useIsTouchDevice();
   const [mapOpen, setMapOpen] = useState(false);
 
   // Toggle full-screen Apollo Tactical Map with Tab (Esc closes when open)
@@ -288,8 +290,8 @@ export function RacingHud({
       </div>
 
       {/* ── TOP ROW: Position / Lap / Sector (Left) & Clock / Utility Controls (Right) ── */}
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex items-center gap-3.5 sm:gap-5 bg-[#0D0A08]/84 border border-[#EFE6D4]/18 px-3 sm:px-4 py-1.5 corner-ticks-subtle">
+      <div className="flex flex-wrap items-start justify-between gap-2 sm:gap-4">
+        <div className="flex items-center gap-2.5 sm:gap-5 bg-[#0D0A08]/84 border border-[#EFE6D4]/18 px-2.5 sm:px-4 py-1 sm:py-1.5 corner-ticks-subtle">
           <div className="flex flex-col">
             <span className="text-[10px] font-mono-hud tracking-[0.22em] text-[#EFE6D4]/70 leading-none">
               POS
@@ -349,14 +351,14 @@ export function RacingHud({
               </div>
             </div>
           )}
-          <div className="hidden sm:flex flex-col items-end bg-[#0D0A08]/84 border border-[#EFE6D4]/18 px-3 py-1.5">
-            <div className="flex items-baseline gap-2">
-              <span className="text-[10px] font-mono-hud tracking-[0.18em] text-[#EFE6D4]/68">RACE</span>
-              <span className="font-mono-hud text-lg font-bold text-[#EFE6D4] tabular-nums leading-none">
+          <div className="flex flex-col items-end bg-[#0D0A08]/84 border border-[#EFE6D4]/18 px-2 sm:px-3 py-1 sm:py-1.5">
+            <div className="flex items-baseline gap-1.5 sm:gap-2">
+              <span className="hidden sm:inline text-[10px] font-mono-hud tracking-[0.18em] text-[#EFE6D4]/68">RACE</span>
+              <span className="font-mono-hud text-sm sm:text-lg font-bold text-[#EFE6D4] tabular-nums leading-none">
                 {formatRaceTime(hud.raceTime)}
               </span>
             </div>
-            <div className="flex items-baseline gap-2 mt-1">
+            <div className="hidden sm:flex items-baseline gap-2 mt-1">
               <span className="text-[10px] font-mono-hud tracking-[0.18em] text-[#EFE6D4]/62">BEST</span>
               <span className="font-mono-hud text-xs font-bold text-[#F2C200] tabular-nums leading-none">
                 {formatRaceTime(hud.bestLapTime)}
@@ -565,9 +567,10 @@ export function RacingHud({
         )}
       </div>
 
-      {/* ── BOTTOM ROW (Desktop): Armor + Minimap (Left) & Tachometer + Nitro (Right) ── */}
-      <div className="hidden lg:flex items-end justify-between gap-4">
-        <div className="flex flex-col gap-2">
+      {/* ── BOTTOM ROW (Desktop / non-touch, scales smoothly on narrow panes): Armor + Minimap & Tachometer + Nitro ── */}
+      {!isTouch && (
+      <div className="flex items-end justify-between gap-3 sm:gap-4">
+        <div className="flex flex-col gap-2 origin-bottom-left scale-[0.8] sm:scale-[0.88] lg:scale-100">
           {/* Upgraded Armor Integrity Pip Strip + Shunt Tally */}
           <div className="flex items-center gap-2">
             <div className="obsidian-glass border border-[#EFE6D4]/22 px-2.5 py-1.5 flex items-center gap-2.5 w-fit">
@@ -618,7 +621,7 @@ export function RacingHud({
         </div>
 
         {/* Kinetic SVG Arc Tachometer & Boost Gauge Pod */}
-        <div className="obsidian-glass corner-ticks-subtle border border-[#EFE6D4]/25 px-3.5 pt-2 pb-3 flex flex-col items-center min-w-[238px]">
+        <div className="obsidian-glass corner-ticks-subtle border border-[#EFE6D4]/25 px-3.5 pt-2 pb-3 flex flex-col items-center min-w-[238px] origin-bottom-right scale-[0.78] sm:scale-[0.86] lg:scale-100">
           <TachometerGauge
             speedKmh={hud.speedKmh}
             gear={hud.gear}
@@ -687,9 +690,11 @@ export function RacingHud({
           </div>
         </div>
       </div>
+      )}
 
-      {/* Compact mobile numeric speed, gear, armor & boost strip safely above touch controls */}
-      <div className="lg:hidden fixed bottom-[148px] inset-x-3 flex items-end justify-between pointer-events-none">
+      {/* Compact mobile numeric speed, gear, armor & boost strip safely above touch controls (touch devices only) */}
+      {isTouch && (
+      <div className="fixed bottom-[132px] inset-x-3 flex items-end justify-between pointer-events-none">
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-1" aria-label={`Armor ${armorRemaining} of 3`}>
             {[0, 1, 2].map((i) => (
@@ -754,8 +759,9 @@ export function RacingHud({
           </div>
         </div>
       </div>
+      )}
 
-      {/* Tactile touch driving controls on mobile / tablet viewports */}
+      {/* Tactile touch driving controls (real touch devices only) */}
       <TouchControls onControl={onTouchControl} />
 
       {/* Expandable Apollo Tactical Full-Map Overlay (Tab or click minimap/map button) */}

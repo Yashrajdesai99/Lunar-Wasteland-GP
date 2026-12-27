@@ -643,16 +643,20 @@ export function createCinematicPostPipeline(
   microAoPass.strength = skipAo ? 0 : POST_PROCESS_DEFAULTS.aoStrength;
   composer.addPass(microAoPass);
 
-  // 3. Quarter-res high-threshold HDR bloom (4x fewer bloom pixels, identical soft glow)
+  // 3. Quarter-res (0.15x on integrated GPU) high-threshold HDR bloom
+  const bloomScale = isIntegratedGpu ? 0.15 : 0.25;
   const bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(Math.max(1, Math.floor(width * 0.25)), Math.max(1, Math.floor(height * 0.25))),
+    new THREE.Vector2(
+      Math.max(1, Math.floor(width * bloomScale)),
+      Math.max(1, Math.floor(height * bloomScale))
+    ),
     POST_PROCESS_DEFAULTS.bloomStrength,
     POST_PROCESS_DEFAULTS.bloomRadius,
     POST_PROCESS_DEFAULTS.bloomThreshold
   );
   composer.addPass(bloomPass);
 
-  // 4. Quarter-res luminance-strict horizontal Panavision anamorphic streak flare (linear HDR)
+  // 4. Quarter-res horizontal Panavision anamorphic streak flare (discrete WebGL2 only; skipped on integrated GPUs)
   const anamorphicPass = new AnamorphicStreakPass(
     composer.readBuffer.width,
     composer.readBuffer.height,
@@ -661,6 +665,7 @@ export function createCinematicPostPipeline(
       ? POST_PROCESS_DEFAULTS.anamorphicStrength * 0.68
       : POST_PROCESS_DEFAULTS.anamorphicStrength
   );
+  anamorphicPass.enabled = !isIntegratedGpu;
   composer.addPass(anamorphicPass);
 
   // 5. Linear-space radial boost speed blur + micro-lens impact shockwave + localized heat-haze refraction
@@ -983,11 +988,12 @@ export function createCinematicPostPipeline(
       bloomPass.enabled = bloomEnabled && bloomStrength > 0.005;
       bloomPass.strength = bloomEnabled ? Math.max(0, bloomStrength) : 0;
 
-      anamorphicPass.enabled = anamorphicEnabled;
+      anamorphicPass.enabled = !isIntegratedGpu && anamorphicEnabled;
       anamorphicPass.boost = boostFactor;
 
-      const needsMotionHeat =
-        blurStrength >= 0.006 || impactFlash >= 0.015 || heatStrength >= 0.005;
+      const needsMotionHeat = isIntegratedGpu
+        ? blurStrength >= 0.35 || impactFlash >= 0.05
+        : blurStrength >= 0.006 || impactFlash >= 0.015 || heatStrength >= 0.005;
       motionHeatShockPass.enabled = needsMotionHeat;
       motionHeatShockPass.uniforms.uTime.value = time;
       motionHeatShockPass.uniforms.uStrength.value = blurStrength;
@@ -1027,7 +1033,10 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
-      bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.25)), Math.max(1, Math.floor(h * 0.25)));
+      bloomPass.resolution.set(
+        Math.max(1, Math.floor(w * bloomScale)),
+        Math.max(1, Math.floor(h * bloomScale))
+      );
       motionHeatShockPass.uniforms.uResolution.value.set(w, h);
       gradePass.uniforms.uResolution.value.set(w, h);
     },
@@ -1038,7 +1047,10 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
-      bloomPass.resolution.set(Math.max(1, Math.floor(pw * 0.25)), Math.max(1, Math.floor(ph * 0.25)));
+      bloomPass.resolution.set(
+        Math.max(1, Math.floor(pw * bloomScale)),
+        Math.max(1, Math.floor(ph * bloomScale))
+      );
       motionHeatShockPass.uniforms.uResolution.value.set(pw, ph);
       gradePass.uniforms.uResolution.value.set(pw, ph);
     },

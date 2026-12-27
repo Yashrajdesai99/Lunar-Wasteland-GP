@@ -204,7 +204,7 @@ function TitleLogoSvg() {
   return (
     <svg
       viewBox="0 0 560 184"
-      className="w-[300px] sm:w-[440px] md:w-[510px] h-auto overflow-visible"
+      className="w-[min(86vw,480px)] sm:w-[min(78vw,460px)] md:w-[510px] h-auto overflow-visible"
       role="img"
       aria-label="LUNAR WASTELAND GP"
     >
@@ -300,7 +300,7 @@ export function TitleOverlay({
 }: TitleOverlayProps) {
   const activeMap = TRACK_MAPS.find((m) => m.id === mapId) ?? TRACK_MAPS[0];
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-10 md:p-14">
+    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-8 md:p-12 overflow-y-auto">
       {/* Asymmetric left dark scrim keeping the right 2/3 live 3D Scrap Colony + Earth vista wide open */}
       <div
         className="pointer-events-none fixed inset-y-0 left-0 w-full md:w-[60%] -z-10"
@@ -526,7 +526,7 @@ export function SelectOverlay({
       {/* Floating Obsidian-Glass Loadout Rail */}
       <aside
         aria-label="Garage grid setup"
-        className="pointer-events-auto obsidian-glass corner-ticks border border-[#EFE6D4]/28 w-full md:w-[388px] lg:w-[412px] p-4 md:p-5 flex flex-col gap-3 max-h-[64vh] md:max-h-[calc(100vh-2.5rem)] overflow-y-auto"
+        className="pointer-events-auto obsidian-glass corner-ticks border border-[#EFE6D4]/28 w-full md:w-[388px] lg:w-[412px] p-3.5 sm:p-4 md:p-5 flex flex-col gap-3 max-h-[62dvh] md:max-h-[calc(100dvh-2.5rem)] overflow-y-auto"
       >
         {/* Rail heading */}
         <div className="border-b border-[#EFE6D4]/18 pb-2.5 flex items-end justify-between gap-3">
@@ -1229,7 +1229,7 @@ export function SettingsModal({
       aria-modal="true"
       aria-label="Settings"
     >
-      <div className="modal-enter obsidian-glass corner-ticks w-full max-w-4xl border border-[#EFE6D4]/32 flex flex-col max-h-[92vh]">
+      <div className="modal-enter obsidian-glass corner-ticks w-full max-w-4xl border border-[#EFE6D4]/32 flex flex-col max-h-[94dvh]">
         {/* Header */}
         <div className="flex items-start justify-between gap-4 border-b border-[#EFE6D4]/18 px-5 sm:px-6 pt-5 pb-3.5 shrink-0">
           <div className="min-w-0">
@@ -1298,7 +1298,7 @@ export function SettingsModal({
                   )}
                 </div>
 
-                <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-1.5">
                   <button
                     type="button"
                     aria-pressed={settings.quality === 'auto'}

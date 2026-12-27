@@ -282,6 +282,10 @@ export class LunarGameEngine {
   private adaptiveQualityState: AdaptiveQualityState = { tier: 'high', lastSwitchMs: 0 };
   private frameSamples: number[] = [];
   private currentFps = 60;
+  private drsScale = 1.0;
+  private lastDrsUpdateMs = 0;
+  private shadowTick = 0;
+  private postBypassActive = false;
   private hudEmitTimer = 0;
   private dustEmitTimer = 0;
 
@@ -490,7 +494,7 @@ export class LunarGameEngine {
     this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
-    const baseShadowSize = this.handle.isIntegratedGpu || this.isAndroid ? 1024 : 2048;
+    const baseShadowSize = this.handle.isIntegratedGpu ? 512 : this.isAndroid ? 1024 : 2048;
     this.sunLight.shadow.mapSize.width = baseShadowSize;
     this.sunLight.shadow.mapSize.height = baseShadowSize;
     const d = 96;
@@ -1388,6 +1392,13 @@ export class LunarGameEngine {
     if (this.phase === 'title') {
       this.snapTitleCamera();
     }
+    if (this.handle.renderer instanceof THREE.WebGLRenderer) {
+      try {
+        this.handle.renderer.compile(this.scene, this.camera);
+      } catch {
+        // Ignore eager compile failures
+      }
+    }
     this.triggerSwapPulse(this.circuit.config.accentHex);
     this.showToast(`TRACK: ${this.circuit.config.name}`);
     this.world.update(
@@ -1565,6 +1576,7 @@ export class LunarGameEngine {
   public setGraphicsSettings(graphics: GraphicsSettings, mode: GraphicsPresetMode = 'custom'): void {
     this.qualityMode = mode;
     this.graphicsSettings = { ...graphics };
+    this.postBypassActive = false;
     if (mode !== 'auto' && mode !== 'custom') {
       this.activeQuality = mode;
     }
@@ -1586,17 +1598,28 @@ export class LunarGameEngine {
     this.applyGraphicsSettings();
   }
 
-  private applyGraphicsSettings(): void {
-    if (!this.handle) return;
-    const g = this.graphicsSettings;
-    const r = this.handle.renderer;
-    const ratio = getCappedPixelRatio(
+  private computeEffectivePixelRatio(): number {
+    const baseRatio = getCappedPixelRatio(
       this.activeQuality,
       this.isAndroid,
       window.devicePixelRatio || 1,
       this.handle.isSoftwareGl,
-      g.resolutionScale
+      this.graphicsSettings.resolutionScale
     );
+    if (this.handle.isSoftwareGl) return baseRatio;
+    const minRatio = this.handle.isIntegratedGpu ? 0.42 : 0.65;
+    return Math.max(minRatio, Math.round(baseRatio * this.drsScale * 100) / 100);
+  }
+
+  private applyGraphicsSettings(): void {
+    if (!this.handle) return;
+    const g = this.graphicsSettings;
+    const r = this.handle.renderer;
+    // Set safe starting DRS cap on integrated GPUs for heavy presets so EXTREME never stalls
+    if (this.handle.isIntegratedGpu && this.drsScale > 0.62 && (this.activeQuality === 'high' || this.activeQuality === 'ultra' || this.activeQuality === 'extreme')) {
+      this.drsScale = 0.52;
+    }
+    const ratio = this.computeEffectivePixelRatio();
     r.setPixelRatio(ratio);
     this.postPipeline?.setPixelRatio(ratio);
 
@@ -1607,7 +1630,9 @@ export class LunarGameEngine {
     const shadowsOn = !this.handle.isSoftwareGl && g.shadows && g.shadowQuality !== 'off';
     if (r instanceof THREE.WebGLRenderer) {
       r.shadowMap.enabled = shadowsOn;
-      r.shadowMap.autoUpdate = shadowsOn;
+      // Integrated GPUs manually refresh shadows every 2nd-3rd frame to prevent stalls
+      r.shadowMap.autoUpdate = shadowsOn && !this.handle.isIntegratedGpu;
+      if (shadowsOn && this.handle.isIntegratedGpu) r.shadowMap.needsUpdate = true;
     }
     if (this.csm) {
       const shadowMaxActiveCascades =
@@ -2094,16 +2119,46 @@ export class LunarGameEngine {
     }
     const rawDt = Math.max(0.001, (now - this.lastTimeMs) / 1000);
     this.lastTimeMs = now;
-    const frameDt = Math.min(rawDt, 0.05);
+    // Clamp max frame step to 2x fixed ticks (33.4ms) so slow frames never spiral into 3x physics work
+    const frameDt = Math.min(rawDt, 0.034);
 
-    // Track rolling FPS for auto quality tiers
+    // Track rolling FPS for auto quality tiers & 50+ FPS dynamic resolution scaling (zero stuck frames!)
     this.frameSamples.push(1 / Math.max(0.005, rawDt));
-    if (this.frameSamples.length > 45) this.frameSamples.shift();
-    if (this.frameSamples.length >= 30) {
+    if (this.frameSamples.length > 36) this.frameSamples.shift();
+    if (this.frameSamples.length >= 12) {
       let sum = 0;
       for (const s of this.frameSamples) sum += s;
       this.currentFps = sum / this.frameSamples.length;
-      if (this.qualityMode === 'auto' && !this.handle.isSoftwareGl) {
+
+      // Dynamic Resolution Scaling targeting >= 50 FPS across ALL presets (incl. EXTREME!)
+      if (!this.handle.isSoftwareGl && now - this.lastDrsUpdateMs >= 450) {
+        let nextDrs = this.drsScale;
+        if (this.currentFps < 48) {
+          nextDrs = Math.max(this.handle.isIntegratedGpu ? 0.42 : 0.65, this.drsScale * 0.86);
+        } else if (this.currentFps > 57 && this.drsScale < 1.0 && now - this.lastDrsUpdateMs >= 1800) {
+          nextDrs = Math.min(1.0, this.drsScale + 0.04);
+        }
+        if (Math.abs(nextDrs - this.drsScale) > 0.015) {
+          this.drsScale = nextDrs;
+          this.lastDrsUpdateMs = now;
+          const effRatio = this.computeEffectivePixelRatio();
+          this.handle.renderer.setPixelRatio(effRatio);
+          this.postPipeline?.setPixelRatio(effRatio);
+        } else if (this.currentFps < 48) {
+          this.lastDrsUpdateMs = now;
+        }
+      }
+
+      // Integrated GPU emergency post-processing bypass hysteresis (< 42 FPS bypasses EffectComposer, recovers > 56 FPS)
+      if (this.handle.isIntegratedGpu) {
+        if (!this.postBypassActive && this.drsScale <= 0.5 && this.currentFps < 42) {
+          this.postBypassActive = true;
+        } else if (this.postBypassActive && this.currentFps > 56) {
+          this.postBypassActive = false;
+        }
+      }
+
+      if (this.frameSamples.length >= 24 && this.qualityMode === 'auto' && !this.handle.isSoftwareGl) {
         const nextTier = computeAdaptiveQualityTier(
           this.adaptiveQualityState,
           this.currentFps,
@@ -2120,6 +2175,17 @@ export class LunarGameEngine {
           this.applyQualityTier(allowed);
         }
       }
+    }
+
+    // Throttle shadow map updates on integrated GPUs (every 2nd-3rd frame) for zero stall spikes
+    if (
+      this.handle.isIntegratedGpu &&
+      this.handle.renderer instanceof THREE.WebGLRenderer &&
+      this.handle.renderer.shadowMap.enabled
+    ) {
+      this.shadowTick = (this.shadowTick + 1) % 6;
+      const stride = this.currentFps < 50 ? 3 : 2;
+      this.handle.renderer.shadowMap.needsUpdate = this.shadowTick % stride === 0;
     }
 
     this.simTime += frameDt;
@@ -2259,7 +2325,7 @@ export class LunarGameEngine {
     const targetBoostVis = this.phase === 'playing' && ps.boosting ? 1 : 0;
     this.boostVisual += (targetBoostVis - this.boostVisual) * (1 - Math.exp(-10 * frameDt));
     const g = this.graphicsSettings;
-    const needsPostPipeline = this.graphicsNeedsPostPipeline();
+    const needsPostPipeline = this.graphicsNeedsPostPipeline() && !this.postBypassActive;
     const pipeline = needsPostPipeline ? this.ensurePostPipeline() : null;
 
     if (pipeline && needsPostPipeline) {
@@ -2765,10 +2831,10 @@ export class LunarGameEngine {
         if (isShunt) {
           this.shunts += 1;
           this.playerPhysics.addBoost(28);
-          this.hitstopTimer = 0.052;
+          this.hitstopTimer = this.handle.isIntegratedGpu ? 0 : 0.014;
           this.showToast('SHUNT! +28 NITRO');
-        } else if (impactStrength > 9) {
-          this.hitstopTimer = 0.03;
+        } else if (impactStrength > 9 && !this.handle.isIntegratedGpu) {
+          this.hitstopTimer = 0.008;
         }
       }
     }

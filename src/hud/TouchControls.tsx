@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import type { InputState } from '../game/types';
+import { useIsTouchDevice } from './useIsTouchDevice';
 
 interface TouchControlsProps {
   onControl: (key: keyof InputState, value: number | boolean) => void;
@@ -10,12 +11,15 @@ interface TouchControlsProps {
  * Tracks overlapping left/right thumbs cleanly and supports slide-to-steer.
  */
 export function TouchControls({ onControl }: TouchControlsProps) {
+  const isTouch = useIsTouchDevice();
   const [active, setActive] = useState<Record<string, boolean>>({});
   const steerState = useRef<{ left: boolean; right: boolean; last: -1 | 0 | 1 }>({
     left: false,
     right: false,
     last: 0,
   });
+
+  if (!isTouch) return null;
 
   const emitSteer = () => {
     const { left, right, last } = steerState.current;
@@ -60,7 +64,7 @@ export function TouchControls({ onControl }: TouchControlsProps) {
 
   return (
     <div
-      className="pointer-events-none fixed inset-x-0 bottom-[max(0.75rem,env(safe-area-inset-bottom))] px-3 flex items-end justify-between z-30 lg:hidden"
+      className="pointer-events-none fixed inset-x-0 bottom-[max(0.65rem,env(safe-area-inset-bottom))] px-3 flex items-end justify-between z-30"
       aria-label="Touch driving controls"
     >
       {/* Left thumb: Steering paddles (supports slide-to-steer & thumb overlap) */}
