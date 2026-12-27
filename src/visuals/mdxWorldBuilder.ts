@@ -589,7 +589,6 @@ export function buildMdxWorld(
   const cliffMat = track(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      map: mdxTex.cliffAlbedo,
       normalMap: mdxTex.cliffNormal,
       normalScale: new THREE.Vector2(0.32, 0.32),
       roughness: 1.0,
