@@ -605,6 +605,8 @@ export function createCinematicPostPipeline(
   const skipAo = isSoftwareGl || isIntegratedGpu;
   const initialPr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
   let currentRatio = initialPr;
+  let cssW = Math.max(1, width);
+  let cssH = Math.max(1, height);
   const initPW = Math.max(1, Math.floor(width * initialPr));
   const initPH = Math.max(1, Math.floor(height * initialPr));
 
@@ -1061,18 +1063,20 @@ export function createCinematicPostPipeline(
       gradePass.uniforms.uImpact.value = impactFlash;
     },
     setSize(w, h) {
-      composer.setSize(w, h);
+      cssW = Math.max(1, w);
+      cssH = Math.max(1, h);
+      composer.setSize(cssW, cssH);
       const pw = Math.max(1, composer.readBuffer.width);
       const ph = Math.max(1, composer.readBuffer.height);
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
       bloomPass.setSize(
-        Math.max(1, Math.floor(w * bloomScale)),
-        Math.max(1, Math.floor(h * bloomScale))
+        Math.max(1, Math.floor(cssW * bloomScale)),
+        Math.max(1, Math.floor(cssH * bloomScale))
       );
-      motionHeatShockPass.uniforms.uResolution.value.set(w, h);
-      gradePass.uniforms.uResolution.value.set(w, h);
+      motionHeatShockPass.uniforms.uResolution.value.set(cssW, cssH);
+      gradePass.uniforms.uResolution.value.set(cssW, cssH);
     },
     setPixelRatio(ratio: number) {
       if (Math.abs(currentRatio - ratio) < 0.001) return;
@@ -1084,11 +1088,11 @@ export function createCinematicPostPipeline(
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
       bloomPass.setSize(
-        Math.max(1, Math.floor(pw * bloomScale)),
-        Math.max(1, Math.floor(ph * bloomScale))
+        Math.max(1, Math.floor(cssW * bloomScale)),
+        Math.max(1, Math.floor(cssH * bloomScale))
       );
-      motionHeatShockPass.uniforms.uResolution.value.set(pw, ph);
-      gradePass.uniforms.uResolution.value.set(pw, ph);
+      motionHeatShockPass.uniforms.uResolution.value.set(cssW, cssH);
+      gradePass.uniforms.uResolution.value.set(cssW, cssH);
     },
     dispose() {
       composer.renderTarget1.depthTexture?.dispose();
