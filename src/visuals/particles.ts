@@ -1221,23 +1221,30 @@ export class WastelandParticlePool {
         continue;
       }
 
-      // Divergence-free analytic 3D curl-noise vortex advection (zero GC)
-      evalCurlNoise3D(s.x + s.swirlPhase * 4.0, s.y, s.z - s.swirlPhase * 3.0, this.elapsed);
-      const swirlEnv = Math.min(1, t * 2.1) * (1 - t * 0.28) * s.swirlAmp * 0.62;
-      s.x += (s.vx + s.wx + _curlX * swirlEnv) * dt;
-      s.y += (s.vy + s.wy + _curlY * swirlEnv * 0.55) * dt;
-      s.z += (s.vz + s.wz + _curlZ * swirlEnv) * dt;
-      s.rot += s.rotSpeed * dt;
-
       const fInRaw = Math.min(1, t / 0.12);
       const fadeIn = fInRaw * fInRaw * (3 - 2 * fInRaw);
       const fadeOut = Math.pow(1 - t, 1.38);
+      const nextAlpha = s.baseAlpha * fadeIn * fadeOut;
+
+      // Skip analytic 3D curl-noise evaluation when swirl is zero or particle is imperceptible
+      if (s.swirlAmp > 0.001 && s.baseAlpha >= 0.01 && (t <= 0.15 || nextAlpha > 0.004)) {
+        evalCurlNoise3D(s.x + s.swirlPhase * 4.0, s.y, s.z - s.swirlPhase * 3.0, this.elapsed);
+        const swirlEnv = Math.min(1, t * 2.1) * (1 - t * 0.28) * s.swirlAmp * 0.62;
+        s.x += (s.vx + s.wx + _curlX * swirlEnv) * dt;
+        s.y += (s.vy + s.wy + _curlY * swirlEnv * 0.55) * dt;
+        s.z += (s.vz + s.wz + _curlZ * swirlEnv) * dt;
+      } else {
+        s.x += (s.vx + s.wx) * dt;
+        s.y += (s.vy + s.wy) * dt;
+        s.z += (s.vz + s.wz) * dt;
+      }
+      s.rot += s.rotSpeed * dt;
 
       this.dustPositions[i * 3] = s.x;
       this.dustPositions[i * 3 + 1] = s.y;
       this.dustPositions[i * 3 + 2] = s.z;
       this.dustSizes[i] = s.baseSize + s.grow * Math.pow(t, 0.54);
-      this.dustAlphas[i] = s.baseAlpha * fadeIn * fadeOut;
+      this.dustAlphas[i] = nextAlpha;
       this.dustRots[i] = s.rot;
       this.dustAges[i] = t;
       this.dustHeats[i] = s.heatInit > 0 ? s.heatInit * Math.exp(-s.heatDecay * s.age) : 0;
