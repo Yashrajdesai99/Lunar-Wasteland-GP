@@ -10,6 +10,7 @@ export interface GlbWarCarOptions {
   defaultYaw?: number; // extra Y rotation (rad) on top of standard glTF +Z -> Lunar -Z conversion
   textures: ProceduralTexturePack;
   isPlayer?: boolean;
+  enableBoostLight?: boolean;
   bodyHex?: string;
   accentHex?: string;
   onProgress?: (pct: number) => void;
@@ -869,7 +870,10 @@ function buildWarCarRigFromPrototype(
   flagMesh.visible = false;
   chassis.add(flagMesh);
 
-  const boostLight = opts.isPlayer ? new THREE.PointLight(0x3ba8ff, 0, 24, 1.55) : null;
+  const boostLight =
+    opts.isPlayer && opts.enableBoostLight !== false
+      ? new THREE.PointLight(0x3ba8ff, 0, 24, 1.55)
+      : null;
   if (boostLight) {
     boostLight.position.set(0, Math.max(0.65, height * 0.52), rearZ + 1.15);
     chassis.add(boostLight);
