@@ -78,15 +78,15 @@ export async function createAdaptiveRenderer(
   const height = Math.max(1, container.clientHeight || window.innerHeight);
 
   const webgl = new THREE.WebGLRenderer({
-    antialias: !isSoftwareGl && !isIntegratedGpu,
+    antialias: !isSoftwareGl,
     powerPreference: 'high-performance',
   });
   webgl.outputColorSpace = THREE.SRGBColorSpace;
   webgl.toneMapping = THREE.ACESFilmicToneMapping;
   // Balanced for obsidian lunar PMREM + harsh Apollo sun + ACES highlight roll-off (tames headlight glare)
-  webgl.toneMappingExposure = 0.98;
+  webgl.toneMappingExposure = 1.02;
   webgl.setPixelRatio(
-    isSoftwareGl ? 1 : isIntegratedGpu ? 0.7 : Math.min(window.devicePixelRatio || 1, 2)
+    isSoftwareGl ? 1 : isIntegratedGpu ? 0.85 : Math.min(window.devicePixelRatio || 1, 2)
   );
   webgl.setSize(width, height);
   webgl.shadowMap.enabled = !isSoftwareGl && !isIntegratedGpu;
@@ -96,7 +96,7 @@ export async function createAdaptiveRenderer(
   container.appendChild(webgl.domElement);
 
   const maxAnisotropy =
-    isSoftwareGl || isIntegratedGpu ? 1 : Math.min(16, webgl.capabilities.getMaxAnisotropy());
+    isSoftwareGl ? 1 : Math.min(8, webgl.capabilities.getMaxAnisotropy());
 
   const afterDraw = (cb: () => void): number => {
     if (!isSoftwareGl) {

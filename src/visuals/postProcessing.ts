@@ -643,8 +643,8 @@ export function createCinematicPostPipeline(
   microAoPass.strength = skipAo ? 0 : POST_PROCESS_DEFAULTS.aoStrength;
   composer.addPass(microAoPass);
 
-  // 3. Quarter-res (0.15x on integrated GPU) high-threshold HDR bloom
-  const bloomScale = isIntegratedGpu ? 0.15 : 0.25;
+  // 3. Crisp quarter-res high-threshold HDR bloom
+  const bloomScale = 0.25;
   const bloomPass = new UnrealBloomPass(
     new THREE.Vector2(
       Math.max(1, Math.floor(width * bloomScale)),
@@ -656,7 +656,7 @@ export function createCinematicPostPipeline(
   );
   composer.addPass(bloomPass);
 
-  // 4. Quarter-res horizontal Panavision anamorphic streak flare (discrete WebGL2 only; skipped on integrated GPUs)
+  // 4. Quarter-res horizontal Panavision anamorphic streak flare (enabled whenever user requests it!)
   const anamorphicPass = new AnamorphicStreakPass(
     composer.readBuffer.width,
     composer.readBuffer.height,
@@ -665,7 +665,6 @@ export function createCinematicPostPipeline(
       ? POST_PROCESS_DEFAULTS.anamorphicStrength * 0.68
       : POST_PROCESS_DEFAULTS.anamorphicStrength
   );
-  anamorphicPass.enabled = !isIntegratedGpu;
   composer.addPass(anamorphicPass);
 
   // 5. Linear-space radial boost speed blur + micro-lens impact shockwave + localized heat-haze refraction
@@ -988,12 +987,11 @@ export function createCinematicPostPipeline(
       bloomPass.enabled = bloomEnabled && bloomStrength > 0.005;
       bloomPass.strength = bloomEnabled ? Math.max(0, bloomStrength) : 0;
 
-      anamorphicPass.enabled = !isIntegratedGpu && anamorphicEnabled;
+      anamorphicPass.enabled = anamorphicEnabled;
       anamorphicPass.boost = boostFactor;
 
-      const needsMotionHeat = isIntegratedGpu
-        ? blurStrength >= 0.35 || impactFlash >= 0.05
-        : blurStrength >= 0.006 || impactFlash >= 0.015 || heatStrength >= 0.005;
+      const needsMotionHeat =
+        blurStrength >= 0.006 || impactFlash >= 0.015 || heatStrength >= 0.005;
       motionHeatShockPass.enabled = needsMotionHeat;
       motionHeatShockPass.uniforms.uTime.value = time;
       motionHeatShockPass.uniforms.uStrength.value = blurStrength;

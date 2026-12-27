@@ -287,7 +287,6 @@ export class LunarGameEngine {
   private drsScale = 1.0;
   private lastDrsUpdateMs = 0;
   private shadowTick = 0;
-  private postBypassActive = false;
   private hudEmitTimer = 0;
   private dustEmitTimer = 0;
 
@@ -496,7 +495,7 @@ export class LunarGameEngine {
     this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
-    const baseShadowSize = this.handle.isIntegratedGpu ? 512 : this.isAndroid ? 1024 : 2048;
+    const baseShadowSize = this.handle.isIntegratedGpu || this.isAndroid ? 1024 : 2048;
     this.sunLight.shadow.mapSize.width = baseShadowSize;
     this.sunLight.shadow.mapSize.height = baseShadowSize;
     const d = 96;
@@ -1018,7 +1017,7 @@ export class LunarGameEngine {
       this.envTarget?.dispose();
       this.envTarget = target;
       this.scene.environment = target.texture;
-      this.scene.environmentIntensity = 0.68;
+      this.scene.environmentIntensity = 0.88;
     } catch {
       this.envTarget = null;
       this.scene.environment = null;
@@ -1578,7 +1577,7 @@ export class LunarGameEngine {
   public setGraphicsSettings(graphics: GraphicsSettings, mode: GraphicsPresetMode = 'custom'): void {
     this.qualityMode = mode;
     this.graphicsSettings = { ...graphics };
-    this.postBypassActive = false;
+    this.drsScale = 1.0;
     if (mode !== 'auto' && mode !== 'custom') {
       this.activeQuality = mode;
     }
@@ -1609,24 +1608,22 @@ export class LunarGameEngine {
       this.graphicsSettings.resolutionScale
     );
     if (this.handle.isSoftwareGl) return baseRatio;
-    const minRatio = this.handle.isIntegratedGpu ? 0.42 : 0.65;
-    return Math.max(minRatio, Math.round(baseRatio * this.drsScale * 100) / 100);
+    // Keep rendering razor-sharp on every preset (never crush to blurry 0.42 pixels!)
+    const floor = this.activeQuality === 'smooth' ? 0.7 : 0.85;
+    if (this.qualityMode !== 'auto') return Math.max(floor, baseRatio);
+    return Math.max(floor, Math.round(baseRatio * this.drsScale * 100) / 100);
   }
 
   private applyGraphicsSettings(): void {
     if (!this.handle) return;
     const g = this.graphicsSettings;
     const r = this.handle.renderer;
-    // Set safe starting DRS cap on integrated GPUs for heavy presets so EXTREME never stalls
-    if (this.handle.isIntegratedGpu && this.drsScale > 0.62 && (this.activeQuality === 'high' || this.activeQuality === 'ultra' || this.activeQuality === 'extreme')) {
-      this.drsScale = 0.52;
-    }
     const ratio = this.computeEffectivePixelRatio();
     r.setPixelRatio(ratio);
     this.postPipeline?.setPixelRatio(ratio);
 
     if (r instanceof THREE.WebGLRenderer) {
-      r.toneMappingExposure = 0.98 * Math.max(0.75, Math.min(1.35, g.brightness));
+      r.toneMappingExposure = 1.02 * Math.max(0.75, Math.min(1.35, g.brightness));
     }
 
     const shadowsOn = !this.handle.isSoftwareGl && g.shadows && g.shadowQuality !== 'off';
@@ -2136,11 +2133,11 @@ export class LunarGameEngine {
       for (const s of this.frameSamples) sum += s;
       this.currentFps = sum / this.frameSamples.length;
 
-      // Dynamic Resolution Scaling targeting >= 50 FPS across ALL presets (incl. EXTREME!)
-      if (!this.handle.isSoftwareGl && now - this.lastDrsUpdateMs >= 450) {
+      // Gentle Dynamic Resolution Scaling ONLY in AUTO mode (explicit HIGH/ULTRA/EXTREME stay razor sharp!)
+      if (this.qualityMode === 'auto' && !this.handle.isSoftwareGl && now - this.lastDrsUpdateMs >= 650) {
         let nextDrs = this.drsScale;
         if (this.currentFps < 48) {
-          nextDrs = Math.max(this.handle.isIntegratedGpu ? 0.42 : 0.65, this.drsScale * 0.86);
+          nextDrs = Math.max(0.8, this.drsScale * 0.92);
         } else if (this.currentFps > 57 && this.drsScale < 1.0 && now - this.lastDrsUpdateMs >= 1800) {
           nextDrs = Math.min(1.0, this.drsScale + 0.04);
         }
@@ -2152,15 +2149,6 @@ export class LunarGameEngine {
           this.postPipeline?.setPixelRatio(effRatio);
         } else if (this.currentFps < 48) {
           this.lastDrsUpdateMs = now;
-        }
-      }
-
-      // Integrated GPU emergency post-processing bypass hysteresis (< 42 FPS bypasses EffectComposer, recovers > 56 FPS)
-      if (this.handle.isIntegratedGpu) {
-        if (!this.postBypassActive && this.drsScale <= 0.5 && this.currentFps < 42) {
-          this.postBypassActive = true;
-        } else if (this.postBypassActive && this.currentFps > 56) {
-          this.postBypassActive = false;
         }
       }
 
@@ -2331,7 +2319,7 @@ export class LunarGameEngine {
     const targetBoostVis = this.phase === 'playing' && ps.boosting ? 1 : 0;
     this.boostVisual += (targetBoostVis - this.boostVisual) * (1 - Math.exp(-10 * frameDt));
     const g = this.graphicsSettings;
-    const needsPostPipeline = this.graphicsNeedsPostPipeline() && !this.postBypassActive;
+    const needsPostPipeline = this.graphicsNeedsPostPipeline();
     const pipeline = needsPostPipeline ? this.ensurePostPipeline() : null;
 
     if (pipeline && needsPostPipeline) {

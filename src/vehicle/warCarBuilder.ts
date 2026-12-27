@@ -837,6 +837,55 @@ interface WeatheringOpts {
 }
 
 /**
+ * Ultra-fast ~10-ALU dual-tone Fresnel rimlight for integrated GPUs:
+ * zero 3D noise and zero dFdx/dFdy, yet restores gleaming Apollo-gold sun edges
+ * and cool Sapphire Earthshine separation so cars pop crisply off obsidian space!
+ */
+function applyFastCarRimShader(mat: THREE.MeshStandardMaterial, rimAmt: number): void {
+  mat.customProgramCacheKey = () => 'warcar_fast_rim_v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uRimAmt = { value: rimAmt };
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vFastWP;
+        varying vec3 vFastWN;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vec3 fLN = length(normal) > 0.001 ? normalize(normal) : vec3(0.0, 1.0, 0.0);
+        #ifdef USE_INSTANCING
+          vFastWN = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * fLN));
+          vFastWP = (modelMatrix * (instanceMatrix * vec4(transformed, 1.0))).xyz;
+        #else
+          vFastWN = normalize(mat3(modelMatrix) * fLN);
+          vFastWP = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        #endif`
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uRimAmt;
+        varying vec3 vFastWP;
+        varying vec3 vFastWN;`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `vec3 fN = normalize(vFastWN);
+        vec3 fV = normalize(cameraPosition - vFastWP);
+        float fRim = pow(1.0 - clamp(dot(fN, fV), 0.0, 1.0), 2.8);
+        float fSun = smoothstep(-0.2, 0.72, dot(fN, vec3(0.807, 0.192, -0.557)));
+        float fEarth = smoothstep(-0.25, 0.75, dot(fN, vec3(-0.678, 0.332, 0.656)));
+        outgoingLight += (vec3(1.0, 0.82, 0.52) * fSun + vec3(0.36, 0.66, 1.1) * fEarth * 0.92) * fRim * smoothstep(-0.45, 0.3, fN.y) * uRimAmt;
+        #include <opaque_fragment>`
+      );
+  };
+}
+
+/**
  * Extends PBR car materials with:
  * - True screen-space derivative edge wear (dFdx/dFdy on world normals) exposing bare brushed gunmetal steel
  * - Underbody & wheel-well micro-cavity ambient occlusion + directional dust settling & longitudinal blast splatter
@@ -1295,7 +1344,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         metalness: 1.0,
         aoMap: textures.paintWearAO,
         aoMapIntensity: 0.68,
-        envMapIntensity: 0.58,
+        envMapIntensity: 0.85,
       })
     : new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(bodyHex),
@@ -1327,6 +1376,8 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       rearAxleZ: archRearAxleZ,
       isChassisSpace: true,
     });
+  } else {
+    applyFastCarRimShader(bodyMat, isDarkPaint ? 0.52 : 0.40);
   }
 
   const accentMat = lightweight
@@ -1334,9 +1385,9 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         color: new THREE.Color(accentHex),
         map: textures.paintWearMap,
         roughnessMap: textures.paintWearRoughness,
-        roughness: 0.9,
-        metalness: 0.2,
-        envMapIntensity: 0.58,
+        roughness: 0.72,
+        metalness: 0.28,
+        envMapIntensity: 0.82,
       })
     : new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(accentHex),
@@ -1356,6 +1407,8 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       rimAmt: 0.24,
       isChassisSpace: true,
     });
+  } else {
+    applyFastCarRimShader(accentMat, 0.34);
   }
 
   const armorMat = new THREE.MeshStandardMaterial({
@@ -1369,7 +1422,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     metalness: 1.0,
     aoMap: textures.rustAO,
     aoMapIntensity: 0.88,
-    envMapIntensity: 0.52,
+    envMapIntensity: 0.78,
   });
   if (!lightweight) {
     applyWeatheringShader(armorMat, {
@@ -1383,6 +1436,8 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       rearAxleZ: archRearAxleZ,
       isChassisSpace: true,
     });
+  } else {
+    applyFastCarRimShader(armorMat, 0.42);
   }
 
   // Per-car heat-reactive exhaust manifold & zoomie-pipe material (dull steel -> cherry -> molten orange!)

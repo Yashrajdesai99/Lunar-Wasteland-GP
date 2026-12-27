@@ -1934,7 +1934,7 @@ export function buildLunarWorld(
     fastTerrainMap.wrapS = THREE.RepeatWrapping;
     fastTerrainMap.wrapT = THREE.RepeatWrapping;
     fastTerrainMap.repeat.set(48, 48);
-    fastTerrainMap.anisotropy = 1;
+    fastTerrainMap.anisotropy = 4;
     fastTerrainMap.needsUpdate = true;
   }
 
@@ -1943,10 +1943,10 @@ export function buildLunarWorld(
       color: 0xffffff,
       vertexColors: true,
       map: isSoftwareGl && fastTerrainMap ? fastTerrainMap : textures.regolithMap,
-      normalMap: isSoftwareGl ? null : textures.regolithNormal,
-      normalScale: new THREE.Vector2(1.25, 1.25),
-      roughnessMap: isSoftwareGl ? null : textures.regolithRoughness,
-      roughness: isSoftwareGl ? (circuit.config.terrainRoughness ?? 0.92) : isEuropa ? 0.55 : 1.0,
+      normalMap: textures.regolithNormal,
+      normalScale: new THREE.Vector2(isSoftwareGl ? 1.1 : 1.25, isSoftwareGl ? 1.1 : 1.25),
+      roughnessMap: textures.regolithRoughness,
+      roughness: isEuropa ? 0.46 : 1.0,
       metalness: circuit.config.terrainMetalness ?? 0.03,
       envMapIntensity: isSoftwareGl ? (isEuropa ? 0.35 : 0.06) : (circuit.config.terrainEnvIntensity ?? 0.10),
     })
@@ -4417,12 +4417,12 @@ export function buildLunarWorld(
     new THREE.MeshStandardMaterial({
       color: circuit.config.rockColorHex ?? 0xffffff,
       map: textures.regolithMap,
-      normalMap: isSoftwareGl ? null : textures.regolithNormal,
+      normalMap: textures.regolithNormal,
       normalScale: new THREE.Vector2(1.0, 1.0),
-      roughnessMap: isSoftwareGl ? null : textures.regolithRoughness,
-      roughness: isSoftwareGl ? (isEuropa ? 0.34 : 0.92) : (isEuropa ? 0.34 : 1.0),
+      roughnessMap: textures.regolithRoughness,
+      roughness: isEuropa ? 0.34 : 1.0,
       metalness: isEuropa ? 0.16 : 0.04,
-      envMapIntensity: isEuropa ? 0.48 : 0.09,
+      envMapIntensity: isEuropa ? 0.58 : 0.14,
       flatShading: false,
     })
   );
