@@ -586,6 +586,7 @@ export interface CinematicPostPipeline {
     vignetteEnabled?: boolean;
     colorGradingEnabled?: boolean;
     contrast?: number;
+    gradeProfile?: 'wasteland' | 'mdx';
   }) => void;
   setSize: (width: number, height: number) => void;
   setPixelRatio: (ratio: number) => void;
@@ -807,6 +808,7 @@ export function createCinematicPostPipeline(
       uGrain: { value: POST_PROCESS_DEFAULTS.grainStrength },
       uContrast: { value: POST_PROCESS_DEFAULTS.contrast },
       uGradeMix: { value: 1.0 },
+      uMdxMix: { value: 0.0 },
       uImpact: { value: 0.0 },
       uObsidian: {
         value: new THREE.Color(
@@ -854,6 +856,7 @@ export function createCinematicPostPipeline(
       uniform float uGrain;
       uniform float uContrast;
       uniform float uGradeMix;
+      uniform float uMdxMix;
       uniform float uImpact;
       uniform vec3 uObsidian;
       uniform vec3 uBone;
@@ -932,6 +935,35 @@ export function createCinematicPostPipeline(
           col = mix(rawCol, col, uGradeMix);
         }
 
+        // Dedicated MDX warm desert film balance: soft highlight cream roll-off,
+        // rich rust-umber shadows, red-flag pop, zero neon/purple, cool water protected!
+        if (uMdxMix > 0.005) {
+          vec3 mCol = rawCol;
+          float mLuma = dot(mCol, vec3(0.2126, 0.7152, 0.0722));
+          // Protect cool blue-green water crossing reflection & pale muted zenith sky
+          float coolProtect = smoothstep(0.03, 0.16, max(mCol.b, mCol.g * 0.94) - mCol.r);
+          // Protect incandescent flag red so backlit lanterns stay crisp vermilion-red
+          float redProtect = smoothstep(0.18, 0.45, mCol.r - max(mCol.g * 1.15, mCol.b * 1.25));
+
+          // Ground deep shadows toward rich burnt umber (never purple or muddy grey)
+          float sMask = 1.0 - smoothstep(0.06, 0.34, mLuma);
+          mCol = mix(mCol, mCol * vec3(0.95, 0.84, 0.72), sMask * 0.42 * (1.0 - coolProtect));
+
+          // Warm golden-sand midtone cohesion
+          float mMask = smoothstep(0.14, 0.44, mLuma) * (1.0 - smoothstep(0.58, 0.88, mLuma)) * (1.0 - coolProtect * 0.92) * (1.0 - redProtect * 0.72);
+          mCol = mix(mCol, mCol * vec3(1.06, 0.97, 0.85), mMask * 0.58);
+
+          // Film-like highlight shoulder roll-off into warm cream (prevents harsh blown-out white!)
+          float hiKnee = smoothstep(0.62, 1.0, mLuma);
+          vec3 creamRoll = mix(mCol, vec3(0.96, 0.88, 0.74), 0.24 * (1.0 - coolProtect * 0.75));
+          mCol = mix(mCol, min(mCol, vec3(0.97, 0.93, 0.86)) * 0.72 + creamRoll * 0.28, hiKnee * 0.76);
+
+          // Subtle cinematic punch on cool teal water reflection so it pulls the eye immediately
+          mCol = mix(mCol, vec3(mCol.r * 0.90, mCol.g * 1.04, min(1.0, mCol.b * 1.08)), coolProtect * 0.28);
+
+          col = mix(col, mCol, uMdxMix);
+        }
+
         // 6. Gentle filmic contrast S-curve
         float cAmt = 1.0 + (uContrast - 1.0) * nonBlack;
         col = clamp((col - 0.5) * cAmt + 0.5, 0.0, 1.0);
@@ -980,6 +1012,7 @@ export function createCinematicPostPipeline(
       vignetteEnabled = true,
       colorGradingEnabled = true,
       contrast = POST_PROCESS_DEFAULTS.contrast,
+      gradeProfile = 'wasteland',
     }) {
       const targetAo = skipAo ? 0 : (aoStrength ?? POST_PROCESS_DEFAULTS.aoStrength);
       microAoPass.strength = targetAo;
@@ -1021,7 +1054,9 @@ export function createCinematicPostPipeline(
         : 0;
       gradePass.uniforms.uGrain.value = filmGrainEnabled ? POST_PROCESS_DEFAULTS.grainStrength : 0;
       gradePass.uniforms.uVignette.value = vignetteEnabled ? POST_PROCESS_DEFAULTS.vignetteStrength : 0;
-      gradePass.uniforms.uGradeMix.value = colorGradingEnabled ? 1.0 : 0.0;
+      const isMdx = gradeProfile === 'mdx';
+      gradePass.uniforms.uGradeMix.value = colorGradingEnabled && !isMdx ? 1.0 : 0.0;
+      gradePass.uniforms.uMdxMix.value = colorGradingEnabled && isMdx ? 1.0 : 0.0;
       gradePass.uniforms.uContrast.value = contrast;
       gradePass.uniforms.uImpact.value = impactFlash;
     },

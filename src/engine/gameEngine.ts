@@ -92,6 +92,7 @@ interface ExtendedPostUpdateParams {
   vignetteEnabled?: boolean;
   colorGradingEnabled?: boolean;
   contrast?: number;
+  gradeProfile?: 'wasteland' | 'mdx';
 }
 
 interface WakeAdvectCapable {
@@ -482,9 +483,9 @@ export class LunarGameEngine {
     // Physically based environment lighting rig tuned per world (Lunar | Mars | Europa)
     const mapCfg = this.circuit.config;
     const hemi = new THREE.HemisphereLight(
-      mapCfg.hemiSkyHex ?? 0x6496d8,
-      mapCfg.hemiGroundHex ?? 0x16110e,
-      mapCfg.hemiIntensity ?? 0.24
+      mapCfg.hemiSkyHex ?? 0x7aa8e8,
+      mapCfg.hemiGroundHex ?? 0x26201c,
+      mapCfg.hemiIntensity ?? 0.42
     );
     this.hemiLight = hemi;
     this.scene.add(hemi);
@@ -503,8 +504,8 @@ export class LunarGameEngine {
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 10;
     this.sunLight.shadow.camera.far = 480;
-    this.sunLight.shadow.bias = -0.0003;
-    this.sunLight.shadow.normalBias = 0.032;
+    this.sunLight.shadow.bias = -0.0012;
+    this.sunLight.shadow.normalBias = 0.085;
     this.sunLight.shadow.radius = 0.28;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
@@ -572,6 +573,11 @@ export class LunarGameEngine {
 
     // Pooled particles & tire tracks (expanded for volumetric billowing dust & exhaust smoke)
     this.particles = new WastelandParticlePool(this.textures, useLightWorld ? 420 : 960);
+    this.particles.setTheme({
+      dustLitHex: mapPal.dustLitHex,
+      dustShadowHex: mapPal.dustShadowHex,
+      sunDir: this.sunOffset,
+    });
     this.scene.add(
       this.particles.dustPoints,
       this.particles.sparkLines,
@@ -790,14 +796,16 @@ export class LunarGameEngine {
       const envScene = new THREE.Scene();
       const worldEnv = this.circuit.config.environment;
 
-      // 1. Environment-specific PMREM sky dome (Lunar vacuum | Mars butterscotch dust sky | Europa arctic sapphire)
+      // 1. Environment-specific PMREM sky dome (Lunar vacuum | Mars dust | Europa arctic | MDX golden-hour canyon)
       const skyGeo = track(new THREE.SphereGeometry(52, 24, 16));
       const skyColor =
-        worldEnv === 'mars'
-          ? new THREE.Color().setRGB(0.55, 0.26, 0.13)
-          : worldEnv === 'europa'
-            ? new THREE.Color().setRGB(0.035, 0.085, 0.18)
-            : new THREE.Color().setRGB(0.004, 0.005, 0.011);
+        worldEnv === 'mdx'
+          ? new THREE.Color().setRGB(0.62, 0.36, 0.18)
+          : worldEnv === 'mars'
+            ? new THREE.Color().setRGB(0.55, 0.26, 0.13)
+            : worldEnv === 'europa'
+              ? new THREE.Color().setRGB(0.035, 0.085, 0.18)
+              : new THREE.Color().setRGB(0.004, 0.005, 0.011);
       const skyMat = track(
         new THREE.MeshBasicMaterial({
           color: skyColor,
@@ -807,7 +815,22 @@ export class LunarGameEngine {
       );
       envScene.add(new THREE.Mesh(skyGeo, skyMat));
 
-      if (worldEnv === 'mars') {
+      if (worldEnv === 'mdx') {
+        const sandGround = new THREE.Mesh(
+          track(new THREE.CircleGeometry(48, 32)),
+          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.46, 0.21, 0.08), side: THREE.DoubleSide, fog: false }))
+        );
+        sandGround.rotation.x = -Math.PI / 2;
+        sandGround.position.y = -11;
+        envScene.add(sandGround);
+        const zenithCap = new THREE.Mesh(
+          track(new THREE.CircleGeometry(34, 32)),
+          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.24, 0.36, 0.50), side: THREE.DoubleSide, fog: false }))
+        );
+        zenithCap.rotation.x = Math.PI / 2;
+        zenithCap.position.y = 26;
+        envScene.add(zenithCap);
+      } else if (worldEnv === 'mars') {
         const dustGround = new THREE.Mesh(
           track(new THREE.CircleGeometry(48, 32)),
           track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.42, 0.17, 0.08), side: THREE.DoubleSide, fog: false }))
@@ -882,7 +905,8 @@ export class LunarGameEngine {
       sunOuterHalo.lookAt(0, 0, 0);
       envScene.add(sunOuterHalo);
 
-      // 3. Luminous sapphire-blue Earth globe hemisphere fill aligned with EARTH_DIRECTION
+      // 3. Luminous sapphire-blue Earth globe hemisphere fill aligned with EARTH_DIRECTION (skipped on warm MDX desert!)
+      if (worldEnv !== 'mdx') {
       const earthDir = new THREE.Vector3(EARTH_DIRECTION.x, EARTH_DIRECTION.y, EARTH_DIRECTION.z).normalize();
       const earthAtmoWide = new THREE.Mesh(
         track(new THREE.CircleGeometry(24, 32)),
@@ -952,6 +976,7 @@ export class LunarGameEngine {
       earthCloudCrescent.lookAt(0, 0, 0);
       earthCloudCrescent.renderOrder = 3;
       envScene.add(earthCloudCrescent);
+      }
 
       // 4. Dim warm-ash regolith ground bounce strip + subtle sunlit ash sheen
       const regolithFloor = new THREE.Mesh(
@@ -1343,10 +1368,12 @@ export class LunarGameEngine {
       }
       this.sunLight.position.copy(this.sunOffset);
     }
-    if (this.hemiLight) {
-      this.scene?.remove(this.hemiLight);
-      this.hemiLight.dispose();
-      this.hemiLight = null;
+    if (this.particles) {
+      this.particles.setTheme({
+        dustLitHex: pal.dustLitHex,
+        dustShadowHex: pal.dustShadowHex,
+        sunDir: this.sunOffset,
+      });
     }
     if (this.earthRimLight) {
       this.earthRimLight.color.setHex(pal.earthRimHex);
@@ -1363,11 +1390,14 @@ export class LunarGameEngine {
 
     // Sync CSM cascade lighting & re-patch new world materials
     if (this.csm) {
+      const isMdx = this.circuit.config.environment === 'mdx';
+      this.csm.maxFar = isMdx ? 210 : 360;
       const lightDir = this.sunOffset.clone().negate().normalize();
       this.csm.lightDirection.copy(lightDir);
       for (let i = 0; i < this.csm.lights.length; i++) {
         this.csm.lights[i].color.setHex(pal.sunColorHex);
         this.csm.lights[i].intensity = pal.sunIntensity;
+        if (isMdx && i >= 2) this.csm.lights[i].castShadow = false;
       }
       this.registerObjectForCsm(this.scene);
       this.csm.updateFrustums();
@@ -1390,6 +1420,7 @@ export class LunarGameEngine {
     if (this.phase === 'title') {
       this.snapTitleCamera();
     }
+    this.applyGraphicsSettings();
     this.prewarmSceneShaders();
     this.triggerSwapPulse(this.circuit.config.accentHex);
     this.showToast(`TRACK: ${this.circuit.config.name}`);
@@ -1624,9 +1655,13 @@ export class LunarGameEngine {
       this.graphicsSettings.resolutionScale
     );
     if (this.handle.isSoftwareGl) return baseRatio;
-    // Crisp 1:1 native ceiling on integrated GPUs (no blurry 0.42 drop, no wasteful 1.35x oversampling stall!)
+    // Crisp 1:1 native ceiling on integrated GPUs & Brave masked GPUs (locked 60 FPS!)
     if (this.handle.isIntegratedGpu) {
-      return Math.max(this.activeQuality === 'smooth' ? 0.7 : 0.85, Math.min(1.0, baseRatio));
+      return Math.max(this.activeQuality === 'smooth' ? 0.65 : 0.85, Math.min(1.0, baseRatio));
+    }
+    // Keep MDX canyon super crisp while preventing 4x DPI fill-rate stalls on scaled laptops
+    if (this.circuit.config.environment === 'mdx') {
+      return Math.min(1.15, baseRatio);
     }
     return baseRatio;
   }
@@ -1651,13 +1686,15 @@ export class LunarGameEngine {
       if (shadowsOn && this.handle.isIntegratedGpu) r.shadowMap.needsUpdate = true;
     }
     if (this.csm) {
+      const isMdx = this.circuit.config.environment === 'mdx';
+      const maxCsm = isMdx ? Math.min(this.csm.lights.length, 2) : this.csm.lights.length;
       const shadowMaxActiveCascades =
         g.shadowQuality === 'ultra'
-          ? this.csm.lights.length
+          ? maxCsm
           : g.shadowQuality === 'high'
-            ? Math.min(this.csm.lights.length, 2)
+            ? Math.min(maxCsm, 2)
             : g.shadowQuality === 'medium'
-              ? Math.min(this.csm.lights.length, 2)
+              ? Math.min(maxCsm, 2)
               : g.shadowQuality === 'low'
                 ? 1
                 : 0;
@@ -2427,9 +2464,9 @@ export class LunarGameEngine {
               : this.activeQuality === 'medium'
                 ? 0.6
                 : 0.45;
-      const aoStrength = this.handle.isSoftwareGl || !g.ambientOcclusion ? 0 : aoScaleByTier;
+      const aoStrength = this.handle.isSoftwareGl || this.handle.isIntegratedGpu || !g.ambientOcclusion ? 0 : aoScaleByTier;
       const heatStrength =
-        !g.heatHaze
+        !g.heatHaze || this.handle.isIntegratedGpu
           ? 0
           : isRaceLive
             ? Math.min(1.0, 0.18 + input.throttle * 0.34 + (ps.speedMs / 65) * 0.26 + this.boostVisual * 0.42)
@@ -2438,22 +2475,23 @@ export class LunarGameEngine {
               : 0.0;
 
       this.postUpdatePayload.time = this.simTime;
-      this.postUpdatePayload.blurStrength = g.motionBlur ? this.blurStrength : 0;
+      this.postUpdatePayload.blurStrength = g.motionBlur && !this.handle.isIntegratedGpu ? this.blurStrength : 0;
       this.postUpdatePayload.boostFactor = this.boostVisual;
       this.postUpdatePayload.impactFlash = g.cameraShake ? this.impactFlash : 0;
       this.postUpdatePayload.aoStrength = aoStrength;
       this.postUpdatePayload.heatStrength = heatStrength;
       this.postUpdatePayload.heatSources = this.heatSources;
-      this.postUpdatePayload.heatSourceCount = g.heatHaze ? heatCount : 0;
+      this.postUpdatePayload.heatSourceCount = g.heatHaze && !this.handle.isIntegratedGpu ? heatCount : 0;
       this.postUpdatePayload.horizonY = horizonY;
-      this.postUpdatePayload.bloomEnabled = g.bloom && g.bloomIntensity > 0.01;
-      this.postUpdatePayload.bloomStrength = g.bloom ? 0.25 * g.bloomIntensity : 0;
-      this.postUpdatePayload.anamorphicEnabled = g.anamorphicFlare;
+      this.postUpdatePayload.bloomEnabled = g.bloom && g.bloomIntensity > 0.01 && !this.handle.isIntegratedGpu;
+      this.postUpdatePayload.bloomStrength = g.bloom && !this.handle.isIntegratedGpu ? 0.25 * g.bloomIntensity : 0;
+      this.postUpdatePayload.anamorphicEnabled = g.anamorphicFlare && !this.handle.isIntegratedGpu;
       this.postUpdatePayload.chromaticAberrationEnabled = g.chromaticAberration;
       this.postUpdatePayload.filmGrainEnabled = g.filmGrain;
       this.postUpdatePayload.vignetteEnabled = g.vignette;
       this.postUpdatePayload.colorGradingEnabled = g.colorGrading;
       this.postUpdatePayload.contrast = g.contrast;
+      this.postUpdatePayload.gradeProfile = this.circuit.config.environment === 'mdx' ? 'mdx' : 'wasteland';
 
       pipeline.update(this.postUpdatePayload);
       pipeline.composer.render();
@@ -3425,10 +3463,23 @@ export class LunarGameEngine {
     this.cameraDip = Math.max(-0.95, Math.min(0.45, this.cameraDip + this.cameraDipVel * dt));
     this.camDesiredPos.y += this.cameraDip * motionScale;
 
-    // Never clip camera beneath terrain on landing!
+    // Never clip camera into barrier mounds or beneath roadbed/terrain!
+    if (!this.playerPhysics.offRoadRoam) {
+      const camQ = this.circuit.querySurface(this.camDesiredPos.x, this.camDesiredPos.z, ps.sampleHint);
+      const maxCamLat = Math.max(2, camQ.halfWidth + 1.25);
+      if (Math.abs(camQ.lateralOffset) > maxCamLat) {
+        const cSign = camQ.lateralOffset > 0 ? 1 : -1;
+        const cOver = Math.abs(camQ.lateralOffset) - maxCamLat;
+        this.camDesiredPos.x -= camQ.right.x * cSign * cOver;
+        this.camDesiredPos.z -= camQ.right.z * cSign * cOver;
+      }
+      if (this.camDesiredPos.y < camQ.groundY + 1.55) {
+        this.camDesiredPos.y = camQ.groundY + 1.55;
+      }
+    }
     const camGround = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
-    if (this.camDesiredPos.y < camGround + 1.2) {
-      this.camDesiredPos.y = camGround + 1.2;
+    if (this.camDesiredPos.y < camGround + 1.35) {
+      this.camDesiredPos.y = camGround + 1.35;
     }
 
     // Decoupled horizontal vs vertical damping eliminates horizon micro-jitter on regolith bumps

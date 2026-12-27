@@ -61,10 +61,10 @@ test('grid spawns are behind start line with clear spacing', () => {
   }
 });
 
-test('all 5 selectable maps form valid closed loops with unique sections, distinct worlds, clearance, and safe spawns', () => {
-  assert.equal(MAP_IDS.length, 5);
+test('all 6 selectable maps form valid closed loops with unique sections, distinct worlds, clearance, and safe spawns', () => {
+  assert.equal(MAP_IDS.length, 6);
   const envs = new Set(TRACK_MAPS.map((m) => m.environment));
-  assert.ok(envs.has('lunar') && envs.has('mars') && envs.has('europa'));
+  assert.ok(envs.has('lunar') && envs.has('mars') && envs.has('europa') && envs.has('mdx'));
   const seenLabels = new Set<string>();
 
   for (const mapId of MAP_IDS) {
@@ -137,4 +137,18 @@ test('all 5 selectable maps form valid closed loops with unique sections, distin
     assert.ok(circuit.elevationStats.rangeY >= 10, `${mapId} elevation too flat`);
     assert.ok(meta.name.length > 0 && meta.lengthLabel.endsWith('KM'));
   }
+});
+
+test('MDX canyon map includes one shallow water crossing dipped below waterY with steep flanking canyon walls', () => {
+  const mdx = new CraterCircuit(480, 'mdx');
+  const crossing = mdx.config.streamCrossing;
+  assert.ok(crossing, 'Expected MDX streamCrossing definition');
+  const bedAtCenter = mdx.querySurface(crossing.x, crossing.z);
+  assert.ok(bedAtCenter.groundY < crossing.waterY - 0.15, `Expected shallow submerged bed below ${crossing.waterY}, got ${bedAtCenter.groundY}`);
+  const dryBefore = mdx.querySurface(crossing.x, crossing.z + crossing.halfLength + 25);
+  assert.ok(dryBefore.groundY > crossing.waterY, 'Expected dry canyon road approaching crossing');
+  const cliffLeft = mdx.terrainHeightAt(crossing.x - 52, crossing.z);
+  const cliffRight = mdx.terrainHeightAt(crossing.x + 52, crossing.z);
+  assert.ok(cliffLeft > bedAtCenter.groundY + 35, `Expected tall left canyon wall, got ${cliffLeft}`);
+  assert.ok(cliffRight > bedAtCenter.groundY + 35, `Expected tall right canyon wall, got ${cliffRight}`);
 });

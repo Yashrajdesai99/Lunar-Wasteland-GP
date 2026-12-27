@@ -100,10 +100,62 @@
   clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%);
 }
 
-/* Obsidian frosted glass surface (zero full-canvas backdrop-blur readback for silky 60fps integrated GPUs) */
+/* OFFSET-UI inspired Optical Obsidian instrument surface (zero backdrop-blur GPU readback!) */
 .obsidian-glass {
-  background: linear-gradient(165deg, rgba(16, 13, 11, 0.94) 0%, rgba(11, 9, 7, 0.96) 100%);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(239, 230, 212, 0.08);
+  background: linear-gradient(165deg, rgba(10, 14, 15, 0.94) 0%, rgba(6, 7, 8, 0.97) 100%);
+  border-color: rgba(242, 242, 242, 0.14);
+  box-shadow:
+    0 18px 42px -12px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(242, 242, 242, 0.09);
+}
+
+@keyframes az-sweep {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes az-counter-sweep {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes az-dash-draw {
+  0% {
+    stroke-dashoffset: 240;
+    opacity: 0.45;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+.az-spin-slow {
+  animation: az-sweep 18s linear infinite;
+  will-change: transform;
+}
+
+.az-spin-reverse {
+  animation: az-counter-sweep 12s linear infinite;
+  will-change: transform;
+}
+
+.az-radar-sweep {
+  animation: az-sweep 3.2s linear infinite;
+  will-change: transform;
+}
+
+.az-mark-draw {
+  stroke-dasharray: 240;
+  animation: az-dash-draw 1.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .corner-ticks {

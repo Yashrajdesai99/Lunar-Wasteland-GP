@@ -84,6 +84,15 @@ export interface TrackPalette {
   skyTintRgb: [number, number, number];
 }
 
+export interface StreamCrossingDef {
+  x: number;
+  z: number;
+  halfLength: number; // extent along canyon path direction (Z)
+  halfWidth: number;  // extent across canyon floor (X, tucks under cliffs)
+  waterY: number;     // mirror surface elevation
+  bedDepth: number;   // max shallow water depth at crossing center
+}
+
 export interface TrackMapConfig {
   id: MapId;
   environment: WorldEnvironment;
@@ -99,6 +108,7 @@ export interface TrackMapConfig {
   palette: TrackPalette;
   accentHex: string;
   secondaryHex: string;
+  streamCrossing?: StreamCrossingDef;
   fogHex?: number;
   fogDensity?: number;
   hemiSkyHex?: number;
@@ -268,6 +278,39 @@ const EUROPA_ICE_POINTS: readonly ControlPoint[] = [
   { x: 182, y: 0.5, z: 298, halfWidth: 16.8, bankAngle: -0.12, section: 'earthrise_straight' },
   { x: 32, y: 0, z: 228, halfWidth: 17.5, bankAngle: -0.02, section: 'earthrise_straight' },
   { x: 0, y: 0, z: 140, halfWidth: 17.5, bankAngle: 0, section: 'earthrise_straight' },
+] as const;
+
+const MDX_POINTS: readonly ControlPoint[] = [
+  // 1. Canyon Floor Start (narrow stratified valley heading -Z into the mirror water crossing!)
+  { x: 0, y: 0, z: 0, halfWidth: 15.2, bankAngle: 0, section: 'scrap_colony_start' },
+  { x: 0, y: 0, z: -68, halfWidth: 15.2, bankAngle: 0, section: 'scrap_colony_start' },
+  { x: 0, y: -0.34, z: -116, halfWidth: 16.2, bankAngle: 0, section: 'scrap_colony_start' }, // Shallow mirror stream crossing
+  { x: 0, y: 0, z: -164, halfWidth: 15.2, bankAngle: 0, section: 'scrap_colony_start' },
+  { x: 24, y: 1.5, z: -278, halfWidth: 14.6, bankAngle: -0.06, section: 'scrap_colony_start' },
+
+  // 2. Redwall Bowl (sweeping high-banked sandstone canyon curve carved through rust cliffs)
+  { x: 138, y: 5.5, z: -406, halfWidth: 14.8, bankAngle: -0.25, section: 'crater_bowl' },
+  { x: 318, y: 10.5, z: -444, halfWidth: 15.2, bankAngle: -0.31, section: 'crater_bowl' },
+  { x: 488, y: 8.5, z: -340, halfWidth: 14.8, bankAngle: -0.27, section: 'crater_bowl' },
+  { x: 546, y: 3.0, z: -155, halfWidth: 13.5, bankAngle: -0.18, section: 'crater_bowl' },
+
+  // 3. Rust Gorge (tight narrow valley slot canyon S-bends between towering layered cliffs)
+  { x: 466, y: 1.5, z: 14, halfWidth: 10.2, bankAngle: 0.08, section: 'bone_pass' },
+  { x: 334, y: 3.5, z: 118, halfWidth: 9.8, bankAngle: 0.14, section: 'bone_pass' },
+  { x: 428, y: 5.0, z: 278, halfWidth: 9.8, bankAngle: -0.15, section: 'bone_pass' },
+  { x: 304, y: 3.0, z: 428, halfWidth: 11.2, bankAngle: -0.08, section: 'bone_pass' },
+
+  // 4. Devil's Gap (climbs dry rock ramp heading -X over eroded canyon chasm)
+  { x: 175, y: 4.5, z: 505, halfWidth: 13.8, bankAngle: 0, section: 'the_jump' },
+  { x: 78, y: 15.5, z: 505, halfWidth: 14.2, bankAngle: 0, section: 'the_jump' }, // Launch lip
+  { x: -16, y: 10.0, z: 505, halfWidth: 15.5, bankAngle: 0, section: 'the_jump' }, // Canyon chasm airspace
+  { x: -115, y: 2.5, z: 505, halfWidth: 16.5, bankAngle: 0, section: 'the_jump' }, // Broad dusty landing apron
+
+  // 5. Sunscorch Run (fast valley return straight into backlit red flags & golden haze)
+  { x: -190, y: 1.0, z: 440, halfWidth: 14.8, bankAngle: -0.15, section: 'earthrise_straight' },
+  { x: -135, y: 0.2, z: 320, halfWidth: 14.8, bankAngle: -0.11, section: 'earthrise_straight' },
+  { x: -20, y: 0, z: 238, halfWidth: 15.2, bankAngle: -0.02, section: 'earthrise_straight' },
+  { x: 0, y: 0, z: 132, halfWidth: 15.2, bankAngle: 0, section: 'earthrise_straight' },
 ] as const;
 
 export const SECTION_LABELS: Record<TrackSectionId, string> = {
@@ -700,6 +743,106 @@ export const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
     accentHex: '#38BDF8',
     secondaryHex: '#F472B6',
   },
+  mdx: {
+    id: 'mdx',
+    environment: 'mdx',
+    name: 'MDX',
+    controlPoints: MDX_POINTS,
+    sectionLabels: {
+      scrap_colony_start: 'WATER CROSSING',
+      crater_bowl: 'REDWALL BOWL',
+      bone_pass: 'RUST GORGE',
+      the_jump: "DEVIL'S GAP",
+      earthrise_straight: 'SUNSCORCH RUN',
+    },
+    craterCenter: { x: 280, y: -12, z: -200 },
+    craters: [
+      { x: 280, z: -200, radius: 195, depth: 26, rimHeight: 16.0, erosionPhase: 0.6, erosionFreq: 6 },
+      { x: -185, z: -140, radius: 92, depth: 15, rimHeight: 11.5, erosionPhase: 1.4, erosionFreq: 5 },
+      { x: 190, z: 270, radius: 78, depth: 14, rimHeight: 10.2, erosionPhase: 2.3, erosionFreq: 7 },
+      { x: -270, z: 165, radius: 112, depth: 20, rimHeight: 14.5, erosionPhase: 0.8, erosionFreq: 6 },
+      { x: -340, z: -320, radius: 128, depth: 22, rimHeight: 16.0, erosionPhase: 3.1, erosionFreq: 6 },
+      { x: 660, z: -45, radius: 96, depth: 18, rimHeight: 13.5, erosionPhase: 4.0, erosionFreq: 5 },
+      { x: 680, z: -480, radius: 124, depth: 22, rimHeight: 15.8, erosionPhase: 1.5, erosionFreq: 7 },
+      { x: 115, z: -620, radius: 102, depth: 18, rimHeight: 13.2, erosionPhase: 2.7, erosionFreq: 6 },
+      { x: 625, z: 335, radius: 108, depth: 19, rimHeight: 14.0, erosionPhase: 4.8, erosionFreq: 6 },
+      { x: 40, z: 685, radius: 96, depth: 17, rimHeight: 12.2, erosionPhase: 0.2, erosionFreq: 5 },
+      { x: -365, z: 545, radius: 114, depth: 20, rimHeight: 14.8, erosionPhase: 3.8, erosionFreq: 7 },
+      { x: -520, z: 25, radius: 132, depth: 24, rimHeight: 17.2, erosionPhase: 5.0, erosionFreq: 6 },
+    ],
+    basaltPockets: [
+      [-64, -96, 48],
+      [74, -148, 52],
+      [-58, -238, 56],
+      [-76, 205, 50],
+    ],
+    // Low golden-hour sun ahead-right down the canyon break: long soft shadows + glowing backlit red flags!
+    sunOffset: { x: 142, y: 54, z: -255 },
+    boostSpots: [
+      { frac: 0.16, laneFrac: 0.0 },
+      { frac: 0.33, laneFrac: 0.45 },
+      { frac: 0.52, laneFrac: -0.32 },
+      { frac: 0.68, laneFrac: 0.0 },
+      { frac: 0.83, laneFrac: -0.38 },
+      { frac: 0.92, laneFrac: 0.36 },
+    ],
+    dustDevilSeeds: [
+      [-120, -250, 0.9, 1.45, 18, -10, 0.16, 0.6],
+      [220, -320, 0.82, 1.35, -20, 12, 0.14, 2.3],
+      [355, 185, 1.05, 1.55, 14, -18, 0.15, 3.9],
+      [-355, 130, 1.15, 1.62, 22, -14, 0.12, 5.2],
+    ],
+    streamCrossing: {
+      x: 0,
+      z: -116,
+      halfLength: 21,
+      halfWidth: 30,
+      waterY: -0.05,
+      bedDepth: 0.30,
+    },
+    palette: {
+      highlandHex: 0xc97b42,
+      basaltHex: 0x6b3a22,
+      ejectaHex: 0xdca06c,
+      cliffHex: 0x8f3f21,
+      colonyDustHex: 0xc87439,
+      roadEdgeHex: 0xc9834c,
+      solarShadowHex: 0x4b2413,
+      sodiumBounceHex: 0xe6954f,
+      roadMatHex: 0xbe733c,
+      sunColorHex: 0xffddb0,
+      sunIntensity: 2.65,
+      earthRimHex: 0xdf9455,
+      earthRimIntensity: 0.42,
+      boostPrimaryHex: 0xe88b2e,
+      boostSecondaryHex: 0xe03a1e,
+      boostPadRgbA: [0.85, 0.24, 0.08],
+      boostPadRgbB: [1.0, 0.68, 0.28],
+      dustLitHex: 0xe5a469,
+      dustShadowHex: 0x6b381d,
+      dustBankLitRgb: [0.89, 0.64, 0.41],
+      dustBankShadowRgb: [0.36, 0.18, 0.09],
+      godRayRgbA: [0.98, 0.66, 0.34],
+      godRayRgbB: [1.0, 0.89, 0.70],
+      skyTintRgb: [0.84, 0.58, 0.36],
+    },
+    fogHex: 0xd8a06e,
+    fogDensity: 0.00148,
+    hemiSkyHex: 0xd6b08a,
+    hemiGroundHex: 0x5f2e17,
+    hemiIntensity: 0.58,
+    wispColorHex: 0xdfa06a,
+    wispOpacity: 0.20,
+    rockColorHex: 0xb05d31,
+    terrainRoughness: 0.96,
+    terrainMetalness: 0.01,
+    terrainEnvIntensity: 0.18,
+    mtnBaseRgb: [0.32, 0.14, 0.07],
+    mtnCrestRgb: [0.82, 0.49, 0.27],
+    horizonLabel: 'SUN',
+    accentHex: '#C84B24',
+    secondaryHex: '#E03A1E',
+  },
 };
 
 export function getTrackMapConfig(mapId: MapId): TrackMapConfig {
@@ -1127,8 +1270,8 @@ export class CraterCircuit {
 
     const absLat = Math.abs(lateral);
     const offTrack = absLat > halfWidth;
-    // Closed-circuit solid barrier clamp sits tightly against the concrete Jersey walls (zero open-world escape!)
-    const extraMargin = smp.section === 'bone_pass' ? 2.1 : 2.35;
+    // Airtight closed-circuit barrier clamp: car's outer fender stops cleanly INSIDE the Jersey wall (halfWidth + 2.85)!
+    const extraMargin = smp.section === 'bone_pass' ? 0.65 : 1.05;
     const hardWallClamp = halfWidth + extraMargin;
 
     // Ground height combines banked road surface + crater rim rise outside the track + jump canyon gap
@@ -1183,6 +1326,32 @@ export class CraterCircuit {
     // Depress underlying heightmap bed safely below the sculpted road ribbon so coarse terrain triangles
     // can never poke upward through the starting grid, banking, or car wheels!
     const bedY = q.groundY - 0.95;
+
+    // Dedicated deep carved sandstone canyon profile for MDX (steep layered valley walls flanking the dusty path!)
+    if (this.config.environment === 'mdx') {
+      const over = roadDist - (trackEdge + 2.5);
+      const strataNoise = fbm2(x * 0.009 + 3.7, z * 0.009 - 2.1);
+      const cragNoise = ridged2(x * 0.016 - 5.2, z * 0.016 + 4.3);
+      const fine = fbm2(x * 0.055, z * 0.055) * 1.4;
+      if (over <= 0) {
+        return { height: bedY, basalt: 0.22, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
+      }
+      // Steep stepped cliff rise starting right outside road edge (tall 50-110m stratified walls!)
+      const riseT = Math.min(1, over / 36);
+      const cliffWall = Math.pow(riseT, 0.72) * (54 + strataNoise * 18 + cragNoise * 16);
+      const stepTerrace = Math.sin(riseT * Math.PI * 3.0) * 3.2 * riseT * (1 - riseT * 0.4);
+      const distantT = Math.max(0, Math.min(1, (over - 42) / 260));
+      const distantMesas = distantT * (28 + cragNoise * 42 + strataNoise * 22);
+      const canyonH = bedY + cliffWall + stepTerrace + distantMesas + fine * Math.min(1, over / 14);
+      return {
+        height: canyonH,
+        basalt: Math.max(0, Math.min(1, 0.35 + strataNoise * 0.45)),
+        ejecta: Math.max(0, Math.min(1, riseT * 0.8)),
+        rimFactor: Math.max(0, Math.min(1, Math.pow(riseT, 0.6))),
+        roadDist,
+        trackEdge,
+      };
+    }
 
     // Multi-octave fBm heightmap displacement + ridged lunar ridges
     const macroFbm = fbm2(x * 0.0042 + 11.3, z * 0.0042 - 7.1) * 16.5;

@@ -152,6 +152,7 @@ export class WastelandParticlePool {
   private readonly dustMat: THREE.ShaderMaterial;
   public readonly dustPoints: THREE.Points;
   private dustCursor = 0;
+  private dustTintRgb: [number, number, number] = [0.96, 0.91, 0.81];
   private densityScale = 1.0;
   private elapsed = 0;
 
@@ -916,9 +917,9 @@ export class WastelandParticlePool {
       slot.heatInit = Math.hypot(vx, vz) > 15 ? 0.28 : 0.0;
       slot.heatDecay = 4.2;
       const bright = 0.84 + Math.random() * 0.14;
-      this.dustColors[idx * 3] = bright * 0.96;
-      this.dustColors[idx * 3 + 1] = bright * 0.91;
-      this.dustColors[idx * 3 + 2] = bright * 0.81;
+      this.dustColors[idx * 3] = bright * this.dustTintRgb[0];
+      this.dustColors[idx * 3 + 1] = bright * this.dustTintRgb[1];
+      this.dustColors[idx * 3 + 2] = bright * this.dustTintRgb[2];
     } else if (kind === 'ejecta') {
       slot.baseSize = 4.6 + Math.random() * 2.2;
       slot.grow = 13.8;
@@ -930,9 +931,9 @@ export class WastelandParticlePool {
       slot.heatInit = 0.0;
       slot.heatDecay = 4.0;
       const bright = 0.8 + Math.random() * 0.16;
-      this.dustColors[idx * 3] = bright * 0.95;
-      this.dustColors[idx * 3 + 1] = bright * 0.88;
-      this.dustColors[idx * 3 + 2] = bright * 0.78;
+      this.dustColors[idx * 3] = bright * this.dustTintRgb[0] * 0.98;
+      this.dustColors[idx * 3 + 1] = bright * this.dustTintRgb[1] * 0.96;
+      this.dustColors[idx * 3 + 2] = bright * this.dustTintRgb[2] * 0.94;
     } else {
       slot.baseSize = 3.15 + Math.random() * 1.4;
       slot.grow = 9.4;
@@ -944,9 +945,9 @@ export class WastelandParticlePool {
       slot.heatInit = 0.0;
       slot.heatDecay = 4.0;
       const bright = 0.86 + Math.random() * 0.14;
-      this.dustColors[idx * 3] = bright * 0.96;
-      this.dustColors[idx * 3 + 1] = bright * 0.91;
-      this.dustColors[idx * 3 + 2] = bright * 0.81;
+      this.dustColors[idx * 3] = bright * this.dustTintRgb[0];
+      this.dustColors[idx * 3 + 1] = bright * this.dustTintRgb[1];
+      this.dustColors[idx * 3 + 2] = bright * this.dustTintRgb[2];
     }
     this.dustSizes[idx] = slot.baseSize;
     this.dustAlphas[idx] = 0.0;
@@ -1425,6 +1426,27 @@ export class WastelandParticlePool {
   public setPlayerSightline(carX: number, carY: number, carZ: number, camPos: THREE.Vector3): void {
     (this.dustMat.uniforms.uCarPos.value as THREE.Vector3).set(carX, carY + 0.95, carZ);
     (this.dustMat.uniforms.uCamPos.value as THREE.Vector3).copy(camPos);
+  }
+
+  public setTheme(opts: { dustLitHex: number; dustShadowHex: number; sunDir?: THREE.Vector3 }): void {
+    const lit = new THREE.Color(opts.dustLitHex);
+    this.dustTintRgb = [
+      Math.max(0.25, Math.min(1.15, lit.r * 1.12)),
+      Math.max(0.22, Math.min(1.15, lit.g * 1.06)),
+      Math.max(0.18, Math.min(1.15, lit.b * 1.02)),
+    ];
+    for (let i = 0; i < this.outerWaveMeshes.length; i++) {
+      const mat = this.outerWaveMeshes[i].material as THREE.ShaderMaterial;
+      (mat.uniforms.uLitColor.value as THREE.Color).setHex(opts.dustLitHex);
+      (mat.uniforms.uShadowColor.value as THREE.Color).setHex(opts.dustShadowHex);
+      if (opts.sunDir) {
+        (mat.uniforms.uSunDir.value as THREE.Vector3).copy(opts.sunDir).normalize();
+      }
+    }
+    if (opts.sunDir) {
+      (this.dustMat.uniforms.uSunDir.value as THREE.Vector3).copy(opts.sunDir).normalize();
+      (this.ambientMat.uniforms.uSunDir.value as THREE.Vector3).copy(opts.sunDir).normalize();
+    }
   }
 
   public setDensityScale(scale: number): void {

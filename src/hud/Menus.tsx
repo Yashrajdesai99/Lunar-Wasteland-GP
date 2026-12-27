@@ -203,75 +203,73 @@ function IconAlertTriangle({ className = 'w-3.5 h-3.5' }: { className?: string }
 function TitleLogoSvg() {
   return (
     <svg
-      viewBox="0 0 560 184"
-      className="w-[min(86vw,480px)] sm:w-[min(78vw,460px)] md:w-[510px] h-auto overflow-visible"
+      viewBox="0 0 560 186"
+      className="w-[min(90vw,490px)] sm:w-[min(80vw,480px)] md:w-[530px] h-auto overflow-visible"
       role="img"
-      aria-label="LUNAR WASTELAND GP"
+      aria-label="APEX ZERO GP"
     >
       <defs>
-        {/* Precision stencil mask cuts slicing through display letterforms */}
-        <mask id="lw-stencil-cut">
-          <rect x="0" y="0" width="560" height="184" fill="#FFFFFF" />
-          <rect x="52" y="42" width="11" height="4" fill="#000000" />
-          <rect x="214" y="108" width="12" height="4" fill="#000000" />
-          <rect x="442" y="114" width="12" height="4" fill="#000000" />
+        <mask id="az-stencil-cut">
+          <rect x="0" y="0" width="560" height="186" fill="#FFFFFF" />
+          <rect x="64" y="42" width="12" height="4" fill="#000000" />
+          <rect x="268" y="109" width="14" height="4" fill="#000000" />
+          <rect x="444" y="114" width="12" height="4" fill="#000000" />
         </mask>
       </defs>
 
-      {/* Top stepped architectural rust rule + Apollo reticle ticks */}
-      <polygon points="0,6 446,6 458,14 0,14" fill="#C75B21" />
-      <rect x="466" y="6" width="38" height="8" fill="#F2C200" />
-      <rect x="512" y="6" width="8" height="8" fill="#EFE6D4" fillOpacity="0.65" />
-      {/* Subtle Apollo top-right crosshair tick */}
-      <path d="M542,4 V16 M536,10 H548" stroke="#EFE6D4" strokeOpacity="0.5" strokeWidth="1.2" />
+      {/* OFFSET-UI top 1px optical rule + Signal Crimson & Cobalt telemetry LEDs */}
+      <polygon points="0,6 420,6 432,14 0,14" fill="#C75B21" />
+      <rect x="440" y="6" width="38" height="8" fill="#F2C200" />
+      <rect x="486" y="6" width="12" height="8" fill="#0038FF" />
+      <rect x="506" y="6" width="8" height="8" fill="#FF3B30" />
+      <path d="M542,3 V17 M535,10 H549" stroke="#F2F2F2" strokeOpacity="0.55" strokeWidth="1.2" />
 
-      {/* Main stacked stencil display lockup */}
-      <g mask="url(#lw-stencil-cut)">
+      {/* Main stacked stencil wordmark */}
+      <g mask="url(#az-stencil-cut)">
         <text
           x="-2"
           y="78"
           fill="#EFE6D4"
           fontFamily="'Big Shoulders Display', 'Barlow Condensed', sans-serif"
           fontWeight="900"
-          fontSize="78"
-          letterSpacing="3"
+          fontSize="82"
+          letterSpacing="5"
         >
-          LUNAR
+          APEX
         </text>
         <text
           x="-2"
           y="148"
           fontFamily="'Big Shoulders Display', 'Barlow Condensed', sans-serif"
           fontWeight="900"
-          fontSize="78"
-          letterSpacing="2"
+          fontSize="80"
+          letterSpacing="4"
         >
-          <tspan fill="#EFE6D4">WASTELAND </tspan>
+          <tspan fill="#EFE6D4">ZERO </tspan>
           <tspan fill="#C75B21">GP</tspan>
           <tspan fill="#F2C200">.</tspan>
         </text>
       </g>
 
-      {/* Side hairline register tick marking line spacing */}
-      <path d="M-12,26 H-5 M-12,148 H-5" stroke="#EFE6D4" strokeOpacity="0.32" strokeWidth="1.2" />
+      {/* Optical hairline side register tick */}
+      <path d="M-12,26 H-5 M-12,148 H-5" stroke="#F2F2F2" strokeOpacity="0.34" strokeWidth="1.2" />
 
-      {/* Crisp datum baseline bar + technical circuit spec */}
-      <polygon points="0,164 166,164 172,169 0,169" fill="#F2C200" />
-      <rect x="180" y="165.5" width="32" height="1.5" fill="#C75B21" />
+      {/* Bracketed OFFSET-UI telemetry spec baseline */}
+      <polygon points="0,164 134,164 140,169 0,169" fill="#F2C200" />
+      <rect x="148" y="165.5" width="24" height="1.5" fill="#0038FF" />
       <text
-        x="222"
+        x="182"
         y="171"
         fill="#EFE6D4"
-        fillOpacity="0.88"
+        fillOpacity="0.9"
         fontFamily="'JetBrains Mono', ui-monospace, monospace"
-        fontSize="11.5"
+        fontSize="11"
         fontWeight="700"
-        letterSpacing="2.4"
+        letterSpacing="2.0"
       >
-        CRATER GP · 3 WORLDS · 5 CIRCUITS
+        [ ORBITAL GP · 4 WORLDS · 6 CIRCUITS ]
       </text>
 
-      {/* Corner Apollo fiducial */}
       <path d="M542,160 V174 M535,167 H549" stroke="#C75B21" strokeOpacity="0.72" strokeWidth="1.2" />
     </svg>
   );
@@ -324,11 +322,11 @@ export function TitleOverlay({
         <TitleLogoSvg />
 
         <p className="mt-5 text-lg sm:text-[1.32rem] text-[#EFE6D4]/90 max-w-[40ch] leading-snug font-medium tracking-[0.01em] hud-text-shadow">
-          Scrap V8 muscle cars. Five hostile rigs. Race across the Moon, red Martian canyons, and frozen Europa.
+          Scrap V8 muscle cars. Five hostile rigs. Race across the Moon, Martian canyons, frozen Europa, and the sun-scorched MDX gorge.
         </p>
 
-        {/* Quick 5-Circuit Selector Strip */}
-        <div className="pointer-events-auto mt-6 grid grid-cols-3 sm:grid-cols-5 gap-1.5 max-w-[540px]" role="group" aria-label="Select track map">
+        {/* Quick 6-Circuit Selector Strip */}
+        <div className="pointer-events-auto mt-6 grid grid-cols-3 sm:grid-cols-6 gap-1.5 max-w-[600px]" role="group" aria-label="Select track map">
           {TRACK_MAPS.map((m) => {
             const active = m.id === activeMap.id;
             return (
@@ -580,7 +578,7 @@ export function SelectOverlay({
 
         {railTab === 'circuit' ? (
           <div className="flex flex-col gap-3">
-            {/* 5 World / Circuit Selector Cards (3 Lunar + Mars + Europa) */}
+            {/* 6 World / Circuit Selector Cards (3 Lunar + Mars + Europa + MDX Canyon) */}
             <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Choose circuit map">
               {TRACK_MAPS.map((m) => {
                 const active = m.id === activeMap.id;
@@ -1974,104 +1972,114 @@ export function LoadingScreen({ progress }: LoadingScreenProps) {
   const clampedPct = Math.max(0, Math.min(100, Math.round(progress.pct)));
   const isComplete = progress.done || clampedPct >= 100;
   const litTicks = Math.round((clampedPct / 100) * LOADING_TICKS);
+  const stages = [
+    { id: '01', label: 'OPTICS & PBR TEXTURES', minPct: 26 },
+    { id: '02', label: 'CIRCUIT & BARRIERS', minPct: 50 },
+    { id: '03', label: 'WAR RIGS & VFX', minPct: 72 },
+    { id: '04', label: 'SHADER PREWARM', minPct: 95 },
+  ];
 
   return (
     <div
-      className={`loading-screen-shell fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0D0A08] px-6 select-none overflow-hidden ${
-        progress.done ? 'opacity-0 scale-[1.015] pointer-events-none' : 'opacity-100 scale-100'
+      className={`loading-screen-shell fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#060708] px-4 sm:px-6 select-none overflow-hidden transition-all duration-500 ${
+        progress.done ? 'opacity-0 scale-[1.02] pointer-events-none' : 'opacity-100 scale-100'
       }`}
       aria-hidden={progress.done}
       role="status"
       aria-live="polite"
     >
-      {/* Subtle warm grazing ambient pool */}
+      {/* Subtle OFFSET-UI 1px optical matrix grid background */}
+      <div
+        className="pointer-events-none fixed inset-0 opacity-[0.09]"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, rgba(242,242,242,0.5) 1px, transparent 1px), linear-gradient(to bottom, rgba(242,242,242,0.5) 1px, transparent 1px)',
+          backgroundSize: '48px 48px',
+        }}
+      />
+      {/* Warm rust + cobalt atmospheric edge glow */}
       <div
         className="pointer-events-none fixed inset-0"
         style={{
           background:
-            'radial-gradient(ellipse 65% 55% at 50% 48%, rgba(199,91,33,0.11) 0%, rgba(13,10,8,0) 72%)',
+            'radial-gradient(ellipse 52% 46% at 50% 48%, rgba(199,91,33,0.14) 0%, rgba(0,56,255,0.06) 44%, rgba(6,7,8,0) 76%)',
         }}
       />
 
-      {/* Corner Apollo fiducial crosshairs */}
-      <svg
-        viewBox="0 0 24 24"
-        className="pointer-events-none fixed top-5 left-5 sm:top-7 sm:left-7 w-5 h-5 stroke-[#EFE6D4]/40 fill-none"
-        strokeWidth="1.2"
-        aria-hidden="true"
-      >
-        <path d="M12 2v20M2 12h20" />
-        <path d="M2 6V2h4" stroke="#F2C200" strokeOpacity="0.85" />
-      </svg>
-      <svg
-        viewBox="0 0 24 24"
-        className="pointer-events-none fixed top-5 right-5 sm:top-7 sm:right-7 w-5 h-5 stroke-[#EFE6D4]/40 fill-none"
-        strokeWidth="1.2"
-        aria-hidden="true"
-      >
-        <path d="M12 2v20M2 12h20" />
-        <path d="M18 2h4v4" stroke="#F2C200" strokeOpacity="0.85" />
-      </svg>
-      <svg
-        viewBox="0 0 24 24"
-        className="pointer-events-none fixed bottom-5 left-5 sm:bottom-7 sm:left-7 w-5 h-5 stroke-[#EFE6D4]/40 fill-none"
-        strokeWidth="1.2"
-        aria-hidden="true"
-      >
-        <path d="M12 2v20M2 12h20" />
-        <path d="M2 18v4h4" stroke="#C75B21" strokeOpacity="0.85" />
-      </svg>
-      <svg
-        viewBox="0 0 24 24"
-        className="pointer-events-none fixed bottom-5 right-5 sm:bottom-7 sm:right-7 w-5 h-5 stroke-[#EFE6D4]/40 fill-none"
-        strokeWidth="1.2"
-        aria-hidden="true"
-      >
-        <path d="M12 2v20M2 12h20" />
-        <path d="M18 22h4v-4" stroke="#C75B21" strokeOpacity="0.85" />
-      </svg>
+      {/* OFFSET-UI top & bottom live telemetry bars */}
+      <div className="pointer-events-none fixed top-4 inset-x-4 sm:top-6 sm:inset-x-8 flex items-center justify-between font-mono-hud text-[10px] tracking-[0.18em] text-[#EFE6D4]/55">
+        <span className="flex items-center gap-2">
+          <span className={`w-1.5 h-1.5 rounded-full ${isComplete ? 'bg-[#58B88A]' : 'bg-[#FF3B30] animate-pulse'}`} />
+          [ APEX ZERO // BOOT ]
+        </span>
+        <span className="hidden sm:inline">[ 4 WORLDS · 6 CIRCUITS · WEBGL2 ]</span>
+      </div>
+      <div className="pointer-events-none fixed bottom-4 inset-x-4 sm:bottom-6 sm:inset-x-8 flex items-center justify-between font-mono-hud text-[9.5px] tracking-[0.16em] text-[#EFE6D4]/45">
+        <span>[ SYS: ACES FILMIC ]</span>
+        <span className="tabular-nums">REV 2026.12</span>
+      </div>
 
-      {/* Faint rotating geometric orbital reticle behind centered lockup */}
-      <svg
-        viewBox="0 0 520 520"
-        className="loading-reticle-spin pointer-events-none absolute w-[420px] sm:w-[560px] h-[420px] sm:h-[560px] opacity-[0.16]"
-        aria-hidden="true"
-      >
-        <circle cx="260" cy="260" r="244" fill="none" stroke="#EFE6D4" strokeWidth="1" strokeDasharray="4 10" />
-        <circle cx="260" cy="260" r="206" fill="none" stroke="#C75B21" strokeWidth="1" strokeDasharray="42 24 6 24" />
-        <circle cx="260" cy="260" r="158" fill="none" stroke="#EFE6D4" strokeWidth="0.8" strokeOpacity="0.5" />
-        <path
-          d="M260 6v26M260 488v26M6 260h26M488 260h26M80 80l16 16M424 424l16 16M440 80l-16 16M96 424l-16 16"
-          stroke="#F2C200"
-          strokeWidth="1.2"
-        />
-      </svg>
+      {/* Dual counter-rotating orbital horizon rings + sweeping radar beam */}
+      <div className="pointer-events-none absolute w-[min(88vw,520px)] h-[min(88vw,520px)] flex items-center justify-center">
+        <svg viewBox="0 0 520 520" className="az-spin-slow absolute inset-0 w-full h-full opacity-[0.26]" aria-hidden="true">
+          <circle cx="260" cy="260" r="246" fill="none" stroke="#F2F2F2" strokeWidth="1" strokeDasharray="3 12" />
+          <circle cx="260" cy="260" r="218" fill="none" stroke="#C75B21" strokeWidth="1.2" strokeDasharray="58 26 8 26" />
+          <path d="M260 6v28M260 486v28M6 260h28M486 260h28" stroke="#F2C200" strokeWidth="1.5" />
+        </svg>
+        <svg viewBox="0 0 520 520" className="az-spin-reverse absolute inset-0 w-full h-full opacity-[0.22]" aria-hidden="true">
+          <circle cx="260" cy="260" r="184" fill="none" stroke="#0038FF" strokeWidth="1.4" strokeDasharray="34 44" />
+          <circle cx="260" cy="260" r="154" fill="none" stroke="#EFE6D4" strokeWidth="0.8" strokeOpacity="0.6" />
+        </svg>
+        <svg viewBox="0 0 520 520" className="az-radar-sweep absolute inset-0 w-full h-full opacity-[0.38]" aria-hidden="true">
+          <path d="M260 260 L260 22 A238 238 0 0 1 395 64 Z" fill="url(#az-sweep-grad)" />
+          <defs>
+            <linearGradient id="az-sweep-grad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#F2C200" stopOpacity="0.34" />
+              <stop offset="100%" stopColor="#F2C200" stopOpacity="0" />
+            </linearGradient>
+          </defs>
+        </svg>
+      </div>
 
-      {/* Centered Stencil Wordmark + Segmented Telemetry Progress */}
-      <div className="relative z-10 flex flex-col items-center w-full max-w-[500px]">
+      {/* Centered OFFSET-UI optical stage card */}
+      <div className="relative z-10 flex flex-col items-center w-full max-w-[540px] border border-[#F2F2F2]/14 bg-[#0A0E0F]/82 px-5 py-7 sm:px-9 sm:py-9 shadow-[0_24px_60px_rgba(0,0,0,0.85)]">
+        {/* Self-drawing geometric APEX delta emblem */}
+        <svg viewBox="0 0 64 42" className="w-12 h-8 mb-3 overflow-visible" aria-hidden="true">
+          <path
+            className="az-mark-draw"
+            d="M6 38 L28 4 L40 4 L18 38 Z M34 38 L46 18 L58 18 L46 38 Z"
+            fill="none"
+            stroke="#F2C200"
+            strokeWidth="2.4"
+            strokeLinejoin="miter"
+          />
+          <polygon points="10,36 29,6 37,6 18,36" fill="#C75B21" fillOpacity="0.88" />
+        </svg>
+
         <TitleLogoSvg />
 
-        <div className="mt-9 w-full max-w-[440px]">
-          <div className="flex items-center justify-between gap-4 mb-2.5">
-            <div className="flex items-center gap-2.5 min-w-0">
+        {/* Live Telemetry Progress Readout */}
+        <div className="mt-7 w-full">
+          <div className="flex items-center justify-between gap-4 mb-2">
+            <div className="flex items-center gap-2 min-w-0">
               <span
                 className={`w-2 h-2 shrink-0 ${
-                  isComplete ? 'bg-[#F2C200]' : 'bg-[#C75B21] loading-status-pulse'
+                  isComplete ? 'bg-[#58B88A]' : 'bg-[#F2C200] loading-status-pulse'
                 }`}
                 aria-hidden="true"
               />
-              <span className="font-mono-hud text-[11px] tracking-[0.18em] text-[#EFE6D4]/88 truncate uppercase">
-                {isComplete ? 'ONLINE · GRID READY' : progress.stage || 'INITIALIZING'}
+              <span className="font-mono-hud text-[11px] tracking-[0.16em] text-[#EFE6D4]/90 truncate uppercase">
+                {isComplete ? 'GRID ONLINE · LAUNCHING' : progress.stage || 'INITIALIZING'}
               </span>
             </div>
-            <span className="font-mono-hud text-sm font-bold text-[#F2C200] tabular-nums shrink-0">
+            <span className="font-mono-hud text-base font-bold text-[#F2C200] tabular-nums shrink-0">
               {clampedPct}%
             </span>
           </div>
 
-          {/* 20-tick segmented cadmium progress bar */}
+          {/* 20-tick precision bar + smooth scaleX GPU filament */}
           <div
-            className="grid grid-cols-20 gap-1 w-full"
+            className="grid grid-cols-20 gap-[3px] w-full"
             role="progressbar"
             aria-valuenow={clampedPct}
             aria-valuemin={0}
@@ -2084,24 +2092,52 @@ export function LoadingScreen({ progress }: LoadingScreenProps) {
               return (
                 <span
                   key={i}
-                  className={`h-3 border transition-colors duration-150 ${
+                  className={`h-2.5 border transition-colors duration-150 ${
                     leading
-                      ? 'bg-[#EFE6D4] border-[#F2C200]'
+                      ? 'bg-[#FFFFFF] border-[#F2C200]'
                       : filled
                         ? 'bg-[#F2C200] border-[#F2C200]'
-                        : 'bg-[#2A2320]/70 border-[#EFE6D4]/14'
+                        : 'bg-[#141A1C] border-[#F2F2F2]/10'
                   }`}
                 />
               );
             })}
           </div>
 
-          {/* Sub-tick smooth GPU scaleX filament bar */}
-          <div className="mt-1.5 h-[2px] w-full bg-[#2A2320]/80 overflow-hidden" aria-hidden="true">
+          <div className="mt-1.5 h-[2px] w-full bg-[#182024] overflow-hidden" aria-hidden="true">
             <div
-              className="h-full w-full bg-[#C75B21] origin-left transition-transform duration-150 ease-out"
+              className="h-full w-full bg-gradient-to-r from-[#0038FF] via-[#C75B21] to-[#F2C200] origin-left transition-transform duration-150 ease-out"
               style={{ transform: `scaleX(${clampedPct / 100})` }}
             />
+          </div>
+
+          {/* 4-stage OFFSET-UI optical checklist */}
+          <div className="mt-4 grid grid-cols-2 gap-1.5 pt-3 border-t border-[#F2F2F2]/10">
+            {stages.map((st, idx) => {
+              const done = clampedPct >= st.minPct || isComplete;
+              const active = !done && (idx === 0 || clampedPct >= stages[idx - 1].minPct);
+              return (
+                <div
+                  key={st.id}
+                  className={`flex items-center gap-2 font-mono-hud text-[9.5px] tracking-[0.12em] px-2 py-1 border ${
+                    done
+                      ? 'border-[#58B88A]/40 bg-[#58B88A]/10 text-[#EFE6D4]'
+                      : active
+                        ? 'border-[#F2C200]/55 bg-[#F2C200]/10 text-[#F2C200]'
+                        : 'border-[#F2F2F2]/10 bg-transparent text-[#EFE6D4]/42'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 shrink-0 ${
+                      done ? 'bg-[#58B88A]' : active ? 'bg-[#F2C200] animate-pulse' : 'bg-[#F2F2F2]/25'
+                    }`}
+                  />
+                  <span className="truncate">
+                    [{st.id}] {st.label}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>

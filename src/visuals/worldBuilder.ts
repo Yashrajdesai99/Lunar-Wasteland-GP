@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
 import { quantizeGeometryAttributes } from './meshQuantize';
+import { buildMdxWorld } from './mdxWorldBuilder';
 import { TerrainOcclusionCuller } from './occlusionCuller';
 import type { ProceduralTexturePack } from './textures';
 
@@ -81,6 +82,9 @@ export function buildLunarWorld(
   textures: ProceduralTexturePack,
   isSoftwareGl: boolean
 ): WorldHandles {
+  if (circuit.config.environment === 'mdx') {
+    return buildMdxWorld(scene, circuit, textures, isSoftwareGl);
+  }
   const disposables: Array<{ dispose: () => void }> = [];
   const worldRoot = new THREE.Group();
   worldRoot.name = `lunar_world_${circuit.mapId}`;
@@ -1864,7 +1868,7 @@ export function buildLunarWorld(
   const terrainCx = circuit.terrainCenterX;
   const terrainCz = circuit.terrainCenterZ;
   const terrainSize = Math.max(3840, Math.ceil((mapSpan + 2600) / 320) * 320);
-  const terrainSegs = isSoftwareGl ? 124 : 188;
+  const terrainSegs = isSoftwareGl ? 96 : 168;
   const terrainGeo = trackGeom(new THREE.PlaneGeometry(terrainSize, terrainSize, terrainSegs, terrainSegs));
   terrainGeo.rotateX(-Math.PI / 2);
   const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
@@ -1883,11 +1887,14 @@ export function buildLunarWorld(
     const z = posAttr.getZ(i) + terrainCz;
     const b = circuit.sampleTerrainBiome(x, z);
     let h = b.height;
-    // Hard safety depress across roadbed + shoulder apron so zero terrain triangles ever bury cars or road ribbon!
-    if (b.roadDist <= b.trackEdge + 22) {
+    // Hard safety depress across roadbed + wide shoulder apron anchored to TRUE ROAD ELEVATION (no fake berm rise!)
+    if (b.roadDist <= b.trackEdge + 44) {
       const qSafe = circuit.querySurface(x, z);
-      const apronT = Math.max(0, Math.min(1, (b.roadDist - (b.trackEdge + 4)) / 18));
-      const maxBedY = (qSafe.groundY - 0.85) * (1 - apronT) + h * apronT;
+      const roadY =
+        circuit.samples[qSafe.sampleIndex].position.y +
+        Math.sin(qSafe.bankAngle) * Math.max(-qSafe.halfWidth, Math.min(qSafe.halfWidth, qSafe.lateralOffset));
+      const apronT = Math.max(0, Math.min(1, (b.roadDist - (b.trackEdge + 18)) / 26));
+      const maxBedY = (roadY - 1.35) * (1 - apronT) + h * apronT;
       h = Math.min(h, maxBedY);
     }
 
@@ -2074,7 +2081,7 @@ export function buildLunarWorld(
       vertexColors: true,
       map: isSoftwareGl && fastTerrainMap ? fastTerrainMap : textures.regolithMap,
       normalMap: textures.regolithNormal,
-      normalScale: new THREE.Vector2(isSoftwareGl ? 0.58 : 1.05, isSoftwareGl ? 0.58 : 1.05),
+      normalScale: new THREE.Vector2(isSoftwareGl ? 0.30 : 0.72, isSoftwareGl ? 0.30 : 0.72),
       roughnessMap: textures.regolithRoughness,
       roughness: isEuropa ? 0.46 : 0.96,
       metalness: circuit.config.terrainMetalness ?? 0.03,
@@ -2289,8 +2296,8 @@ export function buildLunarWorld(
   worldRoot.add(terrainMesh);
 
   // ── 4b. Distant 360° Lunar Mountain Range Ring (Colossal Hadley-Apennine / Olympus / Europa massifs framing horizon!) ──
-  const mtnRadSegs = isSoftwareGl ? 128 : 256;
-  const mtnRingSegs = isSoftwareGl ? 14 : 26;
+  const mtnRadSegs = isSoftwareGl ? 96 : 224;
+  const mtnRingSegs = isSoftwareGl ? 10 : 24;
   const mtnInnerR = Math.max(1560, mapSpan * 1.15);
   const mtnOuterR = mtnInnerR + 1280;
   const mtnCx = terrainCx;
@@ -4180,7 +4187,7 @@ export function buildLunarWorld(
   const drumInst = trackInst(new THREE.InstancedMesh(drumGeo, rustOrangeMat, Math.floor(n / 8)));
 
   // Pre-size batched barrier InstancedMeshes
-  const jerseyGeo = trackGeom(new THREE.BoxGeometry(6.8, 1.48, 0.92));
+  const jerseyGeo = trackGeom(new THREE.BoxGeometry(6.8, 1.68, 0.96));
   const railGeo = trackGeom(new THREE.BoxGeometry(4.4, 0.46, 0.24));
   const railPostGeo = trackGeom(new THREE.BoxGeometry(0.22, 1.45, 0.22));
   const tireGeo = trackGeom(
@@ -4264,7 +4271,7 @@ export function buildLunarWorld(
       for (const side of [-1, 1]) {
         const dist = smp.halfWidth + 2.85;
         const px = smp.position.x + smp.right.x * side * dist;
-        const py = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + 0.62;
+        const py = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + 0.72;
         const pz = smp.position.z + smp.right.z * side * dist;
         dummy.position.set(px, py, pz);
         dummy.rotation.set(0, roadPerpYaw, 0);

@@ -35,7 +35,10 @@ export function detectGpuInfo(): {
     const gpuName = String(gl.getParameter(param) || 'Unknown');
     gl.getExtension('WEBGL_lose_context')?.loseContext();
     const isSoftwareGl = isSoftwareRendererName(gpuName);
-    const isIntegratedGpu = isSoftwareGl || isIntegratedRendererName(gpuName);
+    // Brave Shields can mask UNMASKED_RENDERER_WEBGL as "Unknown" or empty:
+    // default safely to lean hardware (integrated) instead of triggering software-GL stalls!
+    const isUnknown = !gpuName || gpuName === 'Unknown';
+    const isIntegratedGpu = isSoftwareGl || isUnknown || isIntegratedRendererName(gpuName);
     return { gpuName, isSoftwareGl, isIntegratedGpu };
   } catch {
     return { gpuName: 'Unknown', isSoftwareGl: true, isIntegratedGpu: true };
@@ -110,18 +113,18 @@ export async function createAdaptiveRenderer(
         const poll = () => {
           const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.ALREADY_SIGNALED;
           if (status === gl.UNSIGNALED) {
-            window.setTimeout(poll, 6);
+            window.setTimeout(poll, 2);
           } else {
             if (sync) gl.deleteSync(sync);
-            window.setTimeout(cb, 75);
+            window.setTimeout(cb, 4);
           }
         };
-        return window.setTimeout(poll, 6);
+        return window.setTimeout(poll, 2);
       }
     } catch {
       // Fallback pause if fenceSync unavailable
     }
-    return window.setTimeout(cb, 75);
+    return window.setTimeout(cb, 4);
   };
 
   return {

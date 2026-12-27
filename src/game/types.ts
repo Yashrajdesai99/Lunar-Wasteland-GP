@@ -37,9 +37,10 @@ export type MapId =
   | 'mare_canyon'
   | 'tycho_ridge'
   | 'mars_dustbowl'
-  | 'europa_ice';
+  | 'europa_ice'
+  | 'mdx';
 
-export type WorldEnvironment = 'lunar' | 'mars' | 'europa';
+export type WorldEnvironment = 'lunar' | 'mars' | 'europa' | 'mdx';
 
 export interface TrackMapMeta {
   id: MapId;
@@ -162,6 +163,26 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     sunColorHex: '#EAF6FF',
     earthRimHex: '#F2B26B',
     badgeText: 'ICE WORLD',
+  },
+  {
+    id: 'mdx',
+    environment: 'mdx',
+    planetLabel: 'CANYON',
+    name: 'MDX',
+    shortName: 'MDX',
+    subtitle: 'Sun-scorched layered canyon, mirror stream crossing, cracked boulders & red flags.',
+    biomeLabel: 'DESERT CANYON',
+    lengthLabel: '2.9 KM',
+    difficultyTag: 'EXTREME',
+    difficultyRank: 3,
+    laps: 3,
+    bankDeg: 18,
+    elevationM: 16,
+    accentHex: '#C84B24',
+    secondaryHex: '#E03A1E',
+    sunColorHex: '#FFE0B5',
+    earthRimHex: '#DF9B62',
+    badgeText: 'WASTELAND',
   },
 ] as const;
 

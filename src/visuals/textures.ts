@@ -540,19 +540,19 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
       const cavity = Math.max(-0.26, Math.min(0.22, -laplacian * 3.4));
       const slope = Math.hypot(r - l, b - t);
 
-      // Highland bone dust (#CFC5B2) contrasting against dark charcoal basalt breccia (#3C3836)
-      const basaltMask = smoothstep(0.54, 0.86, bn);
-      const baseR = lerp(196, 78, basaltMask);
-      const baseG = lerp(187, 74, basaltMask);
-      const baseB = lerp(169, 72, basaltMask);
+      // Harmonized Apollo 17 dusty highland regolith vs weathered slate basalt (eliminates polka-dot contrast!)
+      const basaltMask = smoothstep(0.46, 0.88, bn);
+      const baseR = lerp(168, 114, basaltMask);
+      const baseG = lerp(160, 108, basaltMask);
+      const baseB = lerp(146, 102, basaltMask);
 
-      // Ejecta ray brightening toward Apollo bone ivory (#EFE6D4) without blowing out bloom
-      const ejectaMix = clamp01(ej * 0.62);
-      const mixR = lerp(baseR, 224, ejectaMix);
-      const mixG = lerp(baseG, 215, ejectaMix);
-      const mixB = lerp(baseB, 198, ejectaMix);
+      // Soft dusty ejecta brightening without harsh blinding snow blotches
+      const ejectaMix = clamp01(ej * 0.30);
+      const mixR = lerp(baseR, 198, ejectaMix);
+      const mixG = lerp(baseG, 190, ejectaMix);
+      const mixB = lerp(baseB, 174, ejectaMix);
 
-      const shade = Math.max(0.56, Math.min(1.18, 0.83 + h * 0.3 + cavity));
+      const shade = Math.max(0.78, Math.min(1.08, 0.89 + h * 0.16 + cavity * 0.45));
       aData[pi] = clampByte(mixR * shade);
       aData[pi + 1] = clampByte(mixG * shade);
       aData[pi + 2] = clampByte(mixB * shade);
@@ -582,8 +582,8 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
   rrctx.putImageData(roughImg, 0, 0);
   rbctx.putImageData(bumpImg, 0, 0);
 
-  // Stronger grazing-sunlight normal relief across sharp crater rims, rilles, & breccia chips
-  const regNormCanvas = bakeSobelNormalFromHeight(regHeight, REG_SIZE, 9.6, true, true);
+  // Balanced grazing-sunlight normal relief (silky crater rims instead of harsh black/white noise!)
+  const regNormCanvas = bakeSobelNormalFromHeight(regHeight, REG_SIZE, 3.4, true, true);
 
   const regolithMap = createConfiguredTexture(
     regCanvas,
@@ -768,19 +768,26 @@ export function createProceduralTextures(maxAnisotropy = 4): ProceduralTexturePa
         h += paint * 0.03;
       }
 
-      // Subtle weathered edge hazard dashes in Cadmium (#F2C200) inside alpha margin
-      const nearLeftEdge = Math.abs(u - 0.172) < 0.014;
-      const nearRightEdge = Math.abs(u - 0.828) < 0.014;
-      if (inEdgeDashY && (nearLeftEdge || nearRightEdge)) {
-        const distE = nearLeftEdge ? Math.abs(u - 0.172) : Math.abs(u - 0.828);
-        const dustCover = smoothstep(0.32, 0.8, n8 * 0.45 + n16 * 0.35 + n64 * 0.2);
-        const stripe = 1 - smoothstep(0.01, 0.014, distE);
-        const paint = stripe * (1 - dustCover * 0.58) * 0.84;
-        // High-chroma warm cadmium so worldBuilder's 0xa39784 tint reads clearly at 230 km/h
-        r = lerp(r, 252, paint);
-        g = lerp(g, 202, paint);
-        b = lerp(b, 14, paint);
-        h += paint * 0.035;
+      // Crisp high-visibility motorsport apex rumble curbing & weathered Cadmium edge guide!
+      const nearLeftEdge = Math.abs(u - 0.165) < 0.022;
+      const nearRightEdge = Math.abs(u - 0.835) < 0.022;
+      if (nearLeftEdge || nearRightEdge) {
+        const distE = nearLeftEdge ? Math.abs(u - 0.165) : Math.abs(u - 0.835);
+        const dustCover = smoothstep(0.45, 0.90, n8 * 0.45 + n16 * 0.35 + n64 * 0.2);
+        const stripe = 1 - smoothstep(0.017, 0.022, distE);
+        const paint = stripe * (1 - dustCover * 0.42) * 0.92;
+        if (inEdgeDashY) {
+          // Vivid weathered Cadmium/Amber motorsport edge strip
+          r = lerp(r, 250, paint);
+          g = lerp(g, 196, paint);
+          b = lerp(b, 20, paint);
+        } else {
+          // Alternating Bone/Rust curb segment for blistering sense of speed
+          r = lerp(r, 188, paint * 0.65);
+          g = lerp(g, 82, paint * 0.65);
+          b = lerp(b, 38, paint * 0.65);
+        }
+        h += paint * 0.045;
       }
 
       // Fine hairline surface cracks in compacted tarmac

@@ -185,9 +185,9 @@ describe('PlayerVehiclePhysics & BotController anti-stuck hardening', () => {
     const firstYawDelta = Math.abs(physics.state.yaw - yaw);
     assert.ok(firstYawDelta > 0 && firstYawDelta < 0.02, `Expected smooth initial turn-in, got ${firstYawDelta}`);
 
-    // Hold handbrake drift to charge drift meter
+    // Hold handbrake drift to charge drift meter (before hitting outer straightaway barrier)
     const boostBefore = physics.state.boost;
-    for (let i = 0; i < 45; i++) {
+    for (let i = 0; i < 38; i++) {
       physics.step(1 / 60, { ...FULL_THROTTLE, steer: 1, drift: true }, true);
     }
     assert.ok(physics.state.drifting, 'Expected car to be drifting');

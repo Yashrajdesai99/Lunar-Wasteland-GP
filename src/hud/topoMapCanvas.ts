@@ -14,6 +14,17 @@ interface WorldTopoTheme {
 
 function getTopoTheme(circuit: CraterCircuit): WorldTopoTheme {
   const env = circuit.config.environment;
+  if (env === 'mdx') {
+    return {
+      low: [42, 18, 10],
+      mid: [118, 48, 22],
+      high: [192, 98, 46],
+      peak: [232, 168, 108],
+      contour: [240, 192, 136],
+      majorContour: [255, 232, 196],
+      bgAlpha: 0.94,
+    };
+  }
   if (env === 'mars') {
     return {
       low: [28, 12, 8],
@@ -249,7 +260,11 @@ export function getCircuitLandmarkPins(circuit: CraterCircuit): Array<{
     x: number;
     z: number;
     kind: 'dome' | 'tower' | 'crane' | 'lander' | 'reactor' | 'arch' | 'shed';
-  }> = [
+  }> = circuit.config.environment === 'mdx'
+    ? circuit.config.streamCrossing
+      ? [{ key: 'mdx_stream', x: circuit.config.streamCrossing.x, z: circuit.config.streamCrossing.z, kind: 'arch' }]
+      : []
+    : [
     { key: 'tw0', x: -78, z: -112, kind: 'tower' },
     { key: 'tw1', x: 86, z: -158, kind: 'tower' },
     { key: 'cr0', x: -64, z: -44, kind: 'crane' },
@@ -271,6 +286,9 @@ export function getCircuitLandmarkPins(circuit: CraterCircuit): Array<{
     { key: 'ar5', x: 960, z: -340, kind: 'arch' },
     { key: 'ar6', x: 110, z: 980, kind: 'arch' },
   ];
+  if (circuit.config.environment === 'mdx') {
+    return pins;
+  }
   for (const [frac, side] of [
     [0.24, 1],
     [0.37, 1],
