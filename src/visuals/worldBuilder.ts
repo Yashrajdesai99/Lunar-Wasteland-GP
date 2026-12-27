@@ -2165,22 +2165,31 @@ export function buildLunarWorld(
           vec2 pXZDetail = vWorldPosTri.xz * 0.135 + vec2(warp * 0.14, -warp * 0.11);
           float sCliff = 0.068;
 
-          vec3 colX = mix(
-            texture2D(map, vWorldPosTri.zy * sCliff).rgb,
-            texture2D(map, triRot(vWorldPosTri.zy * 0.14)).rgb,
-            0.45
-          );
-          vec3 colY = mix(
-            texture2D(map, pXZMacro).rgb,
-            texture2D(map, pXZDetail).rgb,
-            0.48
-          );
-          vec3 colZ = mix(
-            texture2D(map, vWorldPosTri.xy * sCliff).rgb,
-            texture2D(map, triRot(vWorldPosTri.xy * 0.14)).rgb,
-            0.45
-          );
-          vec3 triAlbedo = colX * twMap.x + colY * twMap.y + colZ * twMap.z;
+          vec3 triAlbedo = vec3(0.0);
+          if (twMap.x > 0.004) {
+            vec3 colX = mix(
+              texture2D(map, vWorldPosTri.zy * sCliff).rgb,
+              texture2D(map, triRot(vWorldPosTri.zy * 0.14)).rgb,
+              0.45
+            );
+            triAlbedo += colX * twMap.x;
+          }
+          if (twMap.y > 0.004) {
+            vec3 colY = mix(
+              texture2D(map, pXZMacro).rgb,
+              texture2D(map, pXZDetail).rgb,
+              0.48
+            );
+            triAlbedo += colY * twMap.y;
+          }
+          if (twMap.z > 0.004) {
+            vec3 colZ = mix(
+              texture2D(map, vWorldPosTri.xy * sCliff).rgb,
+              texture2D(map, triRot(vWorldPosTri.xy * 0.14)).rgb,
+              0.45
+            );
+            triAlbedo += colZ * twMap.z;
+          }
 
           float mnFine = triNoise(vWorldPosTri.xz * 1.15) * 0.52 + triNoise(vWorldPosTri.xz * 3.8) * 0.48;
           float mnMacro = triNoise(vWorldPosTri.xz * 0.044 + vec2(13.7, 7.3));
@@ -2247,10 +2256,10 @@ export function buildLunarWorld(
         `float roughnessFactor = roughness;
         #ifdef USE_ROUGHNESSMAP
           vec3 twR = triWeights(vWorldNormTri);
-          float rX = texture2D(roughnessMap, vWorldPosTri.zy * 0.085).g;
-          float rY = texture2D(roughnessMap, triRot(vWorldPosTri.xz * 0.085)).g;
-          float rZ = texture2D(roughnessMap, vWorldPosTri.xy * 0.085).g;
-          float triRough = rX * twR.x + rY * twR.y + rZ * twR.z;
+          float triRough = 0.0;
+          if (twR.x > 0.004) triRough += texture2D(roughnessMap, vWorldPosTri.zy * 0.085).g * twR.x;
+          if (twR.y > 0.004) triRough += texture2D(roughnessMap, triRot(vWorldPosTri.xz * 0.085)).g * twR.y;
+          if (twR.z > 0.004) triRough += texture2D(roughnessMap, vWorldPosTri.xy * 0.085).g * twR.z;
           // Dark basalt mare floors catch slightly sharper pyroclastic sheen (~0.72); bone dust stays dead matte (~0.98)
           float rBasalt = clamp(vTerrainData.x, 0.0, 1.0);
           float rEjecta = clamp(vTerrainData.y, 0.0, 1.0);
@@ -2265,18 +2274,24 @@ export function buildLunarWorld(
           vec3 twN = triWeights(vWorldNormTri);
           float nScale = 0.092;
           float cliffBoost = 1.0 + smoothstep(0.16, 0.48, 1.0 - clamp(vWorldNormTri.y, 0.0, 1.0)) * 0.42;
-          vec3 tNormX = texture2D(normalMap, vWorldPosTri.zy * nScale).xyz * 2.0 - 1.0;
-          vec3 tNormY = texture2D(normalMap, triRot(vWorldPosTri.xz * nScale)).xyz * 2.0 - 1.0;
-          vec3 tNormZ = texture2D(normalMap, vWorldPosTri.xy * nScale).xyz * 2.0 - 1.0;
-          tNormX.xy *= normalScale * cliffBoost;
-          tNormY.xy *= normalScale;
-          tNormZ.xy *= normalScale * cliffBoost;
-
           vec3 wN = normalize(vWorldNormTri);
-          vec3 nX = vec3(0.0, tNormX.y, tNormX.x);
-          vec3 nY = vec3(tNormY.x, 0.0, tNormY.y);
-          vec3 nZ = vec3(tNormZ.x, tNormZ.y, 0.0);
-          vec3 triWorldN = normalize(wN + nX * twN.x + nY * twN.y + nZ * twN.z);
+          vec3 triWorldN = wN;
+          if (twN.x > 0.004) {
+            vec3 tNormX = texture2D(normalMap, vWorldPosTri.zy * nScale).xyz * 2.0 - 1.0;
+            tNormX.xy *= normalScale * cliffBoost;
+            triWorldN += vec3(0.0, tNormX.y, tNormX.x) * twN.x;
+          }
+          if (twN.y > 0.004) {
+            vec3 tNormY = texture2D(normalMap, triRot(vWorldPosTri.xz * nScale)).xyz * 2.0 - 1.0;
+            tNormY.xy *= normalScale;
+            triWorldN += vec3(tNormY.x, 0.0, tNormY.y) * twN.y;
+          }
+          if (twN.z > 0.004) {
+            vec3 tNormZ = texture2D(normalMap, vWorldPosTri.xy * nScale).xyz * 2.0 - 1.0;
+            tNormZ.xy *= normalScale * cliffBoost;
+            triWorldN += vec3(tNormZ.x, tNormZ.y, 0.0) * twN.z;
+          }
+          triWorldN = normalize(triWorldN);
           normal = normalize(mat3(viewMatrix) * triWorldN);
         #endif`
       )
