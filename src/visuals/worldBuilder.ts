@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
+import { wrapAnglePi } from '../game/types';
 import { quantizeGeometryAttributes } from './meshQuantize';
 import { buildMdxWorld } from './mdxWorldBuilder';
 import { TerrainOcclusionCuller } from './occlusionCuller';
@@ -2326,9 +2327,7 @@ export function buildLunarWorld(
       const terrace = Math.sin(r1 * 5.2 + rf * 4.0) * 0.04;
       const ridgeShape = r1 * r1 * 0.45 + r2 * r2 * 0.27 + r3 * r3 * 0.15 + r4 * r4 * 0.09 + r5 * 0.04 + terrace;
 
-      let dAng = ang - earthAng;
-      while (dAng > Math.PI) dAng -= Math.PI * 2;
-      while (dAng < -Math.PI) dAng += Math.PI * 2;
+      const dAng = wrapAnglePi(ang - earthAng);
       const earthNotch = 1 - Math.exp(-Math.pow(dAng / 0.22, 2)) * 0.68;
       const flankBoost = Math.exp(-Math.pow((Math.abs(dAng) - 0.36) / 0.13, 2)) * 0.58;
 

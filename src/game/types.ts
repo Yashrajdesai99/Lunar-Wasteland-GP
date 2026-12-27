@@ -4,6 +4,14 @@ export interface Vec3 {
   z: number;
 }
 
+const TWO_PI = Math.PI * 2;
+
+/** O(1) modulo wrap to [-PI, PI]; returns 0 for non-finite inputs so angle math can never hang. */
+export function wrapAnglePi(a: number): number {
+  if (!Number.isFinite(a)) return 0;
+  return (((a + Math.PI) % TWO_PI) + TWO_PI) % TWO_PI - Math.PI;
+}
+
 export interface Quat {
   x: number;
   y: number;

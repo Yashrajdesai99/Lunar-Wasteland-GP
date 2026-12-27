@@ -220,4 +220,20 @@ describe('PlayerVehiclePhysics & BotController anti-stuck hardening', () => {
     }
     assert.ok(physics.state.drifting, 'Expected brake + steer at speed to initiate drift');
   });
+
+  it('recovers safely without hanging when yaw or tilt is non-finite', () => {
+    const circuit = new CraterCircuit();
+    const physics = new PlayerVehiclePhysics(circuit);
+    const smp = circuit.getSampleAtS(80);
+    physics.reset({ x: smp.position.x, y: smp.position.y, z: smp.position.z }, 0, smp.s);
+    physics.state.yaw = Infinity;
+    physics.step(1 / 60, FULL_THROTTLE, true);
+    assert.ok(Number.isFinite(physics.state.yaw), 'Expected yaw reset to finite');
+    physics.state.yaw = -Infinity;
+    physics.step(1 / 60, FULL_THROTTLE, true);
+    assert.ok(Number.isFinite(physics.state.yaw), 'Expected -Infinity yaw reset to finite');
+    physics.state.pitch = Number.NaN;
+    physics.step(1 / 60, FULL_THROTTLE, true);
+    assert.ok(Number.isFinite(physics.state.pitch), 'Expected NaN pitch reset to finite');
+  });
 });

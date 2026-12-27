@@ -1,4 +1,4 @@
-import { PHYSICS_CONSTANTS, type InputState, type Vec3 } from '../game/types';
+import { PHYSICS_CONSTANTS, wrapAnglePi, type InputState, type Vec3 } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
 
 export interface PlayerCarState {
@@ -256,14 +256,20 @@ export class PlayerVehiclePhysics {
   public step(rawDt: number, input: InputState, racingActive: boolean, isDrafting = false): void {
     const dt = Math.min(0.05, Math.max(0.001, Number.isFinite(rawDt) ? rawDt : PHYSICS_CONSTANTS.fixedDt));
     const s = this.state;
-    // NaN / runaway safety guard so physics can never corrupt position or vanish
+    // NaN / Infinity safety guard so physics can never corrupt state or hang angle wraps
     if (
       !Number.isFinite(s.pos.x) ||
       !Number.isFinite(s.pos.y) ||
       !Number.isFinite(s.pos.z) ||
       !Number.isFinite(s.vel.x) ||
       !Number.isFinite(s.vel.y) ||
-      !Number.isFinite(s.vel.z)
+      !Number.isFinite(s.vel.z) ||
+      !Number.isFinite(s.yaw) ||
+      !Number.isFinite(s.pitch) ||
+      !Number.isFinite(s.roll) ||
+      !Number.isFinite(s.steerAngle) ||
+      !Number.isFinite(s.suspensionCompression) ||
+      !Number.isFinite(s.suspensionVel)
     ) {
       this.resetToTrack();
       return;
@@ -580,10 +586,8 @@ export class PlayerVehiclePhysics {
             s.vel.z = tz * clampedTan + surface.right.z * outNorm * 0.82;
             // Subtle glance deflection steers nose slightly away from the barrier wall so car never wedges
             const tanYaw = Math.atan2(-tx, -tz);
-            let dyaw = tanYaw - s.yaw;
-            while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-            while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-            s.yaw += dyaw * Math.min(0.24, intoWall * 0.012);
+            const dyaw = wrapAnglePi(tanYaw - s.yaw);
+            s.yaw = wrapAnglePi(s.yaw + dyaw * Math.min(0.24, intoWall * 0.012));
           }
           s.wallScrape = Math.min(1, intoWall / 12);
           if (intoWall > 6) {

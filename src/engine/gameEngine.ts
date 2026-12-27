@@ -32,6 +32,7 @@ import {
   type PlayerVehicleId,
   type QualityTier,
   type RaceResultsSnapshot,
+  wrapAnglePi,
 } from '../game/types';
 import { BotController } from '../opponents/BotController';
 import type { OpponentController } from '../opponents/OpponentController';
@@ -3550,19 +3551,13 @@ export class LunarGameEngine {
     // Velocity-blended apex look-ahead: glides eye smoothly into sweeping corners instead of snapping on steering taps
     const speedBlend = THREE.MathUtils.clamp((ps.speedMs - 8) / 26, 0, 0.55) * chaseWeight;
     const travelYaw = ps.speedMs > 5 ? Math.atan2(-ps.vel.x, -ps.vel.z) : ps.yaw;
-    let deltaTravel = travelYaw - ps.yaw;
-    while (deltaTravel > Math.PI) deltaTravel -= Math.PI * 2;
-    while (deltaTravel < -Math.PI) deltaTravel += Math.PI * 2;
+    const deltaTravel = wrapAnglePi(travelYaw - ps.yaw);
     const aheadSmp = this.circuit.getSampleAtS(ps.s + 38);
     const curveYaw = Math.atan2(-aheadSmp.tangent.x, -aheadSmp.tangent.z);
-    let deltaCurve = curveYaw - ps.yaw;
-    while (deltaCurve > Math.PI) deltaCurve -= Math.PI * 2;
-    while (deltaCurve < -Math.PI) deltaCurve += Math.PI * 2;
+    const deltaCurve = wrapAnglePi(curveYaw - ps.yaw);
     const desiredLookYaw = ps.yaw + deltaTravel * speedBlend * 0.65 + THREE.MathUtils.clamp(deltaCurve, -0.45, 0.45) * 0.28 * speedBlend;
-    let dLookYaw = desiredLookYaw - this.camLookYaw;
-    while (dLookYaw > Math.PI) dLookYaw -= Math.PI * 2;
-    while (dLookYaw < -Math.PI) dLookYaw += Math.PI * 2;
-    this.camLookYaw += dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 20 : 8.5) * dt));
+    const dLookYaw = wrapAnglePi(desiredLookYaw - this.camLookYaw);
+    this.camLookYaw = wrapAnglePi(this.camLookYaw + dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 20 : 8.5) * dt)));
 
     this.camDesiredPos.set(
       ps.pos.x + backX * effDist + rightX * slipShift,

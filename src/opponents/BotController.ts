@@ -1,5 +1,5 @@
 import type { BotProfile, DifficultyConfig, Quat, Vec3 } from '../game/types';
-import { PHYSICS_CONSTANTS } from '../game/types';
+import { PHYSICS_CONSTANTS, wrapAnglePi } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
 import type { OpponentController, OpponentState, OpponentUpdateContext } from './OpponentController';
 
@@ -25,10 +25,7 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function wrapAngle(a: number): number {
-  let r = a;
-  while (r > Math.PI) r -= Math.PI * 2;
-  while (r < -Math.PI) r += Math.PI * 2;
-  return r;
+  return wrapAnglePi(a);
 }
 
 // Deterministic fast pseudo-random for reproducible bot quirks
