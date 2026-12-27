@@ -684,10 +684,14 @@ export function buildMdxWorld(
   };
   cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v1';
 
-  // Helper to check nearest track sample safely (prevents cliffs poking onto neighboring bends!)
+  // Helper using circuit's 2D spatial grid (only values < 14m matter; max halfWidth = 19.5m -> radius 36m is exact)
+  const nearIdxTmp: number[] = [];
   const minDistToOtherTrack = (wx: number, wz: number, ownIdx: number): number => {
+    const candidates = circuit.getSampleIndicesNear(wx, wz, 36, nearIdxTmp);
     let best = Infinity;
-    for (let k = 0; k < n; k += 4) {
+    for (let j = 0; j < candidates.length; j++) {
+      const k = candidates[j];
+      if ((k & 3) !== 0) continue;
       const diff = Math.min((k - ownIdx + n) % n, (ownIdx - k + n) % n);
       if (diff < 18) continue;
       const p = circuit.samples[k];
