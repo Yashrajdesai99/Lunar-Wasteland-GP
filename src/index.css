@@ -11,9 +11,133 @@
   --rust-bright: #dc6d2e;
   --oxide: #9a2e1a;
   --cadmium: #f2c200;
+  /* APEX ZERO GP Motorsport Aerospace Tokens (Zero Pink / Zero Magenta) */
+  --az-ink: #07080a;
+  --az-carbon: #0e1014;
+  --az-gunmetal: #171a20;
+  --az-line: rgba(237, 232, 223, 0.14);
+  --az-line-strong: rgba(237, 232, 223, 0.28);
+  --az-amber: #f2c200;
+  --az-copper: #d96b27;
+  --az-red: #d93829;
+  --az-steel: #a9b2bc;
+  --az-ice: #8ec5eb;
+  --az-ok: #48b87e;
   --font-display: 'Big Shoulders Display', 'Barlow Condensed', sans-serif;
   --font-ui: 'Barlow Condensed', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+/* Precision Motorsport Carbon Panel & Controls (ZERO GPU backdrop-blur!) */
+.az-panel {
+  background: linear-gradient(160deg, rgba(16, 18, 23, 0.94) 0%, rgba(8, 9, 12, 0.97) 100%);
+  border: 1px solid rgba(237, 232, 223, 0.14);
+  box-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.84), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.az-tile {
+  background: linear-gradient(155deg, rgba(18, 20, 26, 0.92) 0%, rgba(9, 10, 13, 0.95) 100%);
+  border: 1px solid rgba(237, 232, 223, 0.14);
+  box-shadow: 0 12px 30px -12px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.az-hero-cta {
+  background: linear-gradient(112deg, #f2c200 0%, #e08d1a 60%, #c75b21 100%);
+  color: #08090c;
+  box-shadow: 0 16px 38px -12px rgba(242, 194, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+.az-hero-cta:hover:not(:disabled) {
+  background: linear-gradient(112deg, #ffd11a 0%, #eb9b28 60%, #d96b27 100%);
+  box-shadow: 0 20px 44px -10px rgba(242, 194, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+.az-skew {
+  transform: skewX(-6deg);
+}
+
+.az-unskew {
+  transform: skewX(6deg);
+}
+
+.az-minimap-ring {
+  background: radial-gradient(circle at 50% 42%, rgba(16, 20, 26, 0.38), rgba(8, 10, 14, 0.62) 76%);
+  border: 1.5px solid rgba(255, 255, 255, 0.52);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 0 18px rgba(255, 255, 255, 0.06);
+}
+
+.fh-strip-muted {
+  background: linear-gradient(90deg, rgba(16, 18, 22, 0.58) 0%, rgba(16, 18, 22, 0.44) 100%);
+  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.45);
+}
+
+.fh-strip-magenta {
+  background: linear-gradient(90deg, #e51370 0%, #f51b7c 100%);
+  box-shadow: 0 6px 18px -6px rgba(245, 27, 124, 0.55);
+}
+
+.fh-tach-halo {
+  background: radial-gradient(circle at 50% 54%, rgba(10, 12, 16, 0.38) 0%, rgba(10, 12, 16, 0.22) 56%, rgba(10, 12, 16, 0) 76%);
+}
+
+.fh-ghost-icon {
+  background: rgba(12, 14, 18, 0.26);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.88);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.fh-ghost-icon:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.62);
+  color: #ffffff;
+}
+
+.fh-text-shadow {
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.72), 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+
+/* Smooth GPU-composited UI entry & tab transitions */
+@keyframes azFadeUp {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.az-fade-up {
+  animation: azFadeUp 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.az-fade-up-1 {
+  animation: azFadeUp 380ms cubic-bezier(0.22, 1, 0.36, 1) 45ms both;
+}
+
+.az-fade-up-2 {
+  animation: azFadeUp 400ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+}
+
+.az-fade-up-3 {
+  animation: azFadeUp 420ms cubic-bezier(0.22, 1, 0.36, 1) 135ms both;
+}
+
+.az-switch-thumb {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms ease;
+}
+
+.az-progress-gpu {
+  transform-origin: left center;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
 
 @layer base {
@@ -31,6 +155,7 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
+    overscroll-behavior: none;
     background: var(--obsidian);
     color: var(--bone);
     font-family: var(--font-ui);
@@ -193,11 +318,13 @@
   position: relative;
   overflow: hidden;
   transition:
-    transform 120ms cubic-bezier(0.16, 1, 0.3, 1),
-    background-color 150ms ease,
-    color 150ms ease,
-    border-color 150ms ease,
-    box-shadow 150ms ease;
+    transform 170ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 180ms ease,
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+  will-change: transform;
 }
 
 .wasteland-btn:hover:not(:disabled) {
@@ -262,6 +389,61 @@
   border-color: #f2c200;
   color: #0d0a08;
   transform: translateY(2px) scale(0.95);
+}
+
+/* Minimal translucent outline mobile landscape controls (zero clutter, zero blur) */
+.mobile-ctrl-ring {
+  border: 1.5px solid rgba(237, 232, 223, 0.56);
+  transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), background-color 110ms ease, border-color 110ms ease;
+  touch-action: none;
+}
+
+.mobile-ctrl-ring:active,
+.mobile-ctrl-ring[data-active="true"] {
+  transform: scale(0.91);
+  border-color: #f2c200;
+  background-color: rgba(242, 194, 0, 0.24);
+  color: #f2c200;
+}
+
+.mobile-pedal {
+  border: 1.5px solid rgba(237, 232, 223, 0.52);
+  background: rgba(8, 9, 12, 0.24);
+  transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), background-color 110ms ease, border-color 110ms ease;
+  touch-action: none;
+}
+
+.mobile-pedal-gas {
+  border-radius: 10px 10px 8px 8px;
+}
+
+.mobile-pedal-brake {
+  border-radius: 8px 8px 6px 6px;
+}
+
+.mobile-pedal:active,
+.mobile-pedal[data-active="true"] {
+  transform: translateY(2px) scale(0.95);
+  border-color: #f2c200;
+  background: rgba(242, 194, 0, 0.24);
+  color: #f2c200;
+}
+
+.mobile-pedal-brake:active,
+.mobile-pedal-brake[data-active="true"] {
+  border-color: #d96b27;
+  background: rgba(217, 107, 39, 0.28);
+  color: #ede8df;
+}
+
+@keyframes azRotatePhone {
+  0%, 20% { transform: rotate(0deg); }
+  50%, 75% { transform: rotate(-90deg); }
+  100% { transform: rotate(0deg); }
+}
+
+.az-rotate-icon {
+  animation: azRotatePhone 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 /* Metallic sheen across paint chips */
@@ -609,8 +791,17 @@
   .orbit-hint-drift,
   .revenge-pulse,
   .podium-first-border,
+  .az-fade-up,
+  .az-fade-up-1,
+  .az-fade-up-2,
+  .az-fade-up-3,
   .loading-reticle-spin,
   .loading-status-pulse {
     animation: none;
+  }
+  .az-switch-thumb,
+  .az-progress-gpu,
+  .az-tile {
+    transition: none;
   }
 }

@@ -2,7 +2,14 @@ import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
 import { wrapAnglePi } from '../game/types';
+import {
+  createHeightGridGroundQuery,
+  createRoadRibbonGroundQuery,
+  createWorldGroundSampler,
+  type GroundSamplerFn,
+} from '../track/meshRaycaster';
 import { quantizeGeometryAttributes } from './meshQuantize';
+import { buildFrontierWorld } from './frontierWorldBuilder';
 import { buildMdxWorld } from './mdxWorldBuilder';
 import { TerrainOcclusionCuller } from './occlusionCuller';
 import type { ProceduralTexturePack } from './textures';
@@ -72,9 +79,13 @@ export interface WorldHandles {
     radius: number,
     out: SolidCollisionResult
   ) => boolean;
+  sampleGround?: GroundSamplerFn;
   update: (time: number, cameraPos?: THREE.Vector3, lodScale?: number, camera?: THREE.Camera) => void;
   isPointOccluded?: (camPos: THREE.Vector3, targetPos: THREE.Vector3, radius: number) => boolean;
   isOccluded?: (camPos: THREE.Vector3, x: number, y: number, z: number, radius: number) => boolean;
+  setCameraFrustum?: (frustum: THREE.Frustum | null) => void;
+  setExploreMode?: (enabled: boolean) => void;
+  setFrameBoost?: (mode: 'off' | 'balanced' | 'turbo' | 'max') => void;
   getStats?: () => {
     culledFrustum: number;
     culledOcclusion: number;
@@ -103,6 +114,14 @@ export async function buildLunarWorld(
   isSoftwareGl: boolean,
   options?: BuildWorldOptions
 ): Promise<WorldHandles> {
+  if (circuit.config.environment === 'frontier') {
+    const fw = buildFrontierWorld(scene, circuit, textures, isSoftwareGl);
+    if (options?.attachToScene === false) {
+      const grp = scene.getObjectByName('apex_the_last_frontier_world');
+      if (grp) scene.remove(grp);
+    }
+    return fw;
+  }
   if (circuit.config.environment === 'mdx') {
     return buildMdxWorld(scene, circuit, textures, isSoftwareGl, options);
   }
@@ -734,7 +753,8 @@ export async function buildLunarWorld(
           totalEmissiveRadiance += lwRimCol * lwFres * uLwRimStr;`
         );
     };
-    mat.customProgramCacheKey = () => `lunar-weather-${opts.withRockLod ? 'lod' : 'std'}-v1`;
+    // Share compiled GLSL programs across all weathered materials (only std vs lod differ!)
+    mat.customProgramCacheKey = () => `lunar-weather-${opts.withRockLod ? 'lod' : 'std'}-v2`;
   };
 
   // ── 1. Environment-Specific Sky Dome (Lunar Vacuum | Mars Dust Sky | Europa Cryo Sky) ──
@@ -2539,6 +2559,33 @@ export async function buildLunarWorld(
   roadMesh.castShadow = false;
   roadMesh.renderOrder = 0;
   worldRoot.add(roadMesh);
+
+  // Exact zero-GC vertical raycaster against rendered road ribbon (including crown/ruts/berms) & terrain triangles
+  const roadPosAttr = roadGeo.attributes.position as THREE.BufferAttribute;
+  const lunarRoadSampler = createRoadRibbonGroundQuery({
+    circuit,
+    positions: roadPosAttr.array,
+    ringCount: n,
+    cols,
+    closedSeamRepeated: true,
+    drivableColStart: 2,
+    drivableColEnd: 6,
+    skipGapRings: true,
+    ringSearchRadius: 3,
+  });
+  const lunarTerrainSampler = createHeightGridGroundQuery({
+    minX: terrainMinX,
+    minZ: terrainMinZ,
+    span: terrainSize,
+    segs: terrainSegs,
+    heights: rawHeights,
+    steepRockNy: 0.72,
+  });
+  const sampleGround = createWorldGroundSampler({
+    circuit,
+    roadSampler: lunarRoadSampler,
+    terrainSampler: lunarTerrainSampler,
+  });
 
   // Shared industrial materials
   const rustMetalMat = trackMat(
@@ -5719,6 +5766,7 @@ export async function buildLunarWorld(
     landmarks,
     worldRadius: circuit.worldPlayableRadius,
     resolveSolidCollision,
+    sampleGround,
     update(time: number, cameraPos?: THREE.Vector3, lodScale = 1.0, camera?: THREE.Camera) {
       let hasFrustum = false;
       culledFrustumCount = 0;
@@ -6003,6 +6051,9 @@ export async function buildLunarWorld(
     },
     getStats() {
       return worldStats;
+    },
+    setExploreMode(enabled: boolean) {
+      jerseyInst.visible = !enabled;
     },
     dispose() {
       scene.remove(worldRoot);

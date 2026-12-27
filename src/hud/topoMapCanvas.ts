@@ -14,6 +14,17 @@ interface WorldTopoTheme {
 
 function getTopoTheme(circuit: CraterCircuit): WorldTopoTheme {
   const env = circuit.config.environment;
+  if (env === 'frontier') {
+    return {
+      low: [30, 20, 14],
+      mid: [110, 68, 38],
+      high: [182, 126, 76],
+      peak: [232, 202, 162],
+      contour: [216, 178, 128],
+      majorContour: [248, 228, 198],
+      bgAlpha: 0.94,
+    };
+  }
   if (env === 'mdx') {
     return {
       low: [42, 18, 10],
@@ -121,46 +132,76 @@ export function getTopoReliefDataUrl(
 
   const img = ctx.createImageData(resW, resH);
   const data = img.data;
-  const heights = new Float32Array(resW * resH);
   const spanX = Math.max(1, maxX - minX);
   const spanZ = Math.max(1, maxZ - minZ);
   const stepX = spanX / Math.max(1, resW - 1);
   const stepZ = spanZ / Math.max(1, resH - 1);
 
-  for (let py = 0; py < resH; py++) {
-    const wz = minZ + py * stepZ;
-    for (let px = 0; px < resW; px++) {
-      const wx = minX + px * stepX;
-      heights[py * resW + px] = circuit.terrainHeightAt(wx, wz);
+  // Sample terrainHeightAt on a lean <=64x64 grid (~9x fewer calls than 192x192!),
+  // blur cleanly at grid resolution, then bilinearly interpolate at full pixel resolution
+  // so hillshading and anti-aliased contours stay razor-sharp with zero frame-1 hitch.
+  const gridW = Math.max(2, Math.min(resW, 64));
+  const gridH = Math.max(2, Math.min(resH, 64));
+  const gridHeights = new Float32Array(gridW * gridH);
+  const gStepX = spanX / Math.max(1, gridW - 1);
+  const gStepZ = spanZ / Math.max(1, gridH - 1);
+
+  for (let gy = 0; gy < gridH; gy++) {
+    const wz = minZ + gy * gStepZ;
+    const row = gy * gridW;
+    for (let gx = 0; gx < gridW; gx++) {
+      gridHeights[row + gx] = circuit.terrainHeightAt(minX + gx * gStepX, wz);
     }
   }
 
   // Smooth out micro-frequency surface speckle via 3-pass separable box blur for clean orbital topo contours!
-  const blurTmp = new Float32Array(resW * resH);
+  const blurTmp = new Float32Array(gridW * gridH);
   for (let pass = 0; pass < 3; pass++) {
-    for (let py = 0; py < resH; py++) {
-      const row = py * resW;
-      for (let px = 0; px < resW; px++) {
-        const x0 = Math.max(0, px - 1);
-        const x1 = Math.min(resW - 1, px + 1);
-        blurTmp[row + px] = (heights[row + x0] + heights[row + px] * 2 + heights[row + x1]) * 0.25;
+    for (let gy = 0; gy < gridH; gy++) {
+      const row = gy * gridW;
+      for (let gx = 0; gx < gridW; gx++) {
+        const x0 = Math.max(0, gx - 1);
+        const x1 = Math.min(gridW - 1, gx + 1);
+        blurTmp[row + gx] = (gridHeights[row + x0] + gridHeights[row + gx] * 2 + gridHeights[row + x1]) * 0.25;
       }
     }
-    for (let py = 0; py < resH; py++) {
-      const y0 = Math.max(0, py - 1) * resW;
-      const ym = py * resW;
-      const y1 = Math.min(resH - 1, py + 1) * resW;
-      for (let px = 0; px < resW; px++) {
-        heights[ym + px] = (blurTmp[y0 + px] + blurTmp[ym + px] * 2 + blurTmp[y1 + px]) * 0.25;
+    for (let gy = 0; gy < gridH; gy++) {
+      const y0 = Math.max(0, gy - 1) * gridW;
+      const ym = gy * gridW;
+      const y1 = Math.min(gridH - 1, gy + 1) * gridW;
+      for (let gx = 0; gx < gridW; gx++) {
+        gridHeights[ym + gx] = (blurTmp[y0 + gx] + blurTmp[ym + gx] * 2 + blurTmp[y1 + gx]) * 0.25;
       }
     }
   }
 
   let hMin = Infinity;
   let hMax = -Infinity;
-  for (let i = 0; i < heights.length; i++) {
-    if (heights[i] < hMin) hMin = heights[i];
-    if (heights[i] > hMax) hMax = heights[i];
+  for (let i = 0; i < gridHeights.length; i++) {
+    if (gridHeights[i] < hMin) hMin = gridHeights[i];
+    if (gridHeights[i] > hMax) hMax = gridHeights[i];
+  }
+
+  const heights = new Float32Array(resW * resH);
+  const scaleX = (gridW - 1) / Math.max(1, resW - 1);
+  const scaleY = (gridH - 1) / Math.max(1, resH - 1);
+  for (let py = 0; py < resH; py++) {
+    const fy = py * scaleY;
+    const y0 = Math.min(gridH - 1, fy | 0);
+    const y1 = Math.min(gridH - 1, y0 + 1);
+    const ty = fy - y0;
+    const row0 = y0 * gridW;
+    const row1 = y1 * gridW;
+    const outRow = py * resW;
+    for (let px = 0; px < resW; px++) {
+      const fx = px * scaleX;
+      const x0 = Math.min(gridW - 1, fx | 0);
+      const x1 = Math.min(gridW - 1, x0 + 1);
+      const tx = fx - x0;
+      const h0 = gridHeights[row0 + x0] + (gridHeights[row0 + x1] - gridHeights[row0 + x0]) * tx;
+      const h1 = gridHeights[row1 + x0] + (gridHeights[row1 + x1] - gridHeights[row1 + x0]) * tx;
+      heights[outRow + px] = h0 + (h1 - h0) * ty;
+    }
   }
 
   const hRange = Math.max(20, hMax - hMin);
@@ -264,7 +305,23 @@ export function getCircuitLandmarkPins(circuit: CraterCircuit): Array<{
     ? circuit.config.streamCrossing
       ? [{ key: 'mdx_stream', x: circuit.config.streamCrossing.x, z: circuit.config.streamCrossing.z, kind: 'arch' }]
       : []
-    : [
+    : circuit.config.environment === 'frontier'
+      ? (() => {
+          const bridgeSmp = circuit.getSampleAtS(circuit.totalLength * 0.468);
+          const bunkerMid = circuit.getSampleAtS(circuit.totalLength * 0.41);
+          const gyTank = circuit.getSampleAtS(circuit.totalLength * 0.555);
+          return [
+            { key: 'fr_oasis', x: 0, z: -118, kind: 'arch' as const },
+            { key: 'fr_refinery', x: 420, z: -340, kind: 'reactor' as const },
+            { key: 'fr_bunker', x: bunkerMid.position.x, z: bunkerMid.position.z, kind: 'shed' as const },
+            { key: 'fr_bridge', x: bridgeSmp.position.x, z: bridgeSmp.position.z, kind: 'arch' as const },
+            { key: 'fr_graveyard', x: gyTank.position.x, z: gyTank.position.z, kind: 'crane' as const },
+            { key: 'fr_scrap_tower', x: -45, z: 625, kind: 'tower' as const },
+            { key: 'fr_depot', x: -215, z: -295, kind: 'dome' as const },
+            { key: 'fr_radar', x: -240, z: 360, kind: 'crane' as const },
+          ];
+        })()
+      : [
     { key: 'tw0', x: -78, z: -112, kind: 'tower' },
     { key: 'tw1', x: 86, z: -158, kind: 'tower' },
     { key: 'cr0', x: -64, z: -44, kind: 'crane' },
@@ -286,7 +343,7 @@ export function getCircuitLandmarkPins(circuit: CraterCircuit): Array<{
     { key: 'ar5', x: 960, z: -340, kind: 'arch' },
     { key: 'ar6', x: 110, z: 980, kind: 'arch' },
   ];
-  if (circuit.config.environment === 'mdx') {
+  if (circuit.config.environment === 'mdx' || circuit.config.environment === 'frontier') {
     return pins;
   }
   for (const [frac, side] of [
@@ -306,4 +363,50 @@ export function getCircuitLandmarkPins(circuit: CraterCircuit): Array<{
     });
   }
   return pins;
+}
+
+export interface MapPoi {
+  key: string;
+  label: string;
+  subtitle: string;
+  x: number;
+  z: number;
+  yaw?: number;
+  kind: 'dome' | 'tower' | 'crane' | 'lander' | 'reactor' | 'arch' | 'shed' | 'start';
+}
+
+/**
+ * Full named Points of Interest across the track and interior infield,
+ * used by the Explore HUD nearest-landmark readout & clickable Full-Map Fast-Travel.
+ */
+export function getCircuitPois(circuit: CraterCircuit): MapPoi[] {
+  const s0 = circuit.samples[0];
+  const startYaw = Math.atan2(-s0.tangent.x, -s0.tangent.z);
+  if (circuit.config.environment === 'frontier') {
+    const bridgeSmp = circuit.getSampleAtS(circuit.totalLength * 0.468);
+    const bunkerMid = circuit.getSampleAtS(circuit.totalLength * 0.41);
+    const gySmp = circuit.getSampleAtS(circuit.totalLength * 0.555);
+    const jumpLip = circuit.samples[circuit.jumpLipIndex];
+    return [
+      { key: 'poi_start', label: 'ALKALI OASIS', subtitle: 'Start / Mirror Stream', x: 0, z: -24, yaw: startYaw, kind: 'start' },
+      { key: 'poi_depot', label: 'HELIPAD DEPOT', subtitle: 'Interior Fuel Silos', x: -215, z: -295, yaw: -Math.PI * 0.5, kind: 'dome' },
+      { key: 'poi_refinery', label: 'BURNING REFINERY', subtitle: 'Flare Complex Core', x: 420, z: -340, yaw: 0.4, kind: 'reactor' },
+      { key: 'poi_bunker', label: 'BUNKER TUNNEL', subtitle: 'Sector 04 Interior', x: bunkerMid.position.x, z: bunkerMid.position.z, yaw: Math.atan2(-bunkerMid.tangent.x, -bunkerMid.tangent.z), kind: 'shed' },
+      { key: 'poi_bridge', label: 'BLACK CANYON', subtitle: 'Bridge Ruin Crossing', x: bridgeSmp.position.x, z: bridgeSmp.position.z, yaw: Math.atan2(-bridgeSmp.tangent.x, -bridgeSmp.tangent.z), kind: 'arch' },
+      { key: 'poi_graveyard', label: 'IRON GRAVEYARD', subtitle: 'Containers & Tanker', x: gySmp.position.x, z: gySmp.position.z, yaw: Math.atan2(-gySmp.tangent.x, -gySmp.tangent.z), kind: 'crane' },
+      { key: 'poi_jump', label: 'SCRAPYARD LEAP', subtitle: '+24M Ravine Vault', x: jumpLip.position.x + jumpLip.tangent.x * -28, z: jumpLip.position.z, yaw: Math.atan2(-jumpLip.tangent.x, -jumpLip.tangent.z), kind: 'tower' },
+      { key: 'poi_radar', label: 'RADAR ARRAY', subtitle: 'Interior Relay Dish', x: -240, z: 360, yaw: 0.0, kind: 'crane' },
+    ];
+  }
+  const jumpLip = circuit.samples[circuit.jumpLipIndex];
+  const bowlSmp = circuit.getSampleAtS(circuit.totalLength * 0.25);
+  const canyonSmp = circuit.getSampleAtS(circuit.totalLength * 0.46);
+  const retSmp = circuit.getSampleAtS(circuit.totalLength * 0.85);
+  return [
+    { key: 'poi_start', label: circuit.getSectionLabel('scrap_colony_start'), subtitle: 'Start / Finish Grid', x: s0.position.x, z: s0.position.z, yaw: startYaw, kind: 'start' },
+    { key: 'poi_bowl', label: circuit.getSectionLabel('crater_bowl'), subtitle: 'High-Banked Bowl', x: bowlSmp.position.x, z: bowlSmp.position.z, yaw: Math.atan2(-bowlSmp.tangent.x, -bowlSmp.tangent.z), kind: 'reactor' },
+    { key: 'poi_canyon', label: circuit.getSectionLabel('bone_pass'), subtitle: 'Canyon Switchbacks', x: canyonSmp.position.x, z: canyonSmp.position.z, yaw: Math.atan2(-canyonSmp.tangent.x, -canyonSmp.tangent.z), kind: 'arch' },
+    { key: 'poi_jump', label: circuit.getSectionLabel('the_jump'), subtitle: 'Launch Ramp', x: jumpLip.position.x, z: jumpLip.position.z, yaw: Math.atan2(-jumpLip.tangent.x, -jumpLip.tangent.z), kind: 'tower' },
+    { key: 'poi_straight', label: circuit.getSectionLabel('earthrise_straight'), subtitle: 'Return Nitro Sprint', x: retSmp.position.x, z: retSmp.position.z, yaw: Math.atan2(-retSmp.tangent.x, -retSmp.tangent.z), kind: 'lander' },
+  ];
 }

@@ -1,5 +1,6 @@
 import { PHYSICS_CONSTANTS, wrapAnglePi, type InputState, type Vec3 } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
+import type { GroundHitOut, GroundSamplerFn, GroundSurfaceKind } from '../track/meshRaycaster';
 
 export interface PlayerCarState {
   pos: Vec3;
@@ -33,6 +34,13 @@ export interface PlayerCarState {
   gear: string;
   gearNum: number;
   groundY: number;
+  slopePitch: number; // pure terrain-plane pitch from 4-wheel raycasts (rad)
+  slopeRoll: number; // pure terrain-plane roll from 4-wheel raycasts (rad)
+  wheelOffsets: [number, number, number, number]; // FL, FR, RL, RR vertical offsets relative to wheel plane
+  wheelGrounded: [boolean, boolean, boolean, boolean];
+  wheelSurfaces: [GroundSurfaceKind, GroundSurfaceKind, GroundSurfaceKind, GroundSurfaceKind];
+  tireSinkage: number; // realistic average tire penetration into loose regolith (m)
+  sandFactor: number; // 0..1 fraction of wheels resting on loose sand/regolith
   bankRoll: number;
   wrongWay: boolean;
   landedImpact: number; // >0 on frame of landing for thud/dust burst
@@ -62,13 +70,85 @@ export type SolidColliderResolver = (
   out: SolidCollisionOut
 ) => boolean;
 
+export interface VehicleColliderDimensions {
+  frontAxleZ: number;
+  rearAxleZ: number;
+  frontHalfTrack: number;
+  rearHalfTrack: number;
+  frontBumperZ: number;
+  bellyZ: number;
+  rearBumperZ: number;
+  restChassisClearance: number; // rest belly/bumper clearance above tire bottom (m)
+  minGroundClearance: number; // hard minimum underbody clearance above terrain peak (m)
+}
+
+export const DEFAULT_VEHICLE_COLLIDER: VehicleColliderDimensions = {
+  frontAxleZ: -1.86,
+  rearAxleZ: 1.56,
+  frontHalfTrack: 1.42,
+  rearHalfTrack: 1.62,
+  frontBumperZ: -2.52,
+  bellyZ: -0.15,
+  rearBumperZ: 2.35,
+  restChassisClearance: 0.34,
+  minGroundClearance: 0.14,
+};
+
+export const LOOSE_SAND_PHYSICS = {
+  roadSinkage: 0.008,
+  frontSandSinkage: 0.048,
+  rearSandSinkage: 0.038,
+  maxSandSinkage: 0.075,
+  sandDragClosed: 0.72,
+  sandDragRoam: 0.62,
+  sandLatGrip: 4.65,
+  lowSpeedTorqueAssist: 11.5,
+  reverseTorqueAssist: 9.5,
+} as const;
+
 export class PlayerVehiclePhysics {
   public readonly state: PlayerCarState;
   public offRoadRoam = false;
   public worldRadius = 1520;
   public solidResolver: SolidColliderResolver | null = null;
+  public groundSampler: GroundSamplerFn | null = null;
+  public colliderDims: VehicleColliderDimensions = { ...DEFAULT_VEHICLE_COLLIDER };
   private readonly solidHit: SolidCollisionOut = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
   private readonly slopeOut = { slopePitch: 0, slopeRoll: 0, normalY: 1, nx: 0, nz: 0 };
+  private readonly wheelHits: [GroundHitOut, GroundHitOut, GroundHitOut, GroundHitOut] = [
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+  ];
+  private readonly chassisHits: [GroundHitOut, GroundHitOut, GroundHitOut] = [
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+    { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road', sampleIndex: 0 },
+  ];
+  private readonly centerHit: GroundHitOut = {
+    hit: false,
+    y: 0,
+    nx: 0,
+    ny: 1,
+    nz: 0,
+    looseSand: false,
+    surface: 'road',
+    sampleIndex: 0,
+  };
+  private readonly wheelEffY = new Float32Array(4);
+  private readonly wheelSink = new Float32Array(4);
+  private readonly probeOut = {
+    supportY: 0,
+    rawGroundY: 0,
+    slopePitch: 0,
+    slopeRoll: 0,
+    normalX: 0,
+    normalY: 1,
+    normalZ: 0,
+    tireSinkage: 0,
+    sandFactor: 0,
+  };
   private circuit: CraterCircuit;
   private stuckTimer = 0;
   private gapStuckTimer = 0;
@@ -111,6 +191,13 @@ export class PlayerVehiclePhysics {
       gear: '1',
       gearNum: 1,
       groundY: 0,
+      slopePitch: 0,
+      slopeRoll: 0,
+      wheelOffsets: [0, 0, 0, 0],
+      wheelGrounded: [true, true, true, true],
+      wheelSurfaces: ['road', 'road', 'road', 'road'],
+      tireSinkage: 0,
+      sandFactor: 0,
       bankRoll: 0,
       wrongWay: false,
       landedImpact: 0,
@@ -150,6 +237,22 @@ export class PlayerVehiclePhysics {
     s.offTrack = false;
     s.suspensionCompression = 0;
     s.suspensionVel = 0;
+    s.slopePitch = 0;
+    s.slopeRoll = 0;
+    s.wheelOffsets[0] = 0;
+    s.wheelOffsets[1] = 0;
+    s.wheelOffsets[2] = 0;
+    s.wheelOffsets[3] = 0;
+    s.wheelGrounded[0] = true;
+    s.wheelGrounded[1] = true;
+    s.wheelGrounded[2] = true;
+    s.wheelGrounded[3] = true;
+    s.wheelSurfaces[0] = 'road';
+    s.wheelSurfaces[1] = 'road';
+    s.wheelSurfaces[2] = 'road';
+    s.wheelSurfaces[3] = 'road';
+    s.tireSinkage = 0;
+    s.sandFactor = 0;
     s.landedImpact = 0;
     s.wallScrape = 0;
     s.wrongWay = false;
@@ -222,9 +325,199 @@ export class PlayerVehiclePhysics {
     if (roadDist <= surface.halfWidth + 4.0) return surface.groundY;
     const t = Math.min(1, (roadDist - (surface.halfWidth + 4.0)) / 10.0);
     const smooth = t * t * (3 - 2 * t);
-    // Offset slightly (+0.08m) so tires ride cleanly atop the rendered regolith terrain mesh!
-    const terrY = this.circuit.terrainHeightAt(x, z, surface.sampleIndex) + 0.08;
+    const terrY = this.circuit.terrainHeightAt(x, z, surface.sampleIndex);
     return surface.groundY * (1 - smooth) + terrY * smooth;
+  }
+
+  private samplePointGround(
+    x: number,
+    y: number,
+    z: number,
+    hint: number,
+    out: GroundHitOut
+  ): boolean {
+    if (this.groundSampler) {
+      return this.groundSampler(x, y, z, out, hint);
+    }
+    const q = this.circuit.querySurface(x, z, hint);
+    const gy = this.sampleGroundY(x, z, q);
+    out.hit = true;
+    out.y = gy;
+    if (this.offRoadRoam && q.offTrack) {
+      const n = this.circuit.terrainNormalAt(x, z, 2.0);
+      out.nx = n.x;
+      out.ny = n.y;
+      out.nz = n.z;
+    } else {
+      out.nx = q.surfaceNormal.x;
+      out.ny = q.surfaceNormal.y;
+      out.nz = q.surfaceNormal.z;
+    }
+    out.looseSand = q.offTrack;
+    out.surface = q.offTrack ? 'sand' : 'road';
+    out.sampleIndex = q.sampleIndex;
+    return true;
+  }
+
+  /**
+   * 4-wheel suspension raycast + 3-point chassis underbody clearance collider.
+   * Fits a stable wheel-support plane on top of the actual rendered terrain/road mesh,
+   * computes realistic loose-sand tire sinkage (capped <= 0.075m), and lifts supportY whenever
+   * a hump, berm, or dune crest threatens chassis/bumper clearance.
+   */
+  private probeVehicleGround(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    hint: number,
+    fwdVel: number,
+    throttle: number,
+    brake: number,
+    compression: number
+  ): typeof this.probeOut {
+    const dims = this.colliderDims;
+    const fwdX = -Math.sin(yaw);
+    const fwdZ = -Math.cos(yaw);
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+    // Note: car local forward is -Z, so point (lx, lz) maps to world:
+    //   worldX = x + rightX * lx - fwdX * lz
+    //   worldZ = z + rightZ * lx - fwdZ * lz
+    const wheelLx: readonly [number, number, number, number] = [
+      -dims.frontHalfTrack,
+      dims.frontHalfTrack,
+      -dims.rearHalfTrack,
+      dims.rearHalfTrack,
+    ];
+    const wheelLz: readonly [number, number, number, number] = [
+      dims.frontAxleZ,
+      dims.frontAxleZ,
+      dims.rearAxleZ,
+      dims.rearAxleZ,
+    ];
+
+    const dynLoad = Math.max(0, compression) * 0.024;
+    const spinDig =
+      (throttle > 0.45 && Math.abs(fwdVel) < 8.5) || (brake > 0.45 && fwdVel < -0.5 && Math.abs(fwdVel) < 5)
+        ? 0.012
+        : 0;
+
+    let sandCount = 0;
+    let totalSink = 0;
+    let avgNx = 0;
+    let avgNy = 0;
+    let avgNz = 0;
+
+    // 1. Cast 4 wheel rays (FL, FR, RL, RR)
+    for (let i = 0; i < 4; i++) {
+      const lx = wheelLx[i];
+      const lz = wheelLz[i];
+      const wx = x + rightX * lx - fwdX * lz;
+      const wz = z + rightZ * lx - fwdZ * lz;
+      const hit = this.wheelHits[i];
+      this.samplePointGround(wx, y, wz, hint, hit);
+
+      let sink: number = LOOSE_SAND_PHYSICS.roadSinkage;
+      if (hit.looseSand) {
+        sandCount += 1;
+        const baseSink = i < 2 ? LOOSE_SAND_PHYSICS.frontSandSinkage : LOOSE_SAND_PHYSICS.rearSandSinkage;
+        sink = Math.min(LOOSE_SAND_PHYSICS.maxSandSinkage, baseSink + dynLoad + spinDig);
+      } else {
+        sink = Math.min(0.014, LOOSE_SAND_PHYSICS.roadSinkage + dynLoad * 0.25);
+      }
+      this.wheelSink[i] = sink;
+      this.wheelEffY[i] = hit.y - sink;
+      this.state.wheelSurfaces[i] = hit.surface;
+      totalSink += sink;
+      avgNx += hit.nx;
+      avgNy += hit.ny;
+      avgNz += hit.nz;
+    }
+
+    // 2. Center ray + 3 chassis underbody clearance collider rays (front bumper, center belly, rear diff)
+    this.samplePointGround(x, y, z, hint, this.centerHit);
+    const chassisLz: readonly [number, number, number] = [
+      dims.frontBumperZ,
+      dims.bellyZ,
+      dims.rearBumperZ,
+    ];
+    for (let j = 0; j < 3; j++) {
+      const lz = chassisLz[j];
+      const cx = x - fwdX * lz;
+      const cz = z - fwdZ * lz;
+      this.samplePointGround(cx, y, cz, hint, this.chassisHits[j]);
+    }
+
+    const effFL = this.wheelEffY[0];
+    const effFR = this.wheelEffY[1];
+    const effRL = this.wheelEffY[2];
+    const effRR = this.wheelEffY[3];
+
+    const frontY = 0.5 * (effFL + effFR);
+    const rearY = 0.5 * (effRL + effRR);
+    const leftY = 0.5 * (effFL + effRL);
+    const rightY = 0.5 * (effFR + effRR);
+    const planeCenterY = 0.25 * (effFL + effFR + effRL + effRR);
+    const rawWheelAvgY =
+      0.25 * (this.wheelHits[0].y + this.wheelHits[1].y + this.wheelHits[2].y + this.wheelHits[3].y);
+
+    const wheelSpanZ = Math.max(0.5, dims.rearAxleZ - dims.frontAxleZ);
+    const avgTrackW = Math.max(0.5, dims.frontHalfTrack + dims.rearHalfTrack);
+
+    // Three.js YXZ sign check: forward is -Z -> climbing uphill (frontY > rearY) gives positive pitch;
+    // right side higher (rightY > leftY) gives positive roll around +Z!
+    const slopePitch = Math.max(-0.62, Math.min(0.62, Math.atan2(frontY - rearY, wheelSpanZ)));
+    const slopeRoll = Math.max(-0.56, Math.min(0.56, Math.atan2(rightY - leftY, avgTrackW)));
+
+    let supportY = planeCenterY;
+
+    // Enforce chassis underbody clearance collider: never let front bumper, belly, or rear diff clip ground!
+    for (let j = 0; j < 3; j++) {
+      const tF = (dims.rearAxleZ - chassisLz[j]) / wheelSpanZ;
+      const planeAtProbe = rearY + tF * (frontY - rearY);
+      const requiredClearY = this.chassisHits[j].y + dims.minGroundClearance - dims.restChassisClearance;
+      if (requiredClearY > planeAtProbe) {
+        supportY = Math.max(supportY, planeCenterY + (requiredClearY - planeAtProbe));
+      }
+    }
+
+    // Prevent any single wheel hitting a sharp berm/rock lip from burying past its fender arch
+    let maxWheelExcess = 0;
+    for (let i = 0; i < 4; i++) {
+      const tF = (dims.rearAxleZ - wheelLz[i]) / wheelSpanZ;
+      const sideSign = i % 2 === 0 ? -1 : 1;
+      const expectedY =
+        supportY + (tF - 0.5) * (frontY - rearY) + sideSign * 0.5 * (rightY - leftY);
+      const excess = this.wheelEffY[i] - expectedY;
+      if (excess > maxWheelExcess) maxWheelExcess = excess;
+    }
+    if (maxWheelExcess > 0.14) {
+      supportY += maxWheelExcess - 0.14;
+    }
+
+    // Compute final per-wheel vertical offset relative to the fitted root slope plane
+    for (let i = 0; i < 4; i++) {
+      const tF = (dims.rearAxleZ - wheelLz[i]) / wheelSpanZ;
+      const sideSign = i % 2 === 0 ? -1 : 1;
+      const expectedY =
+        supportY + (tF - 0.5) * (frontY - rearY) + sideSign * 0.5 * (rightY - leftY);
+      this.state.wheelOffsets[i] = Math.max(-0.16, Math.min(0.20, this.wheelEffY[i] - expectedY));
+      this.state.wheelGrounded[i] = y <= this.wheelEffY[i] + 0.18;
+    }
+
+    const nLen = Math.hypot(avgNx, avgNy, avgNz) || 1;
+    const out = this.probeOut;
+    out.supportY = supportY;
+    out.rawGroundY = Math.max(this.centerHit.y, rawWheelAvgY);
+    out.slopePitch = slopePitch;
+    out.slopeRoll = slopeRoll;
+    out.normalX = avgNx / nLen;
+    out.normalY = avgNy / nLen;
+    out.normalZ = avgNz / nLen;
+    out.tireSinkage = totalSink * 0.25;
+    out.sandFactor = sandCount * 0.25;
+    return out;
   }
 
   private sampleSurfaceSlope(
@@ -289,17 +582,31 @@ export class PlayerVehiclePhysics {
     if (s.miniTurboTimer > 0) s.miniTurboTimer = Math.max(0, s.miniTurboTimer - dt);
 
     const surfacePre = this.circuit.querySurface(s.pos.x, s.pos.z, s.sampleHint);
-    const groundPreY = this.sampleGroundY(s.pos.x, s.pos.z, surfacePre);
+    const probePre = this.probeVehicleGround(
+      s.pos.x,
+      s.pos.y,
+      s.pos.z,
+      s.yaw,
+      surfacePre.sampleIndex,
+      0,
+      0,
+      0,
+      s.suspensionCompression
+    );
     s.sampleHint = surfacePre.sampleIndex;
     s.s = surfacePre.s;
     s.offTrack = surfacePre.offTrack;
     s.bankRoll = surfacePre.right.y;
 
     if (!racingActive) {
-      s.pos.y = groundPreY;
-      s.groundY = groundPreY;
-      s.pitch = Math.atan2(surfacePre.tangent.y, Math.hypot(surfacePre.tangent.x, surfacePre.tangent.z));
-      s.roll = s.bankRoll;
+      s.pos.y = probePre.supportY;
+      s.groundY = probePre.rawGroundY;
+      s.slopePitch = probePre.slopePitch;
+      s.slopeRoll = probePre.slopeRoll;
+      s.pitch = probePre.slopePitch;
+      s.roll = probePre.slopeRoll;
+      s.tireSinkage = probePre.tireSinkage;
+      s.sandFactor = probePre.sandFactor;
       s.boosting = false;
       s.drifting = false;
       s.driftCharge = 0;
@@ -341,13 +648,16 @@ export class PlayerVehiclePhysics {
       s.boost = Math.min(100, s.boost + 12 * dt);
     }
 
-    // Speed caps (slipstream drafting, mini-turbo slingshot, and off-road trophy-truck mountain pace!)
+    // Speed caps (smooth blend across packed road vs loose sand so clipping a shoulder never jerks!)
+    const sandMix = Math.max(s.offTrack ? 1 : 0, probePre.sandFactor);
     const draftBonus = s.drafting ? 6.5 : 0;
-    const maxFwd = s.offTrack
-      ? this.offRoadRoam
-        ? (s.boosting ? 50 : Math.max(PHYSICS_CONSTANTS.offTrackMaxSpeed, 38))
-        : (s.boosting ? 44 : PHYSICS_CONSTANTS.offTrackMaxSpeed)
-      : (s.boosting ? PHYSICS_CONSTANTS.boostTopSpeed + (s.miniTurboTimer > 0 ? 3.5 : 0) : PHYSICS_CONSTANTS.baseTopSpeed + draftBonus);
+    const roadMax = s.boosting
+      ? PHYSICS_CONSTANTS.boostTopSpeed + (s.miniTurboTimer > 0 ? 3.5 : 0)
+      : PHYSICS_CONSTANTS.baseTopSpeed + draftBonus;
+    const sandMax = this.offRoadRoam
+      ? (s.boosting ? 50 : Math.max(PHYSICS_CONSTANTS.offTrackMaxSpeed, 38))
+      : (s.boosting ? 46 : PHYSICS_CONSTANTS.offTrackMaxSpeed);
+    const maxFwd = roadMax + (sandMax - roadMax) * sandMix;
 
     // Steering angular rate: smooth low-speed ramp + planted high-speed stability curve
     const absFwd = Math.abs(fwdVel);
@@ -440,24 +750,30 @@ export class PlayerVehiclePhysics {
         }
       }
 
-      // True 3D terrain slope physics (uphill crawl torque, downhill gravity surge, off-camber mountain pull!)
+      // True 3D terrain slope physics (uphill crawl torque, downhill gravity surge, off-camber pull!)
       const slopePre = this.sampleSurfaceSlope(s.pos.x, s.pos.z, nFwdX, nFwdZ, nRightX, nRightZ, surfacePre);
-      if (this.offRoadRoam && s.offTrack) {
-        // Real gravity pull along heading & lateral mountain camber
-        const slopeAccel = -Math.sin(slopePre.slopePitch) * PHYSICS_CONSTANTS.gravity * 1.18;
-        const camberPull = Math.sin(slopePre.slopeRoll) * PHYSICS_CONSTANTS.gravity * 0.44;
-        // Trophy-truck low-end hill-climb torque so cars conquer mountains instead of stalling out
+      const useRealSlope = (this.offRoadRoam && s.offTrack) || probePre.sandFactor > 0.25;
+      if (useRealSlope) {
+        const activePitch = this.offRoadRoam && s.offTrack ? slopePre.slopePitch : probePre.slopePitch;
+        const activeRoll = this.offRoadRoam && s.offTrack ? slopePre.slopeRoll : probePre.slopeRoll;
+        const activeNy = this.offRoadRoam && s.offTrack ? slopePre.normalY : probePre.normalY;
+        const activeNx = this.offRoadRoam && s.offTrack ? slopePre.nx : probePre.normalX;
+        const activeNz = this.offRoadRoam && s.offTrack ? slopePre.nz : probePre.normalZ;
+        // Real gravity pull along heading & lateral camber
+        const slopeAccel = -Math.sin(activePitch) * PHYSICS_CONSTANTS.gravity * 1.12;
+        const camberPull = Math.sin(activeRoll) * PHYSICS_CONSTANTS.gravity * 0.36;
+        // Deep-lug hill-climb torque so cars conquer sand berms & dunes smoothly instead of stalling
         const climbAssist =
-          input.throttle > 0.2 && slopePre.slopePitch > 0.10 && slopePre.normalY >= 0.56
-            ? Math.min(18.0, slopePre.slopePitch * 22.0) * input.throttle
+          input.throttle > 0.15 && activePitch > 0.08 && activeNy >= 0.52
+            ? Math.min(18.0, activePitch * 22.0) * input.throttle
             : 0;
         accel += slopeAccel + climbAssist;
         latVel += camberPull * dt;
-        // Extreme vertical cliff faces (>56°) gently push the vehicle downslope instead of scaling straight up
-        if (slopePre.normalY < 0.56) {
-          s.vel.x += slopePre.nx * 14.0 * dt;
-          s.vel.z += slopePre.nz * 14.0 * dt;
-          if (slopePre.slopePitch > 0.5) fwdVel *= Math.exp(-3.5 * dt);
+        // Extreme vertical cliff faces (>59°) gently deflect downslope instead of scaling straight up
+        if (activeNy < 0.52) {
+          s.vel.x += activeNx * 12.0 * dt;
+          s.vel.z += activeNz * 12.0 * dt;
+          if (activePitch > 0.5) fwdVel *= Math.exp(-3.0 * dt);
         }
       } else {
         // Subtle slope-aligned lunar gravity weight on uphill climbs & downhill drops
@@ -466,29 +782,33 @@ export class PlayerVehiclePhysics {
         accel += slopePull * alongSign;
       }
 
-      // Natural aerodynamic & regolith rolling drag (less scrub during clean drift!)
-      const drag = s.offTrack
-        ? (this.offRoadRoam ? 0.92 : 1.85)
-        : isHandbrake
-          ? 0.34
-          : s.drifting
-            ? 0.24
-            : 0.2;
+      // Low-speed deep-tread regolith traction torque so tires always pull cleanly out of loose sand!
+      if (sandMix > 0.15 && absFwd < 14.0) {
+        if (input.throttle > 0.1) {
+          accel += input.throttle * LOOSE_SAND_PHYSICS.lowSpeedTorqueAssist * sandMix;
+        } else if (input.brake > 0.1 && fwdVel <= 1.2) {
+          accel -= input.brake * LOOSE_SAND_PHYSICS.reverseTorqueAssist * sandMix;
+        }
+      }
+
+      // Smooth blended aerodynamic & loose-regolith rolling drag (heavy feel without stalling!)
+      const packedDrag = isHandbrake ? 0.34 : s.drifting ? 0.24 : 0.2;
+      const sandDrag = this.offRoadRoam ? LOOSE_SAND_PHYSICS.sandDragRoam : LOOSE_SAND_PHYSICS.sandDragClosed;
+      const drag = packedDrag + (sandDrag - packedDrag) * sandMix;
       fwdVel += (accel - fwdVel * drag) * dt;
       fwdVel = Math.max(-PHYSICS_CONSTANTS.reverseMaxSpeed, Math.min(maxFwd, fwdVel));
 
-      // Smoothed lateral grip transition eliminates abrupt snap on drift exit
+      // Smoothed lateral grip transition with confident sand bite to steer out of loose regolith
+      const baseNormalGrip = 8.6 + (LOOSE_SAND_PHYSICS.sandLatGrip - 8.6) * sandMix;
       const targetLatGrip = isHandbrake
         ? 1.85
         : isBrakeDrift
           ? 2.45
-          : s.offTrack
-            ? 3.35
-            : s.drifting
-              ? isCounterSteering
-                ? 2.35
-                : 3.1
-              : 8.6;
+          : s.drifting
+            ? isCounterSteering
+              ? 2.35
+              : 3.1
+            : baseNormalGrip;
       const gripLerpRate = targetLatGrip > this.gripBlend ? 7.5 : 14.0;
       this.gripBlend += (targetLatGrip - this.gripBlend) * (1 - Math.exp(-gripLerpRate * dt));
       latVel *= Math.exp(-this.gripBlend * dt);
@@ -506,19 +826,30 @@ export class PlayerVehiclePhysics {
       s.vel.z = nFwdZ * fwdVel + nRightZ * latVel;
     }
 
-    // Clamp extreme velocities so multi-car pinches never tunnel through barriers
+    // Clamp extreme velocities so multi-car pinches never tunnel or over-jump into orbit
     const hSpd = Math.hypot(s.vel.x, s.vel.z);
     if (hSpd > 82) {
       const k = 82 / hSpd;
       s.vel.x *= k;
       s.vel.z *= k;
     }
-    s.vel.y = Math.max(-32, Math.min(26, s.vel.y));
+    s.vel.y = Math.max(-32, Math.min(10.5, s.vel.y));
 
-    // Apply motion + tuned lunar gravity (5.5 m/s²)
+    // Apply motion + tuned lunar gravity (extra planted downforce on accidental hops & descents!)
     s.pos.x += s.vel.x * dt;
     s.pos.z += s.vel.z * dt;
-    s.vel.y -= PHYSICS_CONSTANTS.gravity * dt;
+    const postCheckPre = this.circuit.querySurface(s.pos.x, s.pos.z, s.sampleHint);
+    const inRealJumpZone = postCheckPre.isGap;
+    const gravMult = inRealJumpZone
+      ? s.vel.y < 0
+        ? 1.18
+        : 1.0
+      : s.airborne
+        ? s.vel.y < 0
+          ? 1.65
+          : 1.45
+        : 1.35;
+    s.vel.y -= PHYSICS_CONSTANTS.gravity * gravMult * dt;
     s.pos.y += s.vel.y * dt;
 
     // Re-query surface after moving
@@ -529,21 +860,22 @@ export class PlayerVehiclePhysics {
 
     // Resolve against 100% solid world colliders (domes, towers, cranes, rocks, spires, gantry/arch legs!)
     if (this.solidResolver) {
-      for (let iter = 0; iter < 2; iter++) {
+      for (let iter = 0; iter < 3; iter++) {
         if (!this.solidResolver(s.pos.x, s.pos.y, s.pos.z, PHYSICS_CONSTANTS.carRadius, this.solidHit)) break;
-        s.pos.x += this.solidHit.nx * this.solidHit.push;
-        s.pos.z += this.solidHit.nz * this.solidHit.push;
+        const safePush = Math.min(4.5, Math.max(0, this.solidHit.push));
+        s.pos.x += this.solidHit.nx * safePush;
+        s.pos.z += this.solidHit.nz * safePush;
         const vn = s.vel.x * this.solidHit.nx + s.vel.z * this.solidHit.nz;
         if (vn < 0) {
           const hitSpeed = -vn;
-          const restitution = this.solidHit.kind === 'rock' || this.solidHit.kind === 'spire' ? 0.30 : 0.22;
+          const restitution = this.solidHit.kind === 'rock' || this.solidHit.kind === 'spire' ? 0.22 : 0.16;
           s.vel.x -= this.solidHit.nx * vn * (1 + restitution);
           s.vel.z -= this.solidHit.nz * vn * (1 + restitution);
           // Tangential friction scrub on hard impact while letting shallow glances slide smoothly
           const tx = -this.solidHit.nz;
           const tz = this.solidHit.nx;
           const vt = s.vel.x * tx + s.vel.z * tz;
-          const scrub = hitSpeed > 14 ? 0.84 : 0.94;
+          const scrub = hitSpeed > 14 ? 0.88 : 0.96;
           s.vel.x = (s.vel.x - tx * vt) + tx * vt * scrub;
           s.vel.z = (s.vel.z - tz * vt) + tz * vt * scrub;
           s.wallScrape = Math.max(s.wallScrape, Math.min(1, hitSpeed / 10));
@@ -554,9 +886,6 @@ export class PlayerVehiclePhysics {
         }
       }
     }
-
-    const groundNowY = this.sampleGroundY(s.pos.x, s.pos.z, surface);
-    s.groundY = groundNowY;
 
     // Track barrier clamp (test / classic track mode) OR vast outer alpine amphitheater containment (free-roam mode!)
     const safeWallLimit = Math.max(2, surface.hardWallClamp - 0.25);
@@ -621,9 +950,9 @@ export class PlayerVehiclePhysics {
     }
 
     // Zero-hole trench trap escape: never trap or swallow a car dropped short inside The Jump gap!
-    if (surface.isGap && (!this.offRoadRoam || !surface.offTrack) && s.pos.y <= s.groundY + 1.2) {
+    if (surface.isGap && (!this.offRoadRoam || !surface.offTrack) && s.pos.y <= surface.groundY + 1.2) {
       this.gapStuckTimer += dt;
-      if (this.gapStuckTimer > 0.32 || Math.hypot(s.vel.x, s.vel.z) < 12) {
+      if (this.gapStuckTimer > 0.24 || Math.hypot(s.vel.x, s.vel.z) < 13) {
         const flatTanLen = Math.max(0.01, Math.hypot(surface.tangent.x, surface.tangent.z));
         const tx = surface.tangent.x / flatTanLen;
         const tz = surface.tangent.z / flatTanLen;
@@ -632,7 +961,7 @@ export class PlayerVehiclePhysics {
         const postGap = this.circuit.querySurface(s.pos.x, s.pos.z, s.sampleHint);
         s.pos.y = postGap.groundY + 0.55;
         s.groundY = postGap.groundY;
-        s.vel.y = 3.2;
+        s.vel.y = 3.0;
         s.vel.x = tx * Math.max(18, Math.hypot(s.vel.x, s.vel.z));
         s.vel.z = tz * Math.max(18, Math.hypot(s.vel.x, s.vel.z));
         s.airborne = true;
@@ -642,32 +971,57 @@ export class PlayerVehiclePhysics {
       this.gapStuckTimer = 0;
     }
 
-    // Ground contact & low-gravity Jump / mountain crest launch / slam landing (strict anti-tunnel floor clamp!)
+    // Single post-clamp 4-wheel + chassis clearance probe (cuts raycast work by 33% every tick!)
+    const probeNow = this.probeVehicleGround(
+      s.pos.x,
+      s.pos.y,
+      s.pos.z,
+      s.yaw,
+      surface.sampleIndex,
+      fwdVel,
+      input.throttle,
+      input.brake,
+      s.suspensionCompression
+    );
+    s.groundY = probeNow.rawGroundY;
+    s.tireSinkage = probeNow.tireSinkage;
+    s.sandFactor = probeNow.sandFactor;
+    const supportY = probeNow.supportY;
+
+    // Ground contact & planted jump physics (prevents wild over-jumping on bumps, berms & hills!)
     const wasAirborne = s.airborne;
-    const slopeNow = this.sampleSurfaceSlope(s.pos.x, s.pos.z, nFwdX, nFwdZ, nRightX, nRightZ, surface);
-    if (s.pos.y <= s.groundY + 0.05) {
-      if (wasAirborne && s.airTime > 0.32 && s.vel.y < -2.6) {
-        s.landedImpact = Math.min(1.6, Math.abs(s.vel.y) / 9.2);
-        s.suspensionVel += Math.min(6.4, Math.abs(s.vel.y) * 0.52);
+    const sampleHere = this.circuit.samples[surface.sampleIndex];
+    const onJumpRamp = Boolean(sampleHere?.isRamp || surface.isGap);
+    if (s.pos.y <= supportY + (wasAirborne ? 0.08 : 0.24)) {
+      if (wasAirborne && s.airTime > 0.28 && s.vel.y < -2.4) {
+        s.landedImpact = Math.min(1.35, Math.abs(s.vel.y) / 9.5);
+        s.suspensionVel += Math.min(4.0, Math.abs(s.vel.y) * 0.34);
         if (Math.abs(latVel) > 10) {
-          s.vel.x *= 0.88;
-          s.vel.z *= 0.88;
+          s.vel.x *= 0.89;
+          s.vel.z *= 0.89;
         } else if (s.airTime > 0.72) {
           s.cleanLandingBonus = true;
           s.miniTurboTimer = Math.max(s.miniTurboTimer, 0.85);
           s.boost = Math.min(100, s.boost + 22);
         }
       }
-      s.pos.y = s.groundY;
+      s.pos.y = supportY;
       let slopeVy = 0;
-      if (this.offRoadRoam && s.offTrack) {
-        // Real 3D terrain slope launch velocity so cresting mountain ridges catches real low-G air!
-        slopeVy = Math.tan(Math.max(-0.85, Math.min(0.85, slopeNow.slopePitch))) * Math.max(0, fwdVel);
-      } else {
+      if (onJumpRamp) {
         const flatTanLen = Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z));
         const slopeRatio = surface.tangent.y / flatTanLen;
         const alongSpeed = s.vel.x * surface.tangent.x + s.vel.z * surface.tangent.z;
-        slopeVy = alongSpeed * slopeRatio;
+        slopeVy = Math.min(7.4, Math.max(0, alongSpeed * slopeRatio));
+      } else if (this.offRoadRoam && s.offTrack) {
+        // Gentle controlled rally hops on steep desert dunes (never launches 20m into space!)
+        const rawSlopeVy = Math.tan(Math.max(-0.42, Math.min(0.42, probeNow.slopePitch))) * Math.max(0, fwdVel);
+        slopeVy = Math.min(3.8, Math.max(0, rawSlopeVy * 0.42));
+      } else {
+        // Planted tarmac/shoulder tracking: follow hill crests smoothly without unwanted launch!
+        const flatTanLen = Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z));
+        const slopeRatio = surface.tangent.y / flatTanLen;
+        const alongSpeed = s.vel.x * surface.tangent.x + s.vel.z * surface.tangent.z;
+        slopeVy = Math.min(1.6, Math.max(0, alongSpeed * slopeRatio * 0.55));
       }
       if (surface.isGap && s.vel.y > 0) {
         s.airborne = true;
@@ -676,34 +1030,53 @@ export class PlayerVehiclePhysics {
         s.airborne = false;
         s.airTime = 0;
       }
-    } else if (s.pos.y > s.groundY + 0.85) {
+    } else if (s.pos.y > supportY + 0.36) {
       s.airborne = true;
       s.airTime += dt;
     }
 
-    // Extra dramatic lift kick right at the crest of The Jump lip so airtime reliably hits ~2.0s!
-    if (surface.isGap && s.airTime < 0.08 && s.vel.y < 5.2 && Math.hypot(s.vel.x, s.vel.z) > 25) {
-      const lipBoost = Math.min(7.2, Math.hypot(s.vel.x, s.vel.z) * 0.115);
+    // Controlled lift kick strictly at the crest of The Jump lip (~2.0s airtime, crisp height!)
+    if (surface.isGap && s.airTime < 0.08 && s.vel.y < 5.0 && Math.hypot(s.vel.x, s.vel.z) > 25) {
+      const lipBoost = Math.min(6.4, Math.hypot(s.vel.x, s.vel.z) * 0.105);
       s.vel.y = Math.max(s.vel.y, lipBoost);
       s.airborne = true;
     }
 
-    // Automatic anti-stuck watchdog: if actively pushing throttle/brake while pinned dead against a wall
+    // Automatic anti-stuck watchdog: escape wall pins, obstacle wedges, sunken mesh traps, or sand bogs fast!
     const tryingToMove = input.throttle > 0.35 || input.brake > 0.35;
-    const pinnedAtWall = !this.offRoadRoam && Math.abs(surface.lateralOffset) >= safeWallLimit - 1.1;
-    if (tryingToMove && Math.hypot(s.vel.x, s.vel.z) < 2.2 && (pinnedAtWall || s.pos.y < s.groundY - 0.15)) {
+    if (tryingToMove && !surface.isGap && Math.hypot(s.vel.x, s.vel.z) < 2.2) {
       this.stuckTimer += dt;
-      if (this.stuckTimer > 1.05) {
+      if (this.stuckTimer > 0.65) {
         const pullSign = surface.lateralOffset >= 0 ? -1 : 1;
         const flatTanLen = Math.max(0.01, Math.hypot(surface.tangent.x, surface.tangent.z));
         const tx = surface.tangent.x / flatTanLen;
         const tz = surface.tangent.z / flatTanLen;
-        s.pos.x += surface.right.x * pullSign * 3.8;
-        s.pos.z += surface.right.z * pullSign * 3.8;
-        s.pos.y = Math.max(s.pos.y, surface.groundY + 0.35);
-        s.yaw = Math.atan2(-tx, -tz);
-        s.vel.x = tx * 14;
-        s.vel.z = tz * 14;
+        if (!this.offRoadRoam) {
+          s.pos.x += surface.right.x * pullSign * 3.8;
+          s.pos.z += surface.right.z * pullSign * 3.8;
+          s.yaw = Math.atan2(-tx, -tz);
+          s.vel.x = tx * 14;
+          s.vel.z = tz * 14;
+        } else {
+          // In free-roam gently clear obstacle & push forward along heading
+          s.pos.x += nFwdX * 2.2;
+          s.pos.z += nFwdZ * 2.2;
+          s.vel.x = nFwdX * 12;
+          s.vel.z = nFwdZ * 12;
+        }
+        const escProbe = this.probeVehicleGround(
+          s.pos.x,
+          s.pos.y + 1.0,
+          s.pos.z,
+          s.yaw,
+          surface.sampleIndex,
+          12,
+          1,
+          0,
+          0
+        );
+        s.pos.y = Math.max(s.pos.y, escProbe.supportY + 0.2);
+        s.groundY = escProbe.rawGroundY;
         s.vel.y = 0;
         this.stuckTimer = 0;
       }
@@ -714,21 +1087,21 @@ export class PlayerVehiclePhysics {
     // Spring-damper suspension compression + rough lunar regolith & brake/launch squat pulses
     if (!s.airborne) {
       const spdNow = Math.hypot(s.vel.x, s.vel.z);
-      const roughAmp = s.offTrack ? 2.4 : 0.72;
+      const roughAmp = s.offTrack || probeNow.sandFactor > 0.25 ? 1.85 : 0.65;
       const bump =
         Math.sin(s.pos.x * 0.42 + s.pos.z * 0.37) *
         Math.cos(s.pos.z * 0.29 - s.pos.x * 0.23) *
         roughAmp *
         Math.min(1.2, spdNow / 24);
-      const loadKick = input.brake * 1.15 - (s.boosting ? 0.55 : input.throttle * 0.22);
-      s.suspensionVel += (bump + loadKick) * dt * 8.0;
+      const loadKick = input.brake * 0.85 - (s.boosting ? 0.48 : input.throttle * 0.18);
+      s.suspensionVel += (bump + loadKick) * dt * 6.5;
     } else {
       // Unload suspension downward gently while airborne for full shock droop
-      s.suspensionVel += (-0.28 - s.suspensionCompression) * 9.0 * dt;
+      s.suspensionVel += (-0.22 - s.suspensionCompression) * 9.0 * dt;
     }
-    const springF = -42 * s.suspensionCompression - 7.6 * s.suspensionVel;
+    const springF = -48 * s.suspensionCompression - 8.8 * s.suspensionVel;
     s.suspensionVel += springF * dt;
-    s.suspensionCompression = Math.max(-0.34, Math.min(0.75, s.suspensionCompression + s.suspensionVel * dt));
+    s.suspensionCompression = Math.max(-0.26, Math.min(0.52, s.suspensionCompression + s.suspensionVel * dt));
 
     // Derived speed & gear readout
     s.speedMs = Math.hypot(s.vel.x, s.vel.z);
@@ -756,25 +1129,27 @@ export class PlayerVehiclePhysics {
       s.gearNum = 5;
     }
 
-    // Smooth visual chassis pitch & corner body roll aligned directly to real 3D terrain slope when off-road!
-    const baseSlopePitch = this.offRoadRoam && s.offTrack
-      ? Math.max(-0.62, Math.min(0.62, slopeNow.slopePitch))
-      : Math.atan2(surface.tangent.y, Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z)));
-    const baseSlopeRoll = this.offRoadRoam && s.offTrack
-      ? Math.max(-0.56, Math.min(0.56, slopeNow.slopeRoll))
-      : surface.right.y;
-    const targetPitch = s.airborne
+    // Separate terrain-plane alignment (for wheels/root) from dynamic chassis pitch/roll (squat/dive/lean)!
+    const slopeDamp = 1 - Math.exp(-(s.airborne ? 6.5 : 16.0) * dt);
+    const targetSlopePitch = s.airborne
       ? Math.max(-0.28, Math.min(0.32, s.vel.y * 0.032))
-      : baseSlopePitch +
-        (s.boosting ? 0.068 : input.throttle * 0.022) -
-        input.brake * 0.052;
+      : probeNow.slopePitch;
+    const targetSlopeRoll = s.airborne ? 0 : probeNow.slopeRoll;
+    s.slopePitch += (targetSlopePitch - s.slopePitch) * slopeDamp;
+    s.slopeRoll += (targetSlopeRoll - s.slopeRoll) * slopeDamp;
+
+    const targetPitch = s.airborne
+      ? targetSlopePitch
+      : probeNow.slopePitch +
+        (s.boosting ? 0.048 : input.throttle * 0.018) -
+        input.brake * 0.038;
     const rollSpeedScale = Math.min(1.25, s.speedMs / 28);
-    const slipLean = Math.max(-0.09, Math.min(0.09, latVel * 0.0085));
+    const slipLean = Math.max(-0.075, Math.min(0.075, latVel * 0.0072));
     const cornerRoll = Math.max(
-      -0.18,
-      Math.min(0.18, -this.steerSmoothed * 0.135 * rollSpeedScale + slipLean)
+      -0.145,
+      Math.min(0.145, -this.steerSmoothed * 0.11 * rollSpeedScale + slipLean)
     );
-    const targetRoll = s.airborne ? -this.steerSmoothed * 0.045 : baseSlopeRoll + cornerRoll;
+    const targetRoll = s.airborne ? -this.steerSmoothed * 0.045 : probeNow.slopeRoll + cornerRoll;
 
     const damp = 1 - Math.exp(-11.5 * dt);
     s.pitch += (targetPitch - s.pitch) * damp;

@@ -6,9 +6,11 @@ interface MinimapSvgProps {
   circuit: CraterCircuit | null;
   racers: Array<{ id: string; x: number; z: number; yaw: number; color: string; isPlayer: boolean }>;
   onExpand?: () => void;
+  size?: number;
+  compact?: boolean;
 }
 
-export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
+export function MinimapSvg({ circuit, racers, onExpand, size: ringSize = 148, compact = false }: MinimapSvgProps) {
   const mapData = useMemo(() => {
     if (!circuit || circuit.samples.length < 4) return null;
     // Tight closed-circuit radar framing showing nearby craters, landmarks, and crisp racing loop
@@ -88,12 +90,27 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
             .join(' ')
         : '';
 
+    // Tunnel ranges (e.g., Interior Bunker Tunnel on Frontier)
+    const tunnelPolylines = (circuit.config.tunnelRanges ?? []).map((tr, idx) => {
+      const startS = circuit.totalLength * tr.startFrac;
+      const endS = circuit.totalLength * tr.endFrac;
+      const ptsArr: string[] = [];
+      for (let k = 0; k <= 24; k++) {
+        const sVal = startS + ((endS - startS) * k) / 24;
+        const smp = circuit.getSampleAtS(sVal);
+        const p = toSvg(smp.position.x, smp.position.z);
+        ptsArr.push(`${k === 0 ? 'M' : 'L'} ${p.sx.toFixed(1)} ${p.sy.toFixed(1)}`);
+      }
+      return { key: `mt_${idx}`, d: ptsArr.join(' ') };
+    });
+
     const scaleBarPx = Math.max(18, Math.min(48, 500 * scale));
 
     return {
       size,
       topoUrl,
       pts,
+      tunnelPolylines,
       toSvg,
       startPt: s0,
       startAngleDeg,
@@ -119,37 +136,27 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
 
   const innerContent = (
     <>
-      {/* Subtle header tag showing track name + Tab shortcut */}
-      <div className="absolute top-1.5 left-2 right-2 flex items-center justify-between pointer-events-none z-10">
-        <span className="font-mono-hud text-[8.5px] font-bold tracking-[0.14em] text-[#EFE6D4]/90 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] truncate">
-          {mapData.name}
-        </span>
-        {onExpand && (
-          <span className="font-mono-hud text-[8px] font-bold tracking-[0.1em] text-[#F2C200] bg-[#0D0A08]/90 border border-[#F2C200]/45 px-1 leading-tight group-hover:bg-[#F2C200] group-hover:text-[#0D0A08] transition-colors">
-            TAB
+      {!compact && (
+        <div className="absolute -top-2.5 left-1/2 -translate-x-1/2 pointer-events-none z-20 flex items-center gap-1 bg-[#101218]/66 border border-white/25 rounded-full px-2 py-[2px] leading-none">
+          <span className="w-1.5 h-1.5 rounded-full bg-[#35D9FA]" aria-hidden="true" />
+          <span className="font-mono-hud text-[7.5px] font-bold tracking-[0.12em] text-white/92 whitespace-nowrap tabular-nums">
+            {playerAlt >= 0 ? `+${playerAlt}` : playerAlt}M
           </span>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Live elevation & scale footer */}
-      <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between pointer-events-none z-10 font-mono-hud text-[7.5px] tracking-[0.1em] text-[#EFE6D4]/80">
-        <span className="bg-[#0D0A08]/75 px-1 tabular-nums">
-          ALT {playerAlt >= 0 ? `+${playerAlt}` : playerAlt}M
-        </span>
-        <span className="flex items-center gap-1 bg-[#0D0A08]/75 px-1">
-          <span
-            className="inline-block h-[2px] bg-[#EFE6D4]/85"
-            style={{ width: `${Math.round(mapData.scaleBarPx)}px` }}
-          />
-          500M
-        </span>
-      </div>
+      {!compact && onExpand && (
+        <div className="absolute -bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1 pointer-events-none z-20 bg-[#101218]/62 border border-white/22 rounded-full px-2 py-[1.5px] leading-none font-mono-hud text-[7px] font-bold tracking-[0.12em] text-white/82 whitespace-nowrap">
+          <span>TAB</span>
+          <span className="text-[#35D9FA]">MAP</span>
+        </div>
+      )}
 
       <svg
         viewBox={`0 0 ${mapData.size} ${mapData.size}`}
-        className="w-full h-full overflow-hidden rounded-[1px]"
+        className="w-full h-full overflow-hidden rounded-full"
       >
-        {/* NASA/Mars-Surveyor hillshaded topographic contour terrain raster */}
+        {/* Subtle translucent hillshaded terrain backdrop */}
         {mapData.topoUrl && (
           <image
             href={mapData.topoUrl}
@@ -158,27 +165,28 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
             width={mapData.size}
             height={mapData.size}
             preserveAspectRatio="none"
+            opacity="0.34"
           />
         )}
 
-        {/* Subtle Apollo radar crosshair reticle */}
-        <g stroke="#EFE6D4" strokeOpacity="0.14" strokeWidth="0.6" aria-hidden="true">
-          <line x1={half} y1="14" x2={half} y2={mapData.size - 14} strokeDasharray="3 4" />
-          <line x1="8" y1={half} x2={mapData.size - 8} y2={half} strokeDasharray="3 4" />
-          <circle cx={half} cy={half} r={half - 16} fill="none" strokeDasharray="2 5" />
+        {/* Delicate Horizon-style radar ring & crosshair */}
+        <g stroke="#FFFFFF" strokeOpacity="0.18" strokeWidth="0.6" aria-hidden="true">
+          <line x1={half} y1="12" x2={half} y2={mapData.size - 12} strokeDasharray="2 4" />
+          <line x1="12" y1={half} x2={mapData.size - 12} y2={half} strokeDasharray="2 4" />
+          <circle cx={half} cy={half} r={half - 14} fill="none" strokeOpacity="0.14" />
         </g>
 
-        {/* Horizon planet orientation marker */}
-        <g transform={`translate(${half}, 18)`} aria-hidden="true">
-          <polygon points="0,-3.8 -2.8,1.5 2.8,1.5" fill={mapData.accent} />
+        {/* Minimal cardinal/horizon orientation pip */}
+        <g transform={`translate(${half}, 15)`} aria-hidden="true">
+          <polygon points="0,-3.2 -2.3,1.2 2.3,1.2" fill="#FFFFFF" fillOpacity="0.82" />
           <text
             x="0"
-            y="7.5"
+            y="6.8"
             textAnchor="middle"
-            fill="#EFE6D4"
-            fillOpacity="0.72"
+            fill="#FFFFFF"
+            fillOpacity="0.68"
             fontFamily="'JetBrains Mono', ui-monospace, monospace"
-            fontSize="5.2"
+            fontSize="4.8"
             fontWeight="700"
             letterSpacing="0.8"
           >
@@ -186,7 +194,7 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
           </text>
         </g>
 
-        {/* Highlighted crater rim arcs */}
+        {/* Subtle crater rim arcs */}
         {mapData.craters.map((c) => (
           <circle
             key={c.key}
@@ -194,73 +202,87 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
             cy={c.sy.toFixed(1)}
             r={c.r.toFixed(1)}
             fill="none"
-            stroke="#EFE6D4"
-            strokeOpacity="0.16"
+            stroke="#FFFFFF"
+            strokeOpacity="0.14"
             strokeWidth="0.55"
             strokeDasharray="2 3.5"
           />
         ))}
 
-        {/* Solid landmark micro-icons (domes, towers, landers, arches) */}
+        {/* Solid landmark micro-icons */}
         {mapData.landmarks.map((l) => (
           <g key={l.key} transform={`translate(${l.sx.toFixed(1)}, ${l.sy.toFixed(1)})`} aria-hidden="true">
             {l.kind === 'dome' && (
-              <circle r="2.2" fill="#0D0A08" fillOpacity="0.72" stroke="#EFE6D4" strokeOpacity="0.65" strokeWidth="0.65" />
+              <circle r="2" fill="#0B0D12" fillOpacity="0.65" stroke="#FFFFFF" strokeOpacity="0.58" strokeWidth="0.6" />
             )}
             {l.kind === 'tower' && (
-              <rect x="-1.6" y="-1.6" width="3.2" height="3.2" fill="#C75B21" stroke="#0D0A08" strokeWidth="0.5" />
+              <rect x="-1.4" y="-1.4" width="2.8" height="2.8" fill="#FFFFFF" fillOpacity="0.7" stroke="#0B0D12" strokeWidth="0.4" />
             )}
             {l.kind === 'arch' && (
-              <line x1="-2.4" y1="0" x2="2.4" y2="0" stroke="#EFE6D4" strokeOpacity="0.75" strokeWidth="1.2" />
+              <line x1="-2.2" y1="0" x2="2.2" y2="0" stroke="#FFFFFF" strokeOpacity="0.65" strokeWidth="1.1" />
             )}
             {l.kind === 'lander' && (
-              <polygon points="0,-2 2,1.6 -2,1.6" fill="#F2C200" fillOpacity="0.7" />
+              <polygon points="0,-1.8 1.8,1.5 -1.8,1.5" fill="#F2C200" fillOpacity="0.72" />
             )}
           </g>
         ))}
 
-        {/* Outer accent casing */}
+        {/* Soft outer cyan GPS glow */}
         <polygon
           points={mapData.pts}
           fill="none"
-          stroke={mapData.accent}
-          strokeOpacity="0.52"
-          strokeWidth="8.2"
+          stroke="#2ED8F8"
+          strokeOpacity="0.22"
+          strokeWidth="9.0"
           strokeLinejoin="round"
         />
-        {/* Basalt bed shadow track */}
+        {/* Crisp translucent dark road casing */}
         <polygon
           points={mapData.pts}
           fill="none"
-          stroke="#120E0C"
-          strokeWidth="5.8"
+          stroke="#0A0D12"
+          strokeOpacity="0.78"
+          strokeWidth="6.0"
           strokeLinejoin="round"
         />
-        {/* Crisp bone dust racing ribbon */}
+        {/* Bright Horizon cyan/aqua GPS route highlight */}
         <polygon
           points={mapData.pts}
           fill="none"
-          stroke="#EFE6D4"
-          strokeWidth="2.35"
-          strokeOpacity="0.94"
+          stroke="#35D9FA"
+          strokeWidth="3.0"
+          strokeOpacity="0.96"
           strokeLinejoin="round"
         />
+        {/* Covered Interior Bunker Tunnel highlight */}
+        {mapData.tunnelPolylines.map((tp) => (
+          <path
+            key={tp.key}
+            d={tp.d}
+            fill="none"
+            stroke="#F2C200"
+            strokeWidth="4.0"
+            strokeOpacity="0.9"
+            strokeDasharray="3.5 1.8"
+            strokeLinecap="round"
+          />
+        ))}
 
         {/* Jump trench dashed gap */}
         {mapData.gapD && (
-          <path d={mapData.gapD} fill="none" stroke="#0D0A08" strokeWidth="4.4" strokeDasharray="2 2" />
+          <path d={mapData.gapD} fill="none" stroke="#0A0D12" strokeWidth="4.4" strokeDasharray="2 2" />
         )}
 
-        {/* Cadmium boost pips */}
+        {/* Boost zone pips */}
         {mapData.boosts.map((b) => (
           <circle
             key={b.key}
             cx={b.sx.toFixed(1)}
             cy={b.sy.toFixed(1)}
-            r="1.75"
-            fill="#F2C200"
-            stroke="#0D0A08"
-            strokeWidth="0.55"
+            r="1.7"
+            fill="#F51B7C"
+            stroke="#FFFFFF"
+            strokeWidth="0.6"
           />
         ))}
 
@@ -268,19 +290,19 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
         <g
           transform={`translate(${mapData.lipPt.sx.toFixed(1)}, ${mapData.lipPt.sy.toFixed(1)}) rotate(${mapData.lipAngleDeg.toFixed(1)})`}
         >
-          <polygon points="4.6,0 -2.4,-3 -0.9,0 -2.4,3" fill={mapData.secondary} stroke="#0D0A08" strokeWidth="0.55" />
+          <polygon points="4.6,0 -2.4,-3 -0.9,0 -2.4,3" fill="#FFFFFF" stroke="#0A0D12" strokeWidth="0.6" />
         </g>
 
         {/* Oriented checkered start/finish tick */}
         <g
           transform={`translate(${mapData.startPt.sx.toFixed(1)}, ${mapData.startPt.sy.toFixed(1)}) rotate(${mapData.startAngleDeg.toFixed(1)})`}
         >
-          <rect x="-2" y="-6.2" width="4" height="12.4" fill="#0D0A08" stroke="#EFE6D4" strokeWidth="0.55" />
-          <rect x="-1.6" y="-5.8" width="1.6" height="2.9" fill="#EFE6D4" />
-          <rect x="0" y="-2.9" width="1.6" height="2.9" fill="#EFE6D4" />
-          <rect x="-1.6" y="0" width="1.6" height="2.9" fill="#EFE6D4" />
-          <rect x="0" y="2.9" width="1.6" height="2.9" fill="#EFE6D4" />
-          <rect x="-2" y="-8" width="4" height="1.8" fill={mapData.accent} />
+          <rect x="-2" y="-6.2" width="4" height="12.4" fill="#0A0D12" stroke="#FFFFFF" strokeWidth="0.55" />
+          <rect x="-1.6" y="-5.8" width="1.6" height="2.9" fill="#FFFFFF" />
+          <rect x="0" y="-2.9" width="1.6" height="2.9" fill="#FFFFFF" />
+          <rect x="-1.6" y="0" width="1.6" height="2.9" fill="#FFFFFF" />
+          <rect x="0" y="2.9" width="1.6" height="2.9" fill="#FFFFFF" />
+          <rect x="-2" y="-8" width="4" height="1.8" fill="#F51B7C" />
         </g>
 
         {/* Rival markers drawn beneath player arrow */}
@@ -292,13 +314,13 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
             const sy = Math.max(5, Math.min(mapData.size - 5, p.sy));
             return (
               <g key={r.id} transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}>
-                <circle r="4.6" fill="#0D0A08" fillOpacity="0.82" />
-                <circle r="3.1" fill={r.color} stroke="#EFE6D4" strokeOpacity="0.8" strokeWidth="0.8" />
+                <circle r="4.4" fill="#0A0D12" fillOpacity="0.72" />
+                <circle r="2.9" fill="#FFFFFF" fillOpacity="0.92" stroke={r.color} strokeWidth="0.9" />
               </g>
             );
           })}
 
-        {/* Player directional chevron arrow with radar halo ring (clamped inside radar when way off-road!) */}
+        {/* Crisp white Horizon player arrow with cyan radar halo */}
         {player && (() => {
           const p = mapData.toSvg(player.x, player.z);
           const sx = Math.max(7, Math.min(mapData.size - 7, p.sx));
@@ -306,14 +328,14 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
           const deg = (-player.yaw * 180) / Math.PI;
           return (
             <g key={player.id} transform={`translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`}>
-              <circle className="radar-halo" r="6.2" fill="none" stroke="#F2C200" strokeWidth="1.2" />
+              <circle className="radar-halo" r="6.2" fill="none" stroke="#35D9FA" strokeWidth="1.2" />
               <g transform={`rotate(${deg.toFixed(1)})`}>
                 <polygon
-                  points="0,-8 5.2,5.4 0,2.5 -5.2,5.4"
-                  fill="#F2C200"
-                  stroke="#0D0A08"
+                  points="0,-8.5 5.4,5.6 0,2.4 -5.4,5.6"
+                  fill="#FFFFFF"
+                  stroke="#0A0D12"
                   strokeWidth="1.4"
-                  strokeLinejoin="miter"
+                  strokeLinejoin="round"
                 />
               </g>
             </g>
@@ -332,10 +354,12 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
           e.currentTarget.blur();
           onExpand();
         }}
-        className="group relative obsidian-glass corner-ticks-subtle border border-[#EFE6D4]/30 p-1 text-left pointer-events-auto cursor-pointer hover:border-[#F2C200] transition-colors"
-        style={{ width: 178, height: 178 }}
+        className={`group relative rounded-full p-[2px] text-left pointer-events-auto cursor-pointer hover:border-[#35D9FA] transition-colors shrink-0 ${
+          compact ? 'bg-[#0A0D12]/48 border border-white/42' : 'az-minimap-ring'
+        }`}
+        style={{ width: ringSize, height: ringSize }}
         aria-label={`Open tactical map for ${mapData.name} (Tab)`}
-        title="Open tactical map [TAB]"
+        title="Open full interior map [TAB]"
       >
         {innerContent}
       </button>
@@ -344,8 +368,10 @@ export function MinimapSvg({ circuit, racers, onExpand }: MinimapSvgProps) {
 
   return (
     <div
-      className="relative obsidian-glass corner-ticks-subtle border border-[#EFE6D4]/30 p-1 text-left"
-      style={{ width: 178, height: 178 }}
+      className={`relative rounded-full p-[2px] text-left shrink-0 ${
+        compact ? 'bg-[#0A0D12]/48 border border-white/42' : 'az-minimap-ring'
+      }`}
+      style={{ width: ringSize, height: ringSize }}
       aria-label="Track minimap"
     >
       {innerContent}

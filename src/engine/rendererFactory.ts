@@ -18,6 +18,36 @@ export interface RendererHandle {
   gpuName: string;
   maxAnisotropy: number;
   afterDraw: (cb: () => void) => number;
+  detachContextListeners?: () => void;
+}
+
+export interface AdaptiveRendererOptions {
+  resolveInitialPixelRatio?: (isSoftwareGl: boolean, isIntegratedGpu: boolean) => number;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
+}
+
+function readGpuInfoFromContext(gl: WebGLRenderingContext | WebGL2RenderingContext | null): {
+  gpuName: string;
+  isSoftwareGl: boolean;
+  isIntegratedGpu: boolean;
+} {
+  if (!gl) {
+    return { gpuName: 'Unknown', isSoftwareGl: true, isIntegratedGpu: true };
+  }
+  try {
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpuName = String(gl.getParameter(param) || 'Unknown');
+    const isSoftwareGl = isSoftwareRendererName(gpuName);
+    // Brave Shields can mask UNMASKED_RENDERER_WEBGL as "Unknown" or empty:
+    // default safely to lean hardware (integrated) instead of triggering software-GL stalls!
+    const isUnknown = !gpuName || gpuName === 'Unknown';
+    const isIntegratedGpu = isSoftwareGl || isUnknown || isIntegratedRendererName(gpuName);
+    return { gpuName, isSoftwareGl, isIntegratedGpu };
+  } catch {
+    return { gpuName: 'Unknown', isSoftwareGl: true, isIntegratedGpu: true };
+  }
 }
 
 export function detectGpuInfo(): {
@@ -27,19 +57,9 @@ export function detectGpuInfo(): {
 } {
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) {
-      return { gpuName: 'Unknown', isSoftwareGl: true, isIntegratedGpu: true };
-    }
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpuName = String(gl.getParameter(param) || 'Unknown');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    const isSoftwareGl = isSoftwareRendererName(gpuName);
-    // Brave Shields can mask UNMASKED_RENDERER_WEBGL as "Unknown" or empty:
-    // default safely to lean hardware (integrated) instead of triggering software-GL stalls!
-    const isUnknown = !gpuName || gpuName === 'Unknown';
-    const isIntegratedGpu = isSoftwareGl || isUnknown || isIntegratedRendererName(gpuName);
-    return { gpuName, isSoftwareGl, isIntegratedGpu };
+    const info = readGpuInfoFromContext(gl);
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    return info;
   } catch {
     return { gpuName: 'Unknown', isSoftwareGl: true, isIntegratedGpu: true };
   }
@@ -74,14 +94,34 @@ export function detectSoftwareWebGL(): boolean {
  * Software WebGL (headless Chromium / SwiftShader) enables fenceSync pacing.
  */
 export async function createAdaptiveRenderer(
-  container: HTMLElement
+  container: HTMLElement,
+  options?: AdaptiveRendererOptions
 ): Promise<RendererHandle> {
-  const { gpuName, isSoftwareGl, isIntegratedGpu } = detectGpuInfo();
   const width = Math.max(1, container.clientWidth || window.innerWidth);
   const height = Math.max(1, container.clientHeight || window.innerHeight);
 
+  // Create a single WebGL2 canvas/context (avoids throwaway boot context creation + loseContext stall).
+  // Disable MSAA & stencil: iGPUs gain huge memory-bandwidth savings, and discrete GPUs render 3D into
+  // EffectComposer's non-MSAA HalfFloat RT anyway.
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: true,
+    stencil: false,
+    premultipliedAlpha: true,
+    preserveDrawingBuffer: false,
+    failIfMajorPerformanceCaveat: false,
+    powerPreference: 'high-performance',
+  });
+  const { gpuName, isSoftwareGl, isIntegratedGpu } = readGpuInfoFromContext(gl);
+
   const webgl = new THREE.WebGLRenderer({
-    antialias: !isSoftwareGl,
+    canvas,
+    context: gl ?? undefined,
+    antialias: false,
+    alpha: false,
+    stencil: false,
     powerPreference: 'high-performance',
   });
   // Avoid synchronous gl.getProgramInfoLog()/getShaderInfoLog() stalls on every first draw in production
@@ -90,15 +130,34 @@ export async function createAdaptiveRenderer(
   webgl.toneMapping = THREE.ACESFilmicToneMapping;
   // Balanced for obsidian lunar PMREM + harsh Apollo sun + ACES highlight roll-off (tames headlight glare)
   webgl.toneMappingExposure = 1.02;
-  webgl.setPixelRatio(
-    isSoftwareGl ? 1 : isIntegratedGpu ? 0.85 : Math.min(window.devicePixelRatio || 1, 2)
-  );
+  const resolvedInitialPr = options?.resolveInitialPixelRatio
+    ? options.resolveInitialPixelRatio(isSoftwareGl, isIntegratedGpu)
+    : isSoftwareGl
+      ? 1
+      : isIntegratedGpu
+        ? 0.7
+        : Math.min(window.devicePixelRatio || 1, 2);
+  webgl.setPixelRatio(resolvedInitialPr);
   webgl.setSize(width, height);
   webgl.shadowMap.enabled = !isSoftwareGl && !isIntegratedGpu;
   webgl.shadowMap.autoUpdate = !isSoftwareGl && !isIntegratedGpu;
   // PCFShadowMap is the active r188 shadow filter (PCFSoftShadowMap was deprecated in r186)
   webgl.shadowMap.type = THREE.PCFShadowMap;
   container.appendChild(webgl.domElement);
+
+  const onContextLost = (e: Event) => {
+    e.preventDefault();
+    options?.onContextLost?.();
+  };
+  const onContextRestored = () => {
+    options?.onContextRestored?.();
+  };
+  webgl.domElement.addEventListener('webglcontextlost', onContextLost, false);
+  webgl.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
+  const detachContextListeners = () => {
+    webgl.domElement.removeEventListener('webglcontextlost', onContextLost, false);
+    webgl.domElement.removeEventListener('webglcontextrestored', onContextRestored, false);
+  };
 
   const maxAnisotropy =
     isSoftwareGl ? 1 : isIntegratedGpu ? 4 : Math.min(8, webgl.capabilities.getMaxAnisotropy());
@@ -139,5 +198,6 @@ export async function createAdaptiveRenderer(
     gpuName,
     maxAnisotropy,
     afterDraw,
+    detachContextListeners,
   };
 }

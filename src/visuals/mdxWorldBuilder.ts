@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { CraterCircuit } from '../track/circuit';
+import {
+  createRoadRibbonGroundQuery,
+  createWorldGroundSampler,
+} from '../track/meshRaycaster';
 import { createMdxTextures } from './mdxTextures';
 import type { ProceduralTexturePack } from './textures';
 import type { BoostZone, BuildWorldOptions, SolidCollisionResult, WorldCollider, WorldHandles, WorldLandmarkPin } from './worldBuilder';
@@ -63,18 +67,121 @@ function ridged2(x: number, z: number): number {
   return v;
 }
 
-// Zero-loop dual-wave analytical water caustics (20x faster than Voronoi loops on Brave/ANGLE/SwiftShader!)
+// Zero-loop dual-wave analytical water caustics (no pow(), crisp intersecting light webs on iGPU!)
 const MDX_CAUSTICS_GLSL = `
   float mdxCaustics(vec2 xz) {
-    vec2 p1 = xz * 0.62 + vec2(uTime * 0.48, -uTime * 0.34);
-    vec2 p2 = xz * 0.94 + vec2(-uTime * 0.38, uTime * 0.54) + vec2(1.7, 2.3);
-    float w1 = sin(p1.x + sin(p1.y * 0.9) * 1.15) * cos(p1.y + cos(p1.x * 0.8) * 1.05);
-    float w2 = sin(p2.x - cos(p2.y * 1.1) * 1.05) * cos(p2.y + sin(p2.x * 0.9) * 1.15);
-    float ridge1 = 1.0 - abs(w1);
-    float ridge2 = 1.0 - abs(w2);
-    return clamp(pow(max(0.0, ridge1), 4.0) * 0.72 + pow(max(0.0, ridge2), 4.0) * 0.62, 0.0, 1.35);
+    vec2 p1 = xz * 0.72 + vec2(uTime * 0.54, -uTime * 0.38);
+    vec2 p2 = xz * 1.08 + vec2(-uTime * 0.44, uTime * 0.62) + vec2(1.7, 2.3);
+    float w1 = sin(p1.x + sin(p1.y * 0.95) * 1.18) * cos(p1.y + cos(p1.x * 0.88) * 1.08);
+    float w2 = sin(p2.x - cos(p2.y * 1.12) * 1.08) * cos(p2.y + sin(p2.x * 0.92) * 1.18);
+    float r1 = max(0.0, 1.0 - abs(w1));
+    float r2 = max(0.0, 1.0 - abs(w2));
+    float r1s = r1 * r1;
+    float r2s = r2 * r2;
+    return clamp(r1s * r1s * 0.88 + r2s * r2s * 0.76 + r1s * r2s * 0.35, 0.0, 1.65);
   }
 `;
+
+// Shared analytical desert GI bounce, warm Fresnel rim, zero-RT wet SSR sheen, and valley height fog
+const MDX_WORLD_LIGHT_GLSL = `
+  vec3 mdxCanyonGI(vec3 N, vec3 albedo) {
+    float skyHem = N.y * 0.5 + 0.5;
+    vec3 coolSky = vec3(0.11, 0.18, 0.28);
+    vec3 warmSand = vec3(0.32, 0.145, 0.058);
+    return albedo * mix(warmSand, coolSky, skyHem) * 0.38;
+  }
+  vec3 mdxFresnelRim(vec3 N, vec3 V, vec3 L, float strength) {
+    float ndotv = clamp(dot(N, V), 0.0, 1.0);
+    float inv = 1.0 - ndotv;
+    float fres = inv * inv * inv;
+    float sunWrap = 0.26 + 0.74 * clamp(dot(-V, L) * 0.55 + 0.45, 0.0, 1.0);
+    return vec3(1.08, 0.56, 0.22) * (fres * sunWrap * strength);
+  }
+  vec3 mdxWetSsr(vec3 N, vec3 V, vec3 L, float wet) {
+    if (wet <= 0.01) return vec3(0.0);
+    vec3 R = reflect(-V, N);
+    float ndotv = clamp(dot(N, V), 0.0, 1.0);
+    float inv = 1.0 - ndotv;
+    float fres = (0.14 + 0.86 * inv * inv * inv) * wet;
+    vec3 skyTint = mix(vec3(0.72, 0.34, 0.14), vec3(0.18, 0.38, 0.54), smoothstep(0.02, 0.48, max(0.0, R.y)));
+    float sunGlow = max(0.0, dot(R, L));
+    float s2 = sunGlow * sunGlow;
+    skyTint += vec3(0.95, 0.55, 0.24) * (s2 * s2 * 0.48);
+    return skyTint * (fres * 0.46);
+  }
+  float mdxHeightFogFactor(vec3 wp, vec3 camPos, float waterY) {
+    float dist = length(wp - camPos);
+    float hLow = exp(-max(0.0, (wp.y - waterY) * 0.032));
+    float hCam = exp(-max(0.0, (camPos.y - waterY) * 0.024));
+    float density = 0.0020 * (0.5 * (hLow + hCam));
+    return clamp(1.0 - exp(-dist * density), 0.0, 0.46);
+  }
+`;
+
+// Generates a tiny 64x64 soft radial contact-shadow sprite texture (zero external deps, 1-draw-call grounding!)
+function makeContactShadowTex(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  grad.addColorStop(0.0, 'rgba(26, 12, 5, 0.62)');
+  grad.addColorStop(0.45, 'rgba(32, 15, 7, 0.36)');
+  grad.addColorStop(0.78, 'rgba(40, 19, 9, 0.12)');
+  grad.addColorStop(1.0, 'rgba(40, 19, 9, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Builds a single 3-blade curved desert scrub/grass tuft for 1-draw-call GPU wind shader (0 colliders!)
+function buildDesertScrubGeometry(): THREE.BufferGeometry {
+  const bladeCount = 5;
+  const segsY = 3;
+  const verts: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  let vBase = 0;
+
+  for (let b = 0; b < bladeCount; b++) {
+    const ang = (b / bladeCount) * Math.PI * 2 + (b % 2) * 0.25;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const lean = 0.28 + (b % 3) * 0.14;
+    const h = 0.58 + (b % 3) * 0.22;
+    const w0 = 0.075 + (b % 2) * 0.025;
+
+    for (let s = 0; s <= segsY; s++) {
+      const t = s / segsY;
+      const w = w0 * (1.0 - t * 0.88);
+      const out = lean * t * t;
+      const y = h * t;
+      const px = ca * out;
+      const pz = sa * out;
+      const tx = -sa * w;
+      const tz = ca * w;
+      verts.push(px - tx, y, pz - tz);
+      uvs.push(0, t);
+      verts.push(px + tx, y, pz + tz);
+      uvs.push(1, t);
+    }
+    for (let s = 0; s < segsY; s++) {
+      const i0 = vBase + s * 2;
+      indices.push(i0, i0 + 1, i0 + 2, i0 + 1, i0 + 3, i0 + 2);
+    }
+    vBase += (segsY + 1) * 2;
+  }
+
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setIndex(indices);
+  g.computeVertexNormals();
+  return g;
+}
 
 // Builds a heavily cracked, chipped, angular sandstone boulder with baked cavity AO attribute!
 function buildCrackedBoulderGeometry(seed: number, detail: number): THREE.BufferGeometry {
@@ -221,13 +328,16 @@ export function buildMdxWorld(
     circuit.config.sunOffset.z
   ).normalize();
 
-  // Shared live shader uniforms across floor, boulders, cliffs, water, flags, and shafts
+  // Shared live shader uniforms across floor, boulders, cliffs, water, flags, scrub, and shafts
+  const fogHex = circuit.config.fogHex ?? 0xd89b65;
   const sharedUniforms = {
     uTime: { value: 0 },
     uSunDir: { value: sunDirVec.clone() },
     uStreamCenter: { value: new THREE.Vector2(crossing.x, crossing.z) },
     uStreamHalfSize: { value: new THREE.Vector2(crossing.halfWidth, crossing.halfLength) },
     uWaterY: { value: crossing.waterY },
+    uFogColorLin: { value: new THREE.Color(fogHex) },
+    uFogDensity: { value: circuit.config.fogDensity ?? 0.00108 },
   };
 
   // Warm golden dusty horizon fog so every receding cliff layer melts into heat & dust!
@@ -335,7 +445,7 @@ export function buildMdxWorld(
   const rng = mulberry32(202604);
   const n = circuit.samples.length;
 
-  // ── 1. Golden Hour Desert Sky Dome (pale warm blue zenith -> dusty orange horizon!) ──
+  // ── 1. Golden Hour Desert Sky Dome (Single-Scattering Rayleigh/Mie + 3-Layer Backlit Volumetric Clouds!) ──
   const skyGeo = track(new THREE.SphereGeometry(4800, isLight ? 24 : 44, isLight ? 14 : 28));
   const skyMat = track(
     new THREE.ShaderMaterial({
@@ -354,36 +464,125 @@ export function buildMdxWorld(
         uniform vec3 uSunDir;
         uniform float uTime;
         varying vec3 vDir;
+
+        float skyHash(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.5);
+          return fract(p.x * p.y);
+        }
+        float skyNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), f.x),
+            mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        float skyFbm3(vec2 p) {
+          float v = skyNoise(p) * 0.56;
+          p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.07 + vec2(4.3, -2.9);
+          v += skyNoise(p) * 0.29;
+          p = mat2(0.80, -0.60, 0.60, 0.80) * p * 2.18 + vec2(-3.1, 5.7);
+          v += skyNoise(p) * 0.15;
+          return v;
+        }
+        float hgPhase(float cosTheta, float g) {
+          float g2 = g * g;
+          float denom = max(0.06, 1.0 + g2 - 2.0 * g * cosTheta);
+          return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+        }
+
         void main() {
           vec3 d = normalize(vDir);
+          vec3 L = normalize(uSunDir);
           float elev = max(0.0, d.y);
+          float cosTheta = dot(d, L);
 
-          // Pale warm muted blue at top -> dusty cream peach -> hazy dusty orange horizon (linear HDR values!)
-          vec3 horizonCol = vec3(0.68, 0.30, 0.11);
-          vec3 dustyMid   = vec3(0.68, 0.46, 0.26);
-          vec3 zenithBlue = vec3(0.18, 0.34, 0.52);
+          // Crisp cinematic desert sky: rich cerulean zenith -> luminous azure -> peach-gold horizon (no muddy grey band!)
+          float airmass = exp(-elev * 5.8);
+          float upperAirmass = exp(-elev * 2.15);
+          vec3 zenithBlue = vec3(0.052, 0.195, 0.51);
+          vec3 upperAzure = vec3(0.19, 0.44, 0.72);
+          vec3 midPeach = vec3(0.86, 0.53, 0.30);
+          vec3 horizonGold = vec3(1.18, 0.54, 0.18);
+          vec3 col = mix(zenithBlue, upperAzure, smoothstep(0.55, 0.12, elev));
+          col = mix(col, midPeach, pow(upperAirmass, 1.45) * 0.72);
+          col = mix(col, horizonGold, airmass * 0.94);
 
-          vec3 col = mix(horizonCol, dustyMid, smoothstep(0.0, 0.18, elev));
-          col = mix(col, zenithBlue, smoothstep(0.11, 0.50, elev));
+          // Clean angular brightness balance (cooler deep sky opposite the sun, golden scatter toward sun)
+          float sunSide = smoothstep(-0.35, 0.85, cosTheta);
+          col = mix(col * vec3(0.90, 0.96, 1.06), col, sunSide * 0.65 + 0.35);
 
-          // Soft dusty horizon cream haze band (no sharp blue near the distance!)
-          float hazeBand = exp(-elev * 7.8);
-          col = mix(col, vec3(0.76, 0.41, 0.17), hazeBand * 0.65);
+          // Henyey-Greenstein Mie aureole + crisp solar glow + burning core disc
+          float mieBroad = hgPhase(cosTheta, 0.74) * (0.30 + 0.95 * airmass);
+          float mieTight = hgPhase(cosTheta, 0.94) * 0.16;
+          col += vec3(1.02, 0.54, 0.22) * min(mieBroad, 1.45) * 0.48;
+          col += vec3(1.18, 0.78, 0.38) * min(mieTight, 1.9) * 0.66;
+          float sunHalo = pow(max(0.0, cosTheta), 28.0) * 0.45;
+          float sunCore = smoothstep(0.9978, 0.99945, cosTheta);
+          col += vec3(1.25, 0.76, 0.36) * sunHalo + vec3(2.85, 2.05, 1.22) * sunCore;
 
-          // Faint drifting desert dust veil wisps across low sky
-          float dustWave = 0.5 + 0.5 * sin(d.x * 7.5 + d.z * 5.2 + uTime * 0.04) * cos(d.y * 22.0 - d.x * 2.5);
-          col += vec3(0.06, 0.036, 0.015) * hazeBand * dustWave;
+          // Visible high-altitude wind-streaked cirrus + crisp sunlit/shadowed desert altocumulus RIGHT inside canyon gap!
+          if (d.y > 0.014) {
+            float gapFade = smoothstep(0.014, 0.085, d.y);
+            float highFade = smoothstep(0.04, 0.22, d.y);
+            vec2 projUv = d.xz / (d.y + 0.16);
+            vec2 drift = vec2(uTime * 0.0085, uTime * 0.0028);
 
-          // Golden-hour Mie halo + soft filmic sun disc (warm orange-white, never blowing out!)
-          float sunDot = max(0.0, dot(d, normalize(uSunDir)));
-          col += vec3(0.88, 0.45, 0.18) * pow(sunDot, 5.5) * 0.32;
-          col += vec3(0.98, 0.64, 0.30) * pow(sunDot, 28.0) * 0.48;
-          float sunCore = smoothstep(0.9974, 0.9994, sunDot);
-          col += vec3(2.1, 1.62, 1.05) * sunCore;
+            // 1) Crisp wind-streaked high cirrus veil (rose-gold backlit wisps across blue sky!)
+            vec2 cirUv = vec2(projUv.x * 1.15, projUv.y * 3.15) + drift * 0.55;
+            vec2 cirWarp = vec2(skyNoise(cirUv * 0.9 + 1.7), skyNoise(cirUv * 0.9 - 2.3)) * 0.42;
+            float cirN = skyFbm3(cirUv + cirWarp);
+            float cirDens = smoothstep(0.49, 0.74, cirN) * gapFade * 0.46;
+            vec3 cirDark = vec3(0.48, 0.36, 0.42);
+            vec3 cirLit = mix(vec3(1.06, 0.74, 0.54), vec3(1.48, 0.98, 0.56), pow(max(0.0, cosTheta), 3.0));
+            col = mix(col, mix(cirDark, cirLit, 0.62 + 0.38 * sunSide), cirDens);
+
+            // 2) Sculpted desert altocumulus cloud decks with cool violet-slate bellies & blazing golden rims
+            vec2 sunStep = L.xz * 0.18;
+            vec3 cloudAcc = vec3(0.0);
+            float cloudAlpha = 0.0;
+
+            for (int layer = 0; layer < 2; layer++) {
+              float lf = float(layer);
+              float scale = layer == 0 ? 1.55 : 2.65;
+              vec2 uv = projUv * scale + drift * (1.0 + lf * 0.45) + vec2(lf * 9.1, -lf * 5.4);
+              vec2 warp = vec2(skyNoise(uv * 0.75 + vec2(2.1, 4.7)), skyNoise(uv * 0.75 - vec2(3.8, 1.3))) - 0.5;
+              float n0 = skyFbm3(uv + warp * 0.48);
+              float thresh = layer == 0 ? 0.46 : 0.51;
+              float dens = smoothstep(thresh, thresh + 0.145, n0) * (layer == 0 ? 0.78 : 0.58) * (layer == 0 ? gapFade : highFade);
+              if (dens > 0.005) {
+                float nSun = skyFbm3(uv + warp * 0.48 + sunStep * (layer == 0 ? 1.15 : 0.85));
+                float directLit = clamp(1.0 - smoothstep(thresh - 0.05, thresh + 0.22, nSun), 0.0, 1.0);
+                // Crisp silver-lining rim around sunlit cloud edges facing the sun
+                float rim = smoothstep(0.02, 0.35, 1.0 - dens) * (0.35 + 0.65 * pow(max(0.0, cosTheta), 4.0));
+                vec3 bellyCol = mix(vec3(0.19, 0.16, 0.26), vec3(0.38, 0.24, 0.22), sunSide * 0.7);
+                vec3 bodyCol = mix(vec3(0.68, 0.47, 0.42), vec3(1.12, 0.74, 0.48), sunSide);
+                vec3 rimCol = vec3(1.52, 0.94, 0.46);
+                vec3 cCol = mix(bellyCol, bodyCol, clamp(directLit * 0.92 + 0.18, 0.0, 1.0));
+                cCol = mix(cCol, rimCol, clamp(rim * directLit * 0.95, 0.0, 0.92));
+                float w = dens * (1.0 - cloudAlpha);
+                cloudAcc += cCol * w;
+                cloudAlpha += w;
+              }
+            }
+            col = col * (1.0 - cloudAlpha * 0.88) + cloudAcc;
+          }
+
+          // Low golden desert dust haze band kissing the canyon rims
+          float hazeBand = exp(-elev * 9.5);
+          col = mix(col, vec3(0.92, 0.48, 0.21), hazeBand * 0.44);
+
+          // Subtle anti-banding dither so smooth blue->peach sky never steps at 8-bit
+          col += (skyHash(gl_FragCoord.xy) - 0.5) * 0.0055;
 
           // Below-horizon warm bounce so cracks/mirror never sample black
-          col = mix(vec3(0.28, 0.11, 0.04), col, smoothstep(-0.18, 0.04, d.y));
+          col = mix(vec3(0.32, 0.12, 0.045), col, smoothstep(-0.18, 0.035, d.y));
           gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       side: THREE.BackSide,
@@ -398,7 +597,11 @@ export function buildMdxWorld(
   // ── 2. Sculpted Canyon Floor & Worn Dirt Racing Path (darker smooth racing line + wet stream banks + caustics!) ──
   const preFloor = options?.precomputedMdxFloor;
   const floorGeo = track(new THREE.BufferGeometry());
+  let floorCross = isLight ? 14 : 20;
+  let floorVerts: Float32Array;
   if (preFloor) {
+    floorVerts = preFloor.positions;
+    floorCross = Math.max(2, Math.round(preFloor.positions.length / 3 / n));
     floorGeo.setAttribute('position', new THREE.BufferAttribute(preFloor.positions, 3));
     floorGeo.setAttribute('normal', new THREE.BufferAttribute(preFloor.normals, 3));
     floorGeo.setAttribute('uv', new THREE.BufferAttribute(preFloor.uvs, 2));
@@ -406,9 +609,8 @@ export function buildMdxWorld(
     floorGeo.computeBoundingBox();
     floorGeo.computeBoundingSphere();
   } else {
-    const floorCross = isLight ? 14 : 20;
     const floorEdgeExtra = 26;
-    const floorVerts = new Float32Array(n * floorCross * 3);
+    floorVerts = new Float32Array(n * floorCross * 3);
     const floorNorms = new Float32Array(n * floorCross * 3);
     const floorUvs = new Float32Array(n * floorCross * 2);
     const floorIndices: number[] = [];
@@ -479,11 +681,11 @@ export function buildMdxWorld(
       color: 0xffffff,
       map: mdxTex.roadAlbedo,
       normalMap: mdxTex.roadNormal,
-      normalScale: new THREE.Vector2(0.28, 0.28),
+      normalScale: new THREE.Vector2(0.46, 0.46),
       roughnessMap: mdxTex.roadRough,
       roughness: 1.0,
       metalness: 0.0,
-      envMapIntensity: 0.05,
+      envMapIntensity: 0.10,
     })
   );
   floorMat.onBeforeCompile = (shader) => {
@@ -493,13 +695,15 @@ export function buildMdxWorld(
     shader.uniforms.uWaterY = sharedUniforms.uWaterY;
     shader.uniforms.uSandMap = { value: mdxTex.sandAlbedo };
     shader.uniforms.uSunDir = sharedUniforms.uSunDir;
+    shader.uniforms.uFogColorLin = sharedUniforms.uFogColorLin;
 
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vMdxPosW;\nvarying vec2 vMdxRoadUv;')
+      .replace('#include <common>', '#include <common>\nvarying vec3 vMdxPosW;\nvarying vec3 vMdxNormW;\nvarying vec2 vMdxRoadUv;')
       .replace(
         '#include <worldpos_vertex>',
         `#include <worldpos_vertex>
         vMdxPosW = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vMdxNormW = normalize(mat3(modelMatrix) * objectNormal);
         vMdxRoadUv = uv;`
       );
 
@@ -513,7 +717,9 @@ export function buildMdxWorld(
         uniform float uWaterY;
         uniform sampler2D uSandMap;
         uniform vec3 uSunDir;
+        uniform vec3 uFogColorLin;
         varying vec3 vMdxPosW;
+        varying vec3 vMdxNormW;
         varying vec2 vMdxRoadUv;
         float mdxHash21(vec2 p) {
           p = fract(p * vec2(123.34, 456.21));
@@ -530,19 +736,57 @@ export function buildMdxWorld(
           float d = mdxHash21(i + vec2(1.0, 1.0));
           return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
         }
-        ${MDX_CAUSTICS_GLSL}`
+        ${MDX_CAUSTICS_GLSL}
+        ${MDX_WORLD_LIGHT_GLSL}`
       )
       .replace(
         '#include <map_fragment>',
         `#include <map_fragment>
         // Blend rich wind-rippled desert sand & pebbles outside the worn center groove (decode sRGB -> linear!)
-        vec3 sandRaw = texture2D(uSandMap, vMdxPosW.xz * 0.068).rgb;
+        vec2 mdxPW = vMdxPosW.xz;
+        vec2 mdxCamD = mdxPW - cameraPosition.xz;
+        float mdxDistSq = dot(mdxCamD, mdxCamD);
+        float mdxGrainFade = 1.0 / (1.0 + mdxDistSq * 0.0014);
+        float mdxRippleFade = 1.0 / (1.0 + mdxDistSq * 0.00065);
+
+        // Multi-scale procedural noise: broad canyon drift zones, warped dark mineral pockets, clumps, and foreground sand grain
+        float mdxMacroN = mdxNoise(mdxPW * 0.036);
+        float mdxPatchN = mdxNoise(mdxPW * 0.135 + vec2(3.7, -5.1) + mdxMacroN * 1.15);
+        float mdxMidN = mdxNoise(mdxPW * 0.56 + vec2(-2.3, 4.4));
+        float mdxGrainN = mdxNoise(mdxPW * 3.1 + vec2(7.1, -1.9));
+
+        vec3 sandRaw = texture2D(uSandMap, mdxPW * 0.068).rgb;
         vec3 sandTile = pow(max(sandRaw, vec3(0.0)), vec3(2.2));
-        float edgeMix = smoothstep(0.28, 0.49, abs(vMdxRoadUv.x - 0.5));
-        float macroVar = mdxNoise(vMdxPosW.xz * 0.032) * 0.24 - 0.12;
-        float gritFine = (mdxNoise(vMdxPosW.xz * 1.45) - 0.5) * 0.11;
-        diffuseColor.rgb = mix(diffuseColor.rgb, sandTile * 1.02, edgeMix * 0.85);
-        diffuseColor.rgb *= (1.0 + macroVar + gritFine);
+        float mdxLatAbs = abs(vMdxRoadUv.x - 0.5);
+        float edgeMix = smoothstep(0.24, 0.49, mdxLatAbs + (mdxPatchN - 0.5) * 0.12);
+        diffuseColor.rgb = mix(diffuseColor.rgb, sandTile * 1.02, edgeMix * 0.86);
+
+        // Texture Splatting: outer talus gravel scree & wind-blown sand drifts near cliff aprons
+        float mdxTalus = smoothstep(0.39, 0.50, mdxLatAbs + (mdxMidN - 0.5) * 0.06);
+        vec3 mdxScreeCol = mix(vec3(0.16, 0.078, 0.038), vec3(0.28, 0.135, 0.062), mdxGrainN);
+        diffuseColor.rgb = mix(diffuseColor.rgb, mdxScreeCol, mdxTalus * 0.42);
+        // Subtle cliff-foot contact AO darkening where valley walls sit on sand
+        diffuseColor.rgb *= (1.0 - mdxTalus * 0.24);
+
+        // Subtle warm-ochre to deep terracotta color variation so dry canyon sand never looks flat or plastic
+        vec3 mdxDeepTerra = vec3(0.80, 0.70, 0.65);
+        vec3 mdxWarmOchre = vec3(1.18, 1.14, 0.92);
+        vec3 mdxSandTint = mix(mdxDeepTerra, mdxWarmOchre, clamp(mdxMacroN * 0.70 + mdxMidN * 0.30, 0.0, 1.0));
+        diffuseColor.rgb *= mdxSandTint;
+
+        // Domain-warped diagonal wind ripples (patched in/out organically, distance-faded to stay moire-free on iGPU)
+        float mdxRipplePhase = dot(mdxPW, vec2(0.58, 0.81)) * 1.85 + mdxMacroN * 2.8 + mdxPatchN * 1.5;
+        float mdxRWave = sin(mdxRipplePhase);
+        float mdxRipple = mdxRWave * 0.56 + (mdxRWave * mdxRWave - 0.5) * 0.18;
+        float mdxRippleMask = smoothstep(0.28, 0.72, mdxPatchN) * (0.42 + 0.58 * edgeMix);
+        diffuseColor.rgb *= (1.0 + vec3(1.06, 0.98, 0.88) * (mdxRipple * 0.17 * mdxRippleMask * mdxRippleFade));
+
+        // Scattered dark iron-oxide / mineral gravel patches
+        float mdxMineral = smoothstep(0.56, 0.80, mdxPatchN * 0.62 + mdxMidN * 0.38);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.46, 0.38, 0.33), mdxMineral * (0.36 + 0.24 * edgeMix));
+
+        // Fine sand grain & mid-scale soil clumping (zero shimmer far away)
+        diffuseColor.rgb *= (1.0 + (mdxMidN - 0.5) * 0.17 + (mdxGrainN - 0.5) * 0.22 * mdxGrainFade);
 
         // Dark wet sand ring hugging the single shallow water crossing!
         vec2 sd = (vMdxPosW.xz - uStreamCenter) / uStreamHalfSize;
@@ -551,31 +795,73 @@ export function buildMdxWorld(
         float wetByHeight = 1.0 - smoothstep(uWaterY - 0.02, uWaterY + 0.34, vMdxPosW.y + edgeWarp * 0.09);
         float mdxWet = clamp(wetByHeight * streamEnv, 0.0, 1.0);
         // Dark wet terracotta earth makes surrounding dry orange sand look scorched!
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.28, 0.23, 0.20), mdxWet * 0.94);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.26, 0.21, 0.18), mdxWet * 0.94);
 
         // Underwater sandy bed with crisp animated sunlight caustics!
         float mdxSubmerged = smoothstep(uWaterY + 0.02, uWaterY - 0.08, vMdxPosW.y) * streamEnv;
         if (mdxSubmerged > 0.01) {
           float depthAmt = clamp((uWaterY - vMdxPosW.y) / 0.38, 0.0, 1.0);
           float cVal = mdxCaustics(vMdxPosW.xz);
-          vec3 bedTint = mix(diffuseColor.rgb, vec3(0.06, 0.22, 0.24), depthAmt * 0.38);
-          bedTint += vec3(0.42, 0.54, 0.42) * cVal * (0.28 + depthAmt * 0.42);
+          vec3 bedTint = mix(diffuseColor.rgb, vec3(0.045, 0.23, 0.27), depthAmt * 0.44);
+          bedTint += vec3(0.52, 0.72, 0.58) * cVal * (0.38 + depthAmt * 0.46);
           diffuseColor.rgb = mix(diffuseColor.rgb, bedTint, mdxSubmerged);
         }`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        // Dry desert sand is powdery matte; wet stream shoreline turns dark & damp without white blowout!
-        roughnessFactor = mix(roughnessFactor, 0.34, mdxWet * 0.88);
-        roughnessFactor = mix(roughnessFactor, 0.88, mdxSubmerged * 0.35);`
+        // Break up sunlit flat road streak via granular roughness modulation, then wet glossy shoreline!
+        roughnessFactor = clamp(roughnessFactor + (mdxMidN - 0.5) * 0.09 + (mdxGrainN - 0.5) * 0.06 * mdxGrainFade + mdxTalus * 0.06, 0.70, 0.98);
+        roughnessFactor = mix(roughnessFactor, 0.24, mdxWet * 0.90);
+        roughnessFactor = mix(roughnessFactor, 0.84, mdxSubmerged * 0.42);`
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        reflectedLight.indirectDiffuse += mdxCanyonGI(normalize(vMdxNormW), diffuseColor.rgb);`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `#include <opaque_fragment>
+        vec3 mdxFlrN = normalize(vMdxNormW);
+        vec3 mdxFlrV = normalize(cameraPosition - vMdxPosW);
+        gl_FragColor.rgb += mdxWetSsr(mdxFlrN, mdxFlrV, normalize(uSunDir), mdxWet * (1.0 - mdxSubmerged * 0.65));
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vMdxPosW, cameraPosition, uWaterY));`
       );
   };
-  floorMat.customProgramCacheKey = () => 'mdx-canyon-floor-v1';
+  floorMat.customProgramCacheKey = () => 'mdx-canyon-floor-v3';
 
   const floorMesh = new THREE.Mesh(floorGeo, floorMat);
   floorMesh.receiveShadow = true;
   worldRoot.add(floorMesh);
+
+  // Exact vertical raycaster against rendered canyon floor & sand apron triangles
+  const mdxFloorSampler = createRoadRibbonGroundQuery({
+    circuit,
+    positions: floorVerts,
+    ringCount: n,
+    cols: floorCross,
+    closedSeamRepeated: false,
+    drivableColStart: Math.floor(floorCross * 0.25),
+    drivableColEnd: Math.ceil(floorCross * 0.75),
+    skipGapRings: false,
+    ringSearchRadius: 3,
+  });
+  const mdxCombinedSampler = createWorldGroundSampler({
+    circuit,
+    roadSampler: mdxFloorSampler,
+    streamCrossing: crossing,
+  });
+  const sampleGround: typeof mdxCombinedSampler = (x, y, z, out, hint) => {
+    const ok = mdxCombinedSampler(x, y, z, out, hint);
+    if (ok && out.surface !== 'water') {
+      const q = circuit.querySurface(x, z, out.sampleIndex);
+      const isLoose = Math.abs(q.lateralOffset) > q.halfWidth * 0.84;
+      out.looseSand = isLoose;
+      out.surface = isLoose ? 'sand' : 'road';
+    }
+    return ok;
+  };
 
   // Broad warm sand basin floor sitting safely below the chasm & canyon edges so zero sky leaks underneath
   const basePlaneGeo = track(new THREE.PlaneGeometry(3400, 3400));
@@ -588,10 +874,11 @@ export function buildMdxWorld(
       color: 0xd0894f,
       map: mdxTex.sandAlbedo,
       normalMap: mdxTex.sandNormal,
+      normalScale: new THREE.Vector2(0.55, 0.55),
       roughnessMap: mdxTex.sandRough,
-      roughness: 0.97,
+      roughness: 1.0,
       metalness: 0.0,
-      envMapIntensity: 0.15,
+      envMapIntensity: 0.14,
     })
   );
   const basePlane = new THREE.Mesh(basePlaneGeo, basePlaneMat);
@@ -599,20 +886,23 @@ export function buildMdxWorld(
   basePlane.receiveShadow = false;
   worldRoot.add(basePlane);
 
-  // ── 3. Tall Layered Stratified Canyon Cliff Walls (THE BIGGEST FEATURE OF MDX!) ──
+  // ── 3. Tall Layered Stratified Canyon Cliff Walls (Hydraulic Erosion, AO, Roughness, Fresnel Rim, GI!) ──
   const cliffMat = track(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       normalMap: mdxTex.cliffNormal,
-      normalScale: new THREE.Vector2(0.32, 0.32),
-      roughness: 1.0,
+      normalScale: new THREE.Vector2(0.72, 0.72),
+      roughness: 0.94,
       metalness: 0.0,
-      envMapIntensity: 0.03,
+      envMapIntensity: 0.14,
       side: THREE.FrontSide,
     })
   );
   cliffMat.onBeforeCompile = (shader) => {
     shader.uniforms.uCliffMap = { value: mdxTex.cliffAlbedo };
+    shader.uniforms.uSunDir = sharedUniforms.uSunDir;
+    shader.uniforms.uWaterY = sharedUniforms.uWaterY;
+    shader.uniforms.uFogColorLin = sharedUniforms.uFogColorLin;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vCliffPosW;\nvarying vec3 vCliffNormW;')
       .replace(
@@ -633,6 +923,9 @@ export function buildMdxWorld(
         '#include <common>',
         `#include <common>
         uniform sampler2D uCliffMap;
+        uniform vec3 uSunDir;
+        uniform float uWaterY;
+        uniform vec3 uFogColorLin;
         varying vec3 vCliffPosW;
         varying vec3 vCliffNormW;
         float cfHash(vec2 p) {
@@ -647,7 +940,8 @@ export function buildMdxWorld(
             mix(cfHash(i + vec2(0.0, 1.0)), cfHash(i + vec2(1.0, 1.0)), f.x),
             f.y
           );
-        }`
+        }
+        ${MDX_WORLD_LIGHT_GLSL}`
       )
       .replace(
         '#include <map_fragment>',
@@ -672,30 +966,53 @@ export function buildMdxWorld(
         strataCol = mix(strataCol, cTan, smoothstep(0.50, 0.92, band2) * 0.58);
         strataCol = mix(strataCol, cUmber, smoothstep(0.76, 0.99, band3) * 0.42);
 
-        // Soft vertical weathering crevices (avoids aliased stripes on steep faces!)
+        // Soft vertical weathering crevices + Hydraulic Erosion rainwater drainage gullies & desert varnish!
         float vf = abs(sin(along * 0.085 + cfNoise(vec2(along * 0.04, sy * 0.03)) * 2.1));
-        float crackAO = 1.0 - pow(1.0 - min(1.0, vf * 2.8), 2.0) * 0.34;
-        // Under-ledge crevice darkening on overhangs / lower cliff base dust accumulation
+        float crackAO = 1.0 - (1.0 - min(1.0, vf * 2.8)) * (1.0 - min(1.0, vf * 2.8)) * 0.34;
+        float gullyWave = abs(sin(along * 0.19 + cfNoise(vec2(along * 0.05, vCliffPosW.y * 0.018)) * 3.1));
+        float g1 = max(0.0, 1.0 - gullyWave * 3.4);
+        float gullyMask = g1 * g1 * smoothstep(-0.25, 0.55, 1.0 - abs(nw.y));
+        // Under-ledge crevice darkening on overhangs / cliff foot contact AO
         float overhangAO = smoothstep(-0.65, 0.32, nw.y);
         float texLuma = clamp(dot(texWall, vec3(0.34, 0.46, 0.20)), 0.05, 0.55);
-        vec3 rockCol = mix(texWall, strataCol * (0.72 + texLuma * 0.92), 0.78) * crackAO * (0.64 + 0.36 * overhangAO);
+        vec3 rockCol = mix(texWall, strataCol * (0.72 + texLuma * 0.92), 0.72) * crackAO * (0.64 + 0.36 * overhangAO);
+        // Mineral desert varnish stain darkens vertical rainwater erosion gullies
+        rockCol = mix(rockCol, rockCol * vec3(0.42, 0.31, 0.26), gullyMask * 0.62);
 
-        // Sun-baked orange sand settled onto flat ledges & cliff benches
-        float ledgeDust = smoothstep(0.42, 0.88, nw.y);
-        rockCol = mix(rockCol, vec3(0.44, 0.185, 0.068), ledgeDust * 0.65);
-        // Dust coating low cliff bases
-        float baseDust = 1.0 - smoothstep(0.0, 12.0, vCliffPosW.y);
-        rockCol = mix(rockCol, vec3(0.42, 0.175, 0.065), baseDust * 0.36);
+        // Texture Splatting: sun-baked orange sand settled onto flat ledges & alluvial talus dust at bases
+        float ledgeDust = smoothstep(0.40, 0.86, nw.y);
+        rockCol = mix(rockCol, vec3(0.44, 0.185, 0.068), ledgeDust * 0.68);
+        float baseDust = 1.0 - smoothstep(-1.0, 13.5, vCliffPosW.y);
+        float alluvialFan = baseDust * (0.55 + 0.45 * gullyMask);
+        rockCol = mix(rockCol, vec3(0.39, 0.165, 0.064), alluvialFan * 0.52);
+        // Subtle grounded contact AO right where canyon walls seat into floor sand
+        float baseAO = smoothstep(-2.0, 4.5, vCliffPosW.y);
+        rockCol *= (0.72 + 0.28 * baseAO);
 
         diffuseColor.rgb = rockCol;`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        roughnessFactor = mix(0.84, 0.98, smoothstep(0.35, 0.85, abs(normalize(vCliffNormW).y)));`
+        // Blend cliffRough map with dusty flat ledges matte (0.90..0.98) & varnished vertical gullies slightly tighter
+        roughnessFactor = clamp(mix(roughnessFactor, 0.95, smoothstep(0.38, 0.85, abs(normalize(vCliffNormW).y)) * 0.70), 0.68, 0.98);`
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        reflectedLight.indirectDiffuse += mdxCanyonGI(normalize(vCliffNormW), diffuseColor.rgb);`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `#include <opaque_fragment>
+        vec3 cfV = normalize(cameraPosition - vCliffPosW);
+        float cfDist = length(cameraPosition - vCliffPosW);
+        float cfRimFade = 1.0 - smoothstep(140.0, 520.0, cfDist);
+        gl_FragColor.rgb += mdxFresnelRim(normalize(vCliffNormW), cfV, normalize(uSunDir), 0.34 * cfRimFade);
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vCliffPosW, cameraPosition, uWaterY));`
       );
   };
-  cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v1';
+  cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v2';
 
   // Helper using circuit's 2D spatial grid (only values < 14m matter; max halfWidth = 19.5m -> radius 36m is exact)
   const nearIdxTmp: number[] = [];
@@ -911,10 +1228,10 @@ export function buildMdxWorld(
       color: 0xffffff,
       map: mdxTex.boulderAlbedo,
       normalMap: mdxTex.boulderNormal,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughness: 0.96,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughness: 0.92,
       metalness: 0.0,
-      envMapIntensity: 0.12,
+      envMapIntensity: 0.18,
     })
   );
   boulderMat.onBeforeCompile = (shader) => {
@@ -922,6 +1239,8 @@ export function buildMdxWorld(
     shader.uniforms.uStreamCenter = sharedUniforms.uStreamCenter;
     shader.uniforms.uStreamHalfSize = sharedUniforms.uStreamHalfSize;
     shader.uniforms.uWaterY = sharedUniforms.uWaterY;
+    shader.uniforms.uSunDir = sharedUniforms.uSunDir;
+    shader.uniforms.uFogColorLin = sharedUniforms.uFogColorLin;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -954,10 +1273,13 @@ export function buildMdxWorld(
         uniform vec2 uStreamCenter;
         uniform vec2 uStreamHalfSize;
         uniform float uWaterY;
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColorLin;
         varying float vCavityAo;
         varying vec3 vBldPosW;
         varying vec3 vBldNormW;
-        ${MDX_CAUSTICS_GLSL}`
+        ${MDX_CAUSTICS_GLSL}
+        ${MDX_WORLD_LIGHT_GLSL}`
       )
       .replace(
         '#include <map_fragment>',
@@ -966,7 +1288,7 @@ export function buildMdxWorld(
         // Subtle geological color banding & heavy dark crevice AO
         float bBand = sin(vBldPosW.y * 1.4 + vBldPosW.x * 0.25) * 0.5 + 0.5;
         diffuseColor.rgb *= mix(vec3(0.92, 0.72, 0.56), vec3(1.08, 0.94, 0.76), bBand);
-        diffuseColor.rgb *= mix(0.32, 1.04, clamp(vCavityAo, 0.0, 1.0));
+        diffuseColor.rgb *= mix(0.30, 1.04, clamp(vCavityAo, 0.0, 1.0));
         // Dry orange dust sitting on top faces (linear matte!)
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.175, 0.065), smoothstep(0.52, 0.92, bNW.y) * 0.52);
 
@@ -974,20 +1296,35 @@ export function buildMdxWorld(
         vec2 bsd = (vBldPosW.xz - uStreamCenter) / uStreamHalfSize;
         float bStream = 1.0 - smoothstep(0.88, 1.18, max(abs(bsd.x), abs(bsd.y)));
         float bWet = (1.0 - smoothstep(uWaterY - 0.02, uWaterY + 0.26, vBldPosW.y)) * bStream;
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.32, 0.26, 0.22), bWet * 0.90);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.30, 0.24, 0.20), bWet * 0.92);
         float bSub = smoothstep(uWaterY + 0.03, uWaterY - 0.05, vBldPosW.y) * bStream;
         if (bSub > 0.01) {
           float cVal = mdxCaustics(vBldPosW.xz);
-          diffuseColor.rgb += vec3(0.46, 0.60, 0.46) * cVal * bSub * 0.52;
+          diffuseColor.rgb += vec3(0.56, 0.74, 0.60) * cVal * bSub * 0.68;
         }`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.32, bWet * 0.88);`
+        roughnessFactor = mix(roughnessFactor, 0.26, bWet * 0.90);`
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        reflectedLight.indirectDiffuse += mdxCanyonGI(normalize(vBldNormW), diffuseColor.rgb);`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `#include <opaque_fragment>
+        vec3 bV = normalize(cameraPosition - vBldPosW);
+        vec3 bL = normalize(uSunDir);
+        vec3 bNrm = normalize(vBldNormW);
+        gl_FragColor.rgb += mdxFresnelRim(bNrm, bV, bL, 0.36 * (1.0 - bSub * 0.78));
+        gl_FragColor.rgb += mdxWetSsr(bNrm, bV, bL, bWet * (1.0 - bSub * 0.7));
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vBldPosW, cameraPosition, uWaterY));`
       );
   };
-  boulderMat.customProgramCacheKey = () => 'mdx-cracked-boulder-v1';
+  boulderMat.customProgramCacheKey = () => 'mdx-cracked-boulder-v2';
 
   interface BoulderEntry {
     x: number;
@@ -1162,7 +1499,7 @@ export function buildMdxWorld(
       }
       inst.instanceMatrix.needsUpdate = true;
       if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      inst.castShadow = false; // Keeps shadow passes razor-fast across every GPU tier
+      inst.castShadow = !isLight; // Hero/world boulders cast crisp shadows when shadow maps are active
       inst.receiveShadow = true;
       inst.computeBoundingSphere();
       inst.frustumCulled = true;
@@ -1178,11 +1515,13 @@ export function buildMdxWorld(
     }
   }
 
-  // ── 6. ONE Shallow Mirror-Like Water Crossing (Fast RGBA8 Planar Reflection + Cool Blue-Green + Fresnel!) ──
-  const refSize = isLight ? 192 : 256;
+  // ── 6. ONE Shallow Mirror-Like Water Crossing (Dynamic Half-Res Planar Reflection + Cool Blue-Green + Fresnel!) ──
+  const refType = isLight ? THREE.UnsignedByteType : THREE.HalfFloatType;
+  let curRefW = isLight ? 384 : 512;
+  let curRefH = isLight ? 216 : 288;
   const reflectionRT = track(
-    new THREE.WebGLRenderTarget(refSize, refSize, {
-      type: THREE.UnsignedByteType,
+    new THREE.WebGLRenderTarget(curRefW, curRefH, {
+      type: refType,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       depthBuffer: true,
@@ -1190,6 +1529,7 @@ export function buildMdxWorld(
     })
   );
   reflectionRT.texture.colorSpace = THREE.LinearSRGBColorSpace;
+  const tmpBufSize = new THREE.Vector2();
   const mirrorCamera = new THREE.PerspectiveCamera();
   const reflectorPlane = new THREE.Plane();
   const normal = new THREE.Vector3(0, 1, 0);
@@ -1257,29 +1597,33 @@ export function buildMdxWorld(
 
           vec3 V = normalize(cameraPosition - vWorldPos);
           float ndotv = clamp(dot(N, V), 0.0, 1.0);
+          float inv = 1.0 - ndotv;
           // Physical Fresnel tuned for mirror-like grazing reflection while transparent looking straight down!
-          float fresnel = clamp(0.08 + 0.88 * pow(1.0 - ndotv, 3.0), 0.08, 0.95);
+          float fresnel = clamp(0.08 + 0.88 * inv * inv * inv, 0.08, 0.96);
 
           // Sample real planar mirror reflection distorted gently by calm surface ripples
           vec4 projUv = vReflUv;
-          projUv.xy += N.xz * projUv.w * 0.045;
+          projUv.xy += N.xz * projUv.w * 0.042;
           vec3 reflCol = texture2DProj(tReflection, projUv).rgb;
 
-          // Smooth analytical fallback if camera is far away from crossing (linear!)
+          // Smooth Rayleigh/Mie analytical fallback if camera is far away from crossing (linear HDR!)
           vec3 R = reflect(-V, N);
-          vec3 skyRefl = mix(vec3(0.68, 0.30, 0.11), vec3(0.14, 0.36, 0.50), smoothstep(0.02, 0.50, max(0.0, R.y)));
+          vec3 L = normalize(uSunDir);
+          vec3 skyRefl = mix(vec3(0.80, 0.37, 0.14), vec3(0.11, 0.30, 0.50), smoothstep(0.02, 0.48, max(0.0, R.y)));
+          float sunRefl = max(0.0, dot(R, L));
+          float sr2 = sunRefl * sunRefl;
+          skyRefl += vec3(0.95, 0.55, 0.24) * (sr2 * sr2 * 0.35);
           reflCol = mix(skyRefl, reflCol, uHasRealRefl);
 
           // ONLY cool blue-green tint in the entire warm orange canyon! (linear HDR!)
-          vec3 coolTint = vec3(0.028, 0.21, 0.27);
+          vec3 coolTint = vec3(0.024, 0.22, 0.28);
           float centerDepth = 1.0 - smoothstep(0.0, 0.82, edgeCoord.y);
-          vec3 tintedRefl = mix(reflCol, coolTint * (0.72 + 0.85 * clamp(reflCol.b, 0.0, 1.4)), 0.34);
+          vec3 tintedRefl = mix(reflCol, coolTint * (0.72 + 0.85 * clamp(reflCol.b, 0.0, 1.4)), 0.32);
 
           // Golden-hour sun specular glint dancing across ripples
-          vec3 L = normalize(uSunDir);
           vec3 H = normalize(L + V);
-          float spec = pow(max(0.0, dot(N, H)), 190.0) * 1.35;
-          float sheen = pow(max(0.0, dot(N, H)), 24.0) * 0.15;
+          float spec = pow(max(0.0, dot(N, H)), 190.0) * 1.45;
+          float sheen = pow(max(0.0, dot(N, H)), 24.0) * 0.16;
           vec3 sunSparkle = vec3(1.0, 0.68, 0.36) * (spec + sheen);
 
           // Micro foam whisper right along shoreline shallow edge
@@ -1287,9 +1631,11 @@ export function buildMdxWorld(
           vec3 foamCol = vec3(0.72, 0.56, 0.42) * shoreLine * 0.14;
 
           // Clear shallow water reveals bed & caustics when viewed steeply; mirror dominates at racing angle!
-          vec3 outCol = mix(coolTint, tintedRefl, 0.55 + fresnel * 0.42) + sunSparkle + foamCol;
+          vec3 outCol = mix(coolTint, tintedRefl, 0.58 + fresnel * 0.40) + sunSparkle + foamCol;
           float outAlpha = clamp(streamAlpha * (0.28 + fresnel * 0.64 + centerDepth * 0.12), 0.0, 0.95);
           gl_FragColor = vec4(outCol, outAlpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       transparent: true,
@@ -1306,19 +1652,24 @@ export function buildMdxWorld(
   let hasInitialRefl = false;
   let lastReflMs = 0;
   const lastReflCamPos = new THREE.Vector3(1e9, 1e9, 1e9);
-  const reflCadence = isLight ? 3 : 2;
   const savedShaftVis: boolean[] = [];
   const savedWispVis: boolean[] = [];
   const savedOuterVis: boolean[] = [];
+  const savedExtPoints: THREE.Object3D[] = [];
+  const savedExtPointsVis: boolean[] = [];
+  let contactShadowsRef: THREE.Object3D | null = null;
+  let scrubMeshRef: THREE.Object3D | null = null;
   waterMesh.onBeforeRender = (renderer, scn, cam) => {
     if (isReflecting || !(cam instanceof THREE.PerspectiveCamera)) return;
     reflectorWorldPosition.setFromMatrixPosition(waterMesh.matrixWorld);
     cameraWorldPosition.setFromMatrixPosition(cam.matrixWorld);
-    if (cameraWorldPosition.distanceTo(reflectorWorldPosition) > 195) {
+    const dist = cameraWorldPosition.distanceTo(reflectorWorldPosition);
+    if (dist > 225) {
       waterMat.uniforms.uHasRealRefl.value = 0.0;
       return;
     }
-    waterMat.uniforms.uHasRealRefl.value = 1.0;
+    // Smooth distance fade between 195m and 225m so mirror never pops!
+    waterMat.uniforms.uHasRealRefl.value = 1.0 - Math.max(0, Math.min(1, (dist - 195) / 30));
 
     normal.set(0, 1, 0);
     view.subVectors(reflectorWorldPosition, cameraWorldPosition);
@@ -1327,6 +1678,7 @@ export function buildMdxWorld(
     // Throttle secondary mirror pass with min wall-clock interval (breaks camJumped FPS death spiral!)
     const nowMs = performance.now();
     const teleported = cameraWorldPosition.distanceToSquared(lastReflCamPos) > 900; // >30m jump/reset
+    const reflCadence = isLight ? (dist < 45 ? 3 : dist < 90 ? 4 : 6) : dist < 70 ? 2 : 3;
     reflFrameCount++;
     if (
       hasInitialRefl &&
@@ -1383,12 +1735,15 @@ export function buildMdxWorld(
     proj.elements[14] = clipPlane.w;
 
     // Render lean mirror scene (sky + canyon cliffs + hero mesas + red flags + gantry + cars only!)
+    // Temporarily hides additive shafts, dust wisps, motes, contact shadows, and external particle Points.
     isReflecting = true;
     const prevRT = renderer.getRenderTarget();
     const prevXr = renderer.xr.enabled;
     const prevShadow = renderer.shadowMap.autoUpdate;
     const prevMotes = motes.visible;
     const prevBase = basePlane.visible;
+    const prevContact = contactShadowsRef ? contactShadowsRef.visible : false;
+    const prevScrub = scrubMeshRef ? scrubMeshRef.visible : false;
     for (let i = 0; i < shaftMeshes.length; i++) {
       savedShaftVis[i] = shaftMeshes[i].visible;
       shaftMeshes[i].visible = false;
@@ -1401,9 +1756,21 @@ export function buildMdxWorld(
       savedOuterVis[i] = distantOuterRings[i].visible;
       distantOuterRings[i].visible = false;
     }
+    savedExtPoints.length = 0;
+    savedExtPointsVis.length = 0;
+    for (let i = 0; i < scn.children.length; i++) {
+      const ch = scn.children[i];
+      if (ch instanceof THREE.Points) {
+        savedExtPoints.push(ch);
+        savedExtPointsVis.push(ch.visible);
+        ch.visible = false;
+      }
+    }
     waterMesh.visible = false;
     motes.visible = false;
     basePlane.visible = false;
+    if (contactShadowsRef) contactShadowsRef.visible = false;
+    if (scrubMeshRef) scrubMeshRef.visible = false;
     try {
       renderer.xr.enabled = false;
       renderer.shadowMap.autoUpdate = false;
@@ -1415,6 +1782,8 @@ export function buildMdxWorld(
       waterMesh.visible = true;
       motes.visible = prevMotes;
       basePlane.visible = prevBase;
+      if (contactShadowsRef) contactShadowsRef.visible = prevContact;
+      if (scrubMeshRef) scrubMeshRef.visible = prevScrub;
       for (let i = 0; i < shaftMeshes.length; i++) shaftMeshes[i].visible = savedShaftVis[i];
       for (let i = 0; i < wisps.length; i++) wisps[i].mesh.visible = savedWispVis[i];
       for (let i = 0; i < distantOuterRings.length; i++) distantOuterRings[i].visible = savedOuterVis[i];
@@ -1455,15 +1824,16 @@ export function buildMdxWorld(
     }
   }
 
-  // Tall thin weathered iron poles (1 instanced draw call)
+  // Tall thin weathered iron poles (1 instanced draw call, calibrated metallic PBR!)
   const poleGeo = track(new THREE.CylinderGeometry(0.045, 0.068, 1.0, 6));
   poleGeo.translate(0, 0.5, 0);
   const poleMat = track(
     new THREE.MeshStandardMaterial({
-      color: 0x3a2419,
+      color: 0x62402d,
       map: mdxTex.rustedIron,
-      roughness: 0.78,
-      metalness: 0.55,
+      roughness: 0.38,
+      metalness: 0.70,
+      envMapIntensity: 0.80,
     })
   );
   const poleInst = track(new THREE.InstancedMesh(poleGeo, poleMat, flagPlacements.length));
@@ -1544,7 +1914,7 @@ export function buildMdxWorld(
     }
   }
   poleInst.instanceMatrix.needsUpdate = true;
-  poleInst.castShadow = !isLight;
+  poleInst.castShadow = true;
   poleInst.computeBoundingSphere();
   worldRoot.add(poleInst);
 
@@ -1556,7 +1926,7 @@ export function buildMdxWorld(
   flagGeo.setAttribute('aWaveDir', new THREE.BufferAttribute(fAnchor, 3));
   flagGeo.setIndex(new THREE.BufferAttribute(fIdx, 1));
 
-  // Translucent sun-backlit flag lantern shader (THE ONLY STRONG RED IN THE MAP!)
+  // Translucent sun-backlit flag lantern shader (vivid crimson Subsurface Scattering + GI + Height Fog!)
   const flagMat = track(
     new THREE.ShaderMaterial({
       uniforms: {
@@ -1564,8 +1934,9 @@ export function buildMdxWorld(
         tAlpha: { value: mdxTex.flagAlpha },
         uTime: sharedUniforms.uTime,
         uSunDir: sharedUniforms.uSunDir,
-        uFogColor: { value: new THREE.Color(circuit.config.fogHex ?? 0xd89b65) },
-        uFogDensity: { value: circuit.config.fogDensity ?? 0.00108 },
+        uWaterY: sharedUniforms.uWaterY,
+        uFogColor: sharedUniforms.uFogColorLin,
+        uFogDensity: sharedUniforms.uFogDensity,
       },
       vertexShader: `
         attribute float aPhase;
@@ -1596,12 +1967,14 @@ export function buildMdxWorld(
         uniform sampler2D tMap;
         uniform sampler2D tAlpha;
         uniform vec3 uSunDir;
+        uniform float uWaterY;
         uniform vec3 uFogColor;
         uniform float uFogDensity;
         varying vec2 vUv;
         varying vec3 vWorldPos;
         varying vec3 vNormalW;
         varying float vFold;
+        ${MDX_WORLD_LIGHT_GLSL}
         void main() {
           float alpha = texture2D(tAlpha, vUv).r;
           if (alpha < 0.42) discard;
@@ -1612,25 +1985,29 @@ export function buildMdxWorld(
           vec3 L = normalize(uSunDir);
           vec3 V = normalize(cameraPosition - vWorldPos);
 
-          // Rich crimson-red front diffuse + warm canyon bounce fill
+          // Rich crimson-red front diffuse + warm canyon bounce GI fill
           float diff = max(0.0, dot(N, L));
-          vec3 col = albedo * (0.28 + diff * 1.05);
+          vec3 col = albedo * (0.26 + diff * 1.08) + mdxCanyonGI(N, albedo);
 
-          // HERO DETAIL: Translucent crimson red-orange lantern glow when sunlit from behind!
-          // Kept under ACESFilmic desaturation knee so flags glow vivid red-orange instead of pale peach.
-          float viewThrough = pow(clamp(dot(V, -L), 0.0, 1.0), 1.85);
-          float backWrap = clamp(dot(-N, L) * 0.6 + 0.4, 0.0, 1.0);
-          float thinEdge = 0.50 + 0.50 * vUv.x + 0.16 * (vFold * 0.5 + 0.5);
-          float sss = (0.26 + viewThrough * 0.95) * backWrap * thinEdge;
-          vec3 lanternGlow = vec3(1.05, 0.085, 0.012) * sss;
-          col += lanternGlow;
+          // HERO DETAIL: Translucent crimson/red-orange Subsurface Scattering lantern glow!
+          float viewThrough = pow(clamp(dot(V, -L), 0.0, 1.0), 1.65);
+          float backWrap = clamp(dot(-N, L) * 0.62 + 0.38, 0.0, 1.0);
+          float edgeWear = 0.52 + 0.48 * vUv.x + 0.22 * (vFold * 0.5 + 0.5);
+          float sss = (0.34 + viewThrough * 1.15) * backWrap * edgeWear;
+          vec3 lanternGlow = vec3(1.28, 0.145, 0.015) * sss;
+          // Warm sun-edge scatter crest along flapping folds
+          float crest = smoothstep(0.35, 1.0, vFold) * (0.35 + 0.65 * diff);
+          col += lanternGlow + vec3(0.65, 0.18, 0.04) * crest * 0.22;
 
-          // Match warm canyon dust fog
+          // Height fog + warm canyon exponential dust fog (linear HDR before ACES!)
+          float hFog = mdxHeightFogFactor(vWorldPos, cameraPosition, uWaterY);
           float dist = length(cameraPosition - vWorldPos);
           float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
-          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+          col = mix(col, uFogColor, clamp(max(hFog, fogFactor), 0.0, 1.0));
 
           gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
         }
       `,
       side: THREE.DoubleSide,
@@ -1642,7 +2019,7 @@ export function buildMdxWorld(
 
   // ── 8. Volumetric Golden Light Shafts Cutting Through Canyon Gaps + Suspended Dust Motes ──
   const shaftCount = isLight ? 3 : 6;
-  const shaftGeo = track(new THREE.PlaneGeometry(34, 128));
+  const shaftGeo = track(new THREE.PlaneGeometry(30, 118));
   const shaftMat = track(
     new THREE.ShaderMaterial({
       uniforms: {
@@ -1676,8 +2053,8 @@ export function buildMdxWorld(
           float viewFade = pow(abs(dot(normalize(vNormalW), V)), 0.75);
           float drift = texture2D(uTex, vec2(vUv.x * 0.9 + uTime * 0.015, vUv.y * 0.8 - uTime * 0.008)).a;
           float beam = across * along * viewFade * (0.48 + 0.52 * drift);
-          float distFade = smoothstep(18.0, 52.0, length(cameraPosition - vWorldPos))
-                         * (1.0 - smoothstep(260.0, 520.0, length(cameraPosition - vWorldPos)));
+          float distFade = smoothstep(22.0, 56.0, length(cameraPosition - vWorldPos))
+                         * (1.0 - smoothstep(240.0, 480.0, length(cameraPosition - vWorldPos)));
           float a = beam * distFade * 0.22;
           if (a < 0.002) discard;
           vec3 gold = vec3(1.0, 0.78, 0.48);
@@ -1790,17 +2167,19 @@ export function buildMdxWorld(
     wisps.push({ mesh: m, bx, by, bz, speed: 0.16 + rng() * 0.22, phase: rng() * Math.PI * 2 });
   }
 
-  // ── 9. Brutalist Canyon Race Dressing (Start Gantry, Rusted Chevrons & Warm Fuel Drum Boosts — ZERO Neon!) ──
+  // ── 9. Brutalist Canyon Race Dressing (Calibrated Metallic Steel Gantry, Chevrons & Fuel Drums!) ──
   const rustMat = track(
     new THREE.MeshStandardMaterial({
-      color: 0x7d452b,
+      color: 0xa46646,
       map: mdxTex.rustedIron,
-      roughness: 0.78,
-      metalness: 0.38,
+      roughness: 0.34,
+      metalness: 0.68,
+      envMapIntensity: 0.92,
     })
   );
 
   // Weathered rusted-iron Start/Finish gantry straddling the canyon path at s=0
+  const gantryPostWorld: Array<{ x: number; y: number; z: number }> = [];
   {
     const s0 = circuit.samples[0];
     const gantry = new THREE.Group();
@@ -1812,13 +2191,17 @@ export function buildMdxWorld(
     for (const side of [-1, 1]) {
       const post = new THREE.Mesh(postGeo, rustMat);
       post.position.set(side * span, 5.1, 0);
-      post.castShadow = !isLight;
+      post.castShadow = true;
       gantry.add(post);
-      registerCollider(s0.position.x + s0.right.x * side * span, s0.position.z + s0.right.z * side * span, 1.0, s0.position.y - 1, s0.position.y + 10.5, 'pillar', true);
+      const px = s0.position.x + s0.right.x * side * span;
+      const pz = s0.position.z + s0.right.z * side * span;
+      gantryPostWorld.push({ x: px, y: s0.position.y + 0.05, z: pz });
+      registerCollider(px, pz, 1.0, s0.position.y - 1, s0.position.y + 10.5, 'pillar', true);
     }
     const crossGeo = track(new THREE.BoxGeometry(span * 2 + 2.2, 0.85, 0.85));
     const beam = new THREE.Mesh(crossGeo, rustMat);
     beam.position.set(0, 9.8, 0);
+    beam.castShadow = true;
     gantry.add(beam);
 
     const bannerGeo = track(new THREE.PlaneGeometry(16, 3.8));
@@ -1876,7 +2259,15 @@ export function buildMdxWorld(
   // Warm amber-red rusted fuel-drum boost zones matching WorldHandles.boostZones (zero neon!)
   const boostZones: BoostZone[] = [];
   const drumGeo = track(new THREE.CylinderGeometry(0.45, 0.48, 1.25, 10));
-  const drumMat = track(new THREE.MeshStandardMaterial({ color: 0xb83618, map: mdxTex.rustedIron, roughness: 0.65, metalness: 0.35 }));
+  const drumMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xb83618,
+      map: mdxTex.rustedIron,
+      roughness: 0.40,
+      metalness: 0.58,
+      envMapIntensity: 0.78,
+    })
+  );
   const emberMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xff9438,
@@ -1914,13 +2305,204 @@ export function buildMdxWorld(
     boostZones.push({ id: `mdx_boost_${idx}`, x: bx, y: by, z: bz, cooldown: 0, mesh: grp });
   });
 
+  // ── 10. Grounded Elongated Sun-Direction Contact Shadows (1 draw call — works on EVERY tier incl. smooth!) ──
+  {
+    const shadowTex = track(makeContactShadowTex());
+    const shadowGeo = track(new THREE.PlaneGeometry(1, 1));
+    shadowGeo.rotateX(-Math.PI / 2);
+    const shadowMat = track(
+      new THREE.MeshBasicMaterial({
+        map: shadowTex,
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -2,
+      })
+    );
+    const shEntries: Array<{ x: number; y: number; z: number; sx: number; sz: number; yaw: number }> = [];
+    const castYaw = Math.atan2(-sunDirVec.x, -sunDirVec.z);
+    const castDx = -sunDirVec.x;
+    const castDz = -sunDirVec.z;
+    const castLen = Math.hypot(castDx, castDz) || 1;
+    const dirX = castDx / castLen;
+    const dirZ = castDz / castLen;
+
+    for (let g = 0; g < 3; g++) {
+      const list = boulderLists[g];
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        // Skip flat sunken river cobbles inside the water crossing
+        if (it.sy < 0.32 || it.y < crossing.waterY - 0.1) continue;
+        const rad = Math.max(it.sx, it.sz);
+        const shift = it.sy * 0.55;
+        shEntries.push({
+          x: it.x + dirX * shift,
+          y: it.y - it.sy * 0.24 + 0.06,
+          z: it.z + dirZ * shift,
+          sx: rad * 2.55,
+          sz: rad * 2.55 + it.sy * 1.9,
+          yaw: castYaw,
+        });
+      }
+    }
+    for (let i = 0; i < flagPlacements.length; i++) {
+      const fp = flagPlacements[i];
+      shEntries.push({
+        x: fp.x + dirX * 1.75,
+        y: fp.y + 0.05,
+        z: fp.z + dirZ * 1.75,
+        sx: 0.95,
+        sz: 4.8,
+        yaw: castYaw,
+      });
+    }
+    for (let i = 0; i < gantryPostWorld.length; i++) {
+      const gp = gantryPostWorld[i];
+      shEntries.push({
+        x: gp.x + dirX * 2.9,
+        y: gp.y,
+        z: gp.z + dirZ * 2.9,
+        sx: 2.6,
+        sz: 7.4,
+        yaw: castYaw,
+      });
+    }
+
+    if (shEntries.length > 0) {
+      const shInst = track(new THREE.InstancedMesh(shadowGeo, shadowMat, shEntries.length));
+      const sDummy = new THREE.Object3D();
+      for (let i = 0; i < shEntries.length; i++) {
+        const se = shEntries[i];
+        sDummy.position.set(se.x, se.y, se.z);
+        sDummy.rotation.set(0, se.yaw, 0);
+        sDummy.scale.set(se.sx, 1, se.sz);
+        sDummy.updateMatrix();
+        shInst.setMatrixAt(i, sDummy.matrix);
+      }
+      shInst.instanceMatrix.needsUpdate = true;
+      shInst.computeBoundingSphere();
+      shInst.renderOrder = 1;
+      worldRoot.add(shInst);
+      contactShadowsRef = shInst;
+    }
+  }
+
+  // ── 11. Step 11 Vegetation Wind Shader (1-draw-call sparse desert scrub STRICTLY outside road bounds!) ──
+  {
+    const scrubCount = isLight ? 88 : 190;
+    const scrubGeo = track(buildDesertScrubGeometry());
+    const scrubMat = track(
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: sharedUniforms.uTime,
+          uSunDir: sharedUniforms.uSunDir,
+          uWaterY: sharedUniforms.uWaterY,
+          uFogColor: sharedUniforms.uFogColorLin,
+          uFogDensity: sharedUniforms.uFogDensity,
+        },
+        vertexShader: `
+          uniform float uTime;
+          varying float vH;
+          varying vec3 vWorldPos;
+          varying vec3 vNormW;
+          void main() {
+            vH = uv.y;
+            vec4 instPos = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+            float phase = instPos.x * 0.21 + instPos.z * 0.17;
+            float gust = sin(uTime * 2.2 + phase) * 0.16 + sin(uTime * 4.7 + phase * 1.9) * 0.06;
+            float sway = vH * vH;
+            vec3 p = position;
+            p.x += gust * sway;
+            p.z += gust * 0.55 * sway;
+            vec4 wp = modelMatrix * instanceMatrix * vec4(p, 1.0);
+            vWorldPos = wp.xyz;
+            vNormW = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uSunDir;
+          uniform float uWaterY;
+          uniform vec3 uFogColor;
+          uniform float uFogDensity;
+          varying float vH;
+          varying vec3 vWorldPos;
+          varying vec3 vNormW;
+          ${MDX_WORLD_LIGHT_GLSL}
+          void main() {
+            // Grounded dark umber base -> dry desert sage-ochre -> warm sunlit straw tips
+            vec3 baseCol = vec3(0.09, 0.065, 0.032);
+            vec3 tipCol = vec3(0.32, 0.24, 0.095);
+            vec3 albedo = mix(baseCol, tipCol, smoothstep(0.08, 0.92, vH));
+            vec3 N = normalize(gl_FrontFacing ? vNormW : -vNormW);
+            vec3 L = normalize(uSunDir);
+            vec3 V = normalize(cameraPosition - vWorldPos);
+            float diff = 0.35 + 0.65 * max(0.0, dot(N, L));
+            float trans = pow(clamp(dot(V, -L), 0.0, 1.0), 2.5) * vH * 0.42;
+            vec3 col = albedo * diff + mdxCanyonGI(N, albedo) + vec3(0.55, 0.38, 0.12) * trans;
+            float hFog = mdxHeightFogFactor(vWorldPos, cameraPosition, uWaterY);
+            float dist = length(cameraPosition - vWorldPos);
+            float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+            col = mix(col, uFogColor, clamp(max(hFog, fogFactor), 0.0, 1.0));
+            gl_FragColor = vec4(col, 1.0);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }
+        `,
+        side: THREE.DoubleSide,
+      })
+    );
+    const scrubInst = track(new THREE.InstancedMesh(scrubGeo, scrubMat, scrubCount));
+    const scDummy = new THREE.Object3D();
+    let placed = 0;
+    for (let attempt = 0; attempt < scrubCount * 4 && placed < scrubCount; attempt++) {
+      // Cluster naturally near the water crossing banks & outer boulder/talus margins — NEVER on road!
+      const nearCrossing = placed < scrubCount * 0.28;
+      let sx: number;
+      let sz: number;
+      let sy: number;
+      if (nearCrossing) {
+        const side = rng() > 0.5 ? 1 : -1;
+        sx = crossing.x + side * (13.8 + rng() * 14.5);
+        sz = crossing.z + (rng() * 2 - 1) * (crossing.halfLength + 9);
+        const q = circuit.querySurface(sx, sz);
+        if (Math.abs(q.lateralOffset) < q.halfWidth + 1.35) continue;
+        sy = Math.max(crossing.waterY + 0.02, q.groundY - 0.03);
+      } else {
+        const smp = circuit.samples[Math.floor(rng() * n)];
+        if (smp.isGap) continue;
+        const side = rng() > 0.5 ? 1 : -1;
+        const off = smp.halfWidth + 1.55 + rng() * 5.8;
+        sx = smp.position.x + smp.right.x * side * off;
+        sz = smp.position.z + smp.right.z * side * off;
+        const q = circuit.querySurface(sx, sz);
+        if (Math.abs(q.lateralOffset) < q.halfWidth + 1.35) continue;
+        sy = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + Math.max(0, off - smp.halfWidth) * 0.14 - 0.04;
+      }
+      const sc = 0.72 + rng() * 0.92;
+      scDummy.position.set(sx, sy, sz);
+      scDummy.rotation.set(0, rng() * Math.PI * 2, 0);
+      scDummy.scale.set(sc, sc * (0.85 + rng() * 0.55), sc);
+      scDummy.updateMatrix();
+      scrubInst.setMatrixAt(placed++, scDummy.matrix);
+    }
+    scrubInst.count = placed;
+    scrubInst.instanceMatrix.needsUpdate = true;
+    scrubInst.computeBoundingSphere();
+    worldRoot.add(scrubInst);
+    scrubMeshRef = scrubInst;
+  }
+
   // Landmark pin for the shallow water crossing on minimap/blueprint
   landmarks.push({ x: crossing.x, z: crossing.z, kind: 'arch' });
 
-  // Zero-GC frustum culling scratch state inside update()
+  // Zero-GC frustum culling scratch state inside update() (supports optional external frustum reuse!)
   const cullFrustum = new THREE.Frustum();
   const cullProjScreen = new THREE.Matrix4();
   const cullTmpSphere = new THREE.Sphere();
+  let externalFrustum: THREE.Frustum | null = null;
+  const wispCullDistSq = isLight ? 165 * 165 : 195 * 195;
 
   return {
     root: worldRoot,
@@ -1935,6 +2517,10 @@ export function buildMdxWorld(
     landmarks,
     worldRadius: circuit.worldPlayableRadius,
     resolveSolidCollision,
+    sampleGround,
+    setCameraFrustum(frustum: THREE.Frustum | null) {
+      externalFrustum = frustum;
+    },
     update(time: number, cameraPos?: THREE.Vector3, _lodScale?: number, camera?: THREE.Camera) {
       sharedUniforms.uTime.value = time;
 
@@ -1943,8 +2529,8 @@ export function buildMdxWorld(
         skyMesh.position.copy(cameraPos);
       }
 
-      const hasCam = Boolean(camera);
-      if (camera) {
+      const activeFrustum = externalFrustum ?? (camera ? cullFrustum : null);
+      if (!externalFrustum && camera) {
         cullProjScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         cullFrustum.setFromProjectionMatrix(cullProjScreen);
       }
@@ -1952,7 +2538,7 @@ export function buildMdxWorld(
       // Frustum-cull spatial boulder quadrants
       for (let i = 0; i < boulderQuadGroups.length; i++) {
         const bq = boulderQuadGroups[i];
-        bq.grp.visible = !hasCam || cullFrustum.intersectsSphere(bq.sphere);
+        bq.grp.visible = !activeFrustum || activeFrustum.intersectsSphere(bq.sphere);
       }
 
       // Frustum & distance-cull giant additive light shafts (prevents screen-filling overdraw!)
@@ -1963,10 +2549,10 @@ export function buildMdxWorld(
           const dSq = s.position.distanceToSquared(cameraPos);
           vis = dSq < 250 * 250;
         }
-        if (vis && hasCam) {
+        if (vis && activeFrustum) {
           cullTmpSphere.center.copy(s.position);
-          cullTmpSphere.radius = 68;
-          vis = cullFrustum.intersectsSphere(cullTmpSphere);
+          cullTmpSphere.radius = 64;
+          vis = activeFrustum.intersectsSphere(cullTmpSphere);
         }
         s.visible = vis;
       }
@@ -1975,7 +2561,7 @@ export function buildMdxWorld(
       for (let i = 0; i < wisps.length; i++) {
         const w = wisps[i];
         const dSq = cameraPos ? w.mesh.position.distanceToSquared(cameraPos) : 0;
-        const vis = !cameraPos || dSq < 185 * 185;
+        const vis = !cameraPos || dSq < wispCullDistSq;
         w.mesh.visible = vis;
         if (vis) {
           w.mesh.position.x = w.bx + Math.sin(time * w.speed + w.phase) * 5.2;

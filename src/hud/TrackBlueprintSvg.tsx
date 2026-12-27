@@ -1,7 +1,7 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { TrackSectionId } from '../game/types';
 import type { CraterCircuit } from '../track/circuit';
-import { getCircuitLandmarkPins, getTopoReliefDataUrl } from './topoMapCanvas';
+import { getCircuitLandmarkPins, getCircuitPois, getTopoReliefDataUrl, type MapPoi } from './topoMapCanvas';
 
 export interface BlueprintRacer {
   id: string;
@@ -22,6 +22,9 @@ interface TrackBlueprintSvgProps {
   showLabels?: boolean;
   showCraters?: boolean;
   showBoosts?: boolean;
+  showPois?: boolean;
+  interactive?: boolean;
+  onSelectPoi?: (poi: MapPoi) => void;
   className?: string;
 }
 
@@ -41,10 +44,22 @@ export function TrackBlueprintSvg({
   showLabels = false,
   showCraters = true,
   showBoosts = true,
+  showPois = false,
+  interactive = false,
+  onSelectPoi,
   className = '',
 }: TrackBlueprintSvgProps) {
   const accent = circuit.config.accentHex;
   const secondary = circuit.config.secondaryHex;
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragRef = useRef<{ active: boolean; x: number; y: number; px: number; py: number }>({
+    active: false,
+    x: 0,
+    y: 0,
+    px: 0,
+    py: 0,
+  });
 
   const data = useMemo(() => {
     const viewW = variant === 'thumb' ? 120 : variant === 'tactical' ? 680 : 320;
@@ -249,12 +264,38 @@ export function TrackBlueprintSvg({
     const jumpElevY =
       elevH - 5 - ((circuit.samples[circuit.jumpLipIndex].position.y - minY) / rangeY) * (elevH - 12);
 
+    // Covered interior tunnel highlight polylines
+    const tunnelPaths = (circuit.config.tunnelRanges ?? []).map((tr, idx) => {
+      const startS = circuit.totalLength * tr.startFrac;
+      const endS = circuit.totalLength * tr.endFrac;
+      const parts: string[] = [];
+      for (let k = 0; k <= 28; k++) {
+        const smp = circuit.getSampleAtS(startS + ((endS - startS) * k) / 28);
+        const p = toSvg(smp.position.x, smp.position.z);
+        parts.push(`${k === 0 ? 'M' : 'L'} ${p.sx.toFixed(1)} ${p.sy.toFixed(1)}`);
+      }
+      const mid = circuit.getSampleAtS((startS + endS) * 0.5);
+      const mp = toSvg(mid.position.x, mid.position.z);
+      return { key: `tn_${idx}`, d: parts.join(' '), label: tr.label, lx: mp.sx, ly: mp.sy };
+    });
+
+    // Clickable named POIs across track & interior infield
+    const pois =
+      variant === 'tactical' || showPois
+        ? getCircuitPois(circuit).map((poi) => {
+            const p = toSvg(poi.x, poi.z);
+            return { ...poi, sx: p.sx, sy: p.sy };
+          })
+        : [];
+
     return {
       viewW,
       viewH,
       topoUrl,
       scaleBarPx,
       landmarks,
+      tunnelPaths,
+      pois,
       pts,
       toSvg,
       sectionPaths,
@@ -274,19 +315,118 @@ export function TrackBlueprintSvg({
       jumpElevX,
       jumpElevY,
     };
-  }, [circuit, variant, accent, secondary]);
+  }, [circuit, variant, accent, secondary, showPois]);
 
   const strokeCasing = variant === 'thumb' ? 6.8 : variant === 'tactical' ? 14 : 9.5;
   const strokeRoad = variant === 'thumb' ? 3.2 : variant === 'tactical' ? 8.2 : 5.4;
   const strokeRibbon = variant === 'thumb' ? 1.5 : variant === 'tactical' ? 2.8 : 2.1;
 
+  const effZoom = interactive ? zoom : 1;
+  const vbW = data.viewW / effZoom;
+  const vbH = data.viewH / effZoom;
+  const maxPanX = Math.max(0, (data.viewW - vbW) * 0.55);
+  const maxPanY = Math.max(0, (data.viewH - vbH) * 0.55);
+  const clampedPanX = interactive ? Math.max(-maxPanX, Math.min(maxPanX, pan.x)) : 0;
+  const clampedPanY = interactive ? Math.max(-maxPanY, Math.min(maxPanY, pan.y)) : 0;
+  const vbX = (data.viewW - vbW) * 0.5 + clampedPanX;
+  const vbY = (data.viewH - vbH) * 0.5 + clampedPanY;
+
   return (
     <div className={`flex flex-col ${className}`}>
+      {interactive && (
+        <div className="flex items-center justify-between gap-2 mb-1.5 font-mono-hud text-[9.5px] tracking-[0.14em] text-[#EDE8DF]/72">
+          <span className="truncate">
+            DRAG TO PAN · SCROLL TO ZOOM {onSelectPoi ? '· CLICK POI TO TRAVEL' : ''}
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(1, Math.round((z - 0.5) * 10) / 10))}
+              className="wasteland-btn px-2 py-0.5 bg-[#121419] border border-[#EDE8DF]/24 hover:border-[#F2C200] text-[#EDE8DF]"
+            >
+              -
+            </button>
+            <span className="px-1.5 text-[#F2C200] tabular-nums min-w-[38px] text-center">
+              {zoom.toFixed(1)}×
+            </span>
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(4, Math.round((z + 0.5) * 10) / 10))}
+              className="wasteland-btn px-2 py-0.5 bg-[#121419] border border-[#EDE8DF]/24 hover:border-[#F2C200] text-[#EDE8DF]"
+            >
+              +
+            </button>
+            {zoom > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setZoom(1);
+                  setPan({ x: 0, y: 0 });
+                }}
+                className="wasteland-btn px-2 py-0.5 bg-[#121419] border border-[#EDE8DF]/24 hover:border-[#F2C200] text-[#EDE8DF]"
+              >
+                RESET
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <svg
-        viewBox={`0 0 ${data.viewW} ${data.viewH}`}
-        className="w-full h-auto overflow-hidden select-none rounded-[2px] border border-[#EFE6D4]/12"
+        viewBox={`${vbX.toFixed(1)} ${vbY.toFixed(1)} ${vbW.toFixed(1)} ${vbH.toFixed(1)}`}
+        className={`w-full h-auto overflow-hidden select-none rounded-[2px] border border-[#EDE8DF]/14 ${
+          interactive ? 'cursor-grab active:cursor-grabbing touch-none' : ''
+        }`}
         role="img"
         aria-label={`${circuit.config.name} track map`}
+        onWheel={
+          interactive
+            ? (e) => {
+                e.preventDefault();
+                setZoom((z) => {
+                  const next = Math.max(1, Math.min(4, z + (e.deltaY < 0 ? 0.35 : -0.35)));
+                  if (next <= 1.02) setPan({ x: 0, y: 0 });
+                  return Math.round(next * 100) / 100;
+                });
+              }
+            : undefined
+        }
+        onPointerDown={
+          interactive
+            ? (e) => {
+                dragRef.current = {
+                  active: true,
+                  x: e.clientX,
+                  y: e.clientY,
+                  px: pan.x,
+                  py: pan.y,
+                };
+              }
+            : undefined
+        }
+        onPointerMove={
+          interactive
+            ? (e) => {
+                if (!dragRef.current.active || zoom <= 1) return;
+                const dx = (e.clientX - dragRef.current.x) * (vbW / Math.max(1, e.currentTarget.clientWidth));
+                const dy = (e.clientY - dragRef.current.y) * (vbH / Math.max(1, e.currentTarget.clientHeight));
+                setPan({ x: dragRef.current.px - dx, y: dragRef.current.py - dy });
+              }
+            : undefined
+        }
+        onPointerUp={
+          interactive
+            ? () => {
+                dragRef.current.active = false;
+              }
+            : undefined
+        }
+        onPointerLeave={
+          interactive
+            ? () => {
+                dragRef.current.active = false;
+              }
+            : undefined
+        }
       >
         {/* NASA/Mars-Surveyor hillshaded topographic contour terrain raster */}
         {data.topoUrl && (
@@ -432,6 +572,38 @@ export function TrackBlueprintSvg({
             strokeLinejoin="round"
             strokeOpacity={variant === 'thumb' ? 0.95 : 0.88}
           />
+        ))}
+
+        {/* Interior covered tunnel amber highlight */}
+        {data.tunnelPaths.map((tp) => (
+          <g key={tp.key}>
+            <path
+              d={tp.d}
+              fill="none"
+              stroke="#F2C200"
+              strokeWidth={variant === 'thumb' ? 2.6 : variant === 'tactical' ? 6.8 : 4.2}
+              strokeOpacity="0.92"
+              strokeDasharray={variant === 'thumb' ? '2 1.5' : '6 3.5'}
+              strokeLinecap="round"
+            />
+            {variant === 'tactical' && showLabels && (
+              <text
+                x={tp.lx.toFixed(1)}
+                y={(tp.ly - 12).toFixed(1)}
+                textAnchor="middle"
+                fill="#F2C200"
+                fontFamily="'JetBrains Mono', ui-monospace, monospace"
+                fontSize="8.2"
+                fontWeight="700"
+                letterSpacing="1"
+                stroke="#08090C"
+                strokeWidth="3"
+                paintOrder="stroke fill"
+              >
+                TUNNEL INTERIOR
+              </text>
+            )}
+          </g>
         ))}
 
         {/* Hatched trench marker across the jump gap */}
@@ -580,6 +752,41 @@ export function TrackBlueprintSvg({
                 letterSpacing="1.2"
               >
                 {sp.label}
+              </text>
+            </g>
+          ))}
+
+        {/* Clickable interior & circuit POI markers */}
+        {showPois &&
+          variant === 'tactical' &&
+          data.pois.map((poi) => (
+            <g
+              key={poi.key}
+              transform={`translate(${poi.sx.toFixed(1)}, ${poi.sy.toFixed(1)})`}
+              className={onSelectPoi ? 'cursor-pointer' : ''}
+              onClick={
+                onSelectPoi
+                  ? (e) => {
+                      e.stopPropagation();
+                      onSelectPoi(poi);
+                    }
+                  : undefined
+              }
+            >
+              <circle r="7.2" fill="#08090C" fillOpacity="0.88" stroke="#F2C200" strokeWidth="1.2" />
+              <circle r="2.6" fill="#F2C200" />
+              <text
+                x="10"
+                y="3"
+                fill="#F2C200"
+                fontFamily="'JetBrains Mono', ui-monospace, monospace"
+                fontSize="7.4"
+                fontWeight="700"
+                stroke="#08090C"
+                strokeWidth="2.8"
+                paintOrder="stroke fill"
+              >
+                {poi.label}
               </text>
             </g>
           ))}

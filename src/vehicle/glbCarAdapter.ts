@@ -2,7 +2,19 @@ import * as THREE from 'three';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { ProceduralTexturePack } from '../visuals/textures';
-import type { WarCarRig } from './warCarBuilder';
+import {
+  CAR_ENV_UNIFORMS,
+  setCarEnvironmentLighting,
+  type CarEnvironmentLightingOptions,
+  type CarEnvironmentPreset,
+  type WarCarRig,
+} from './warCarBuilder';
+
+export {
+  setCarEnvironmentLighting,
+  type CarEnvironmentLightingOptions,
+  type CarEnvironmentPreset,
+};
 
 export interface GlbWarCarOptions {
   url: string;
@@ -13,6 +25,7 @@ export interface GlbWarCarOptions {
   enableBoostLight?: boolean;
   bodyHex?: string;
   accentHex?: string;
+  tintPaint?: boolean;
   onProgress?: (pct: number) => void;
   fallbackSizeMb?: number;
   signal?: AbortSignal;
@@ -82,9 +95,9 @@ const sharedDummyFlagGeo = new THREE.PlaneGeometry(0.01, 0.01);
 
 const sharedNozzleMat = new THREE.MeshStandardMaterial({
   color: 0x262220,
-  roughness: 0.44,
-  metalness: 0.86,
-  envMapIntensity: 0.65,
+  roughness: 0.36,
+  metalness: 0.9,
+  envMapIntensity: 1.12,
 });
 
 function createGlbPlasmaMaterial(isCore: boolean, phase: number): THREE.ShaderMaterial {
@@ -134,10 +147,10 @@ function createGlbPlasmaMaterial(isCore: boolean, phase: number): THREE.ShaderMa
         float swirl = sin(vUv.x * 24.0 + y * 22.0 - uTime * 52.0 + uPhase) * 0.5 + 0.5;
         float flicker = 0.84 + 0.16 * sin(uTime * 74.0 + uPhase * 3.7 + y * 14.0);
 
-        vec3 hotWhite = vec3(2.3, 2.5, 2.8);
-        vec3 cyanCore = vec3(0.36, 1.42, 2.75);
-        vec3 cobaltTail = vec3(0.16, 0.56, 1.85);
-        vec3 violetBase = vec3(0.72, 0.36, 2.15);
+        vec3 hotWhite = vec3(2.5, 2.35, 1.9);
+        vec3 cyanCore = vec3(0.45, 1.38, 2.45);
+        vec3 cobaltTail = vec3(0.14, 0.46, 1.45);
+        vec3 amberBase = vec3(1.85, 0.82, 0.16);
 
         vec3 col;
         float alpha;
@@ -146,7 +159,7 @@ function createGlbPlasmaMaterial(isCore: boolean, phase: number): THREE.ShaderMa
           col *= mix(0.8, 1.22, uPower) * flicker;
           alpha = head * tail * fresnel * (0.58 + diamonds * 0.56) * (0.32 + 0.68 * uPower);
         } else {
-          col = mix(violetBase, cyanCore, smoothstep(0.0, 0.3, y));
+          col = mix(amberBase, cyanCore, smoothstep(0.0, 0.28, y));
           col = mix(col, cobaltTail, smoothstep(0.32, 0.92, y));
           col += hotWhite * diamonds * 0.34 * (1.0 - y * 0.6);
           col *= mix(0.72, 1.12, uPower) * flicker;
@@ -258,25 +271,233 @@ function createGlbBeamMaterial(colorHex: number, opacity: number): THREE.ShaderM
   });
 }
 
-/**
- * Gently adds dual-tone Fresnel lunar rimlight (Sapphire Earthshine + Warm Apollo Sun)
- * to opaque non-emissive, non-transmissive glTF PBR materials without altering livery textures.
- */
-function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial): boolean {
-  const isPhys = mat instanceof THREE.MeshPhysicalMaterial;
-  const hasTransmission = isPhys && (mat.transmission ?? 0) > 0.01;
-  if (
-    mat.transparent ||
-    mat.opacity < 0.99 ||
-    mat.alphaTest > 0 ||
-    hasTransmission ||
-    mat.emissiveIntensity > 0.25 ||
-    mat.onBeforeCompile !== THREE.Material.prototype.onBeforeCompile
-  ) {
-    return false;
+// ── Shared module-level unified PBR material for merged untextured opaque GLB meshes (1 draw call!) ──
+let sharedMergedOpaqueMat: THREE.MeshStandardMaterial | null = null;
+const _tmpNormalMat3 = new THREE.Matrix3();
+const _tmpRelMat = new THREE.Matrix4();
+const _tmpVec3 = new THREE.Vector3();
+const _tmpWorldScale = new THREE.Vector3();
+
+interface CalibratedPbr {
+  roughness: number;
+  metalness: number;
+  envMapIntensity: number;
+  ssrWeight: number;
+  aoWeight: number;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+}
+
+function isGlassLikeMat(rawMat: THREE.Material): boolean {
+  const nm = (rawMat.name || '').toLowerCase();
+  if (rawMat.transparent || rawMat.opacity < 0.99) return true;
+  if (rawMat instanceof THREE.MeshPhysicalMaterial && (rawMat.transmission ?? 0) > 0.05) {
+    return true;
   }
-  const prevKey = mat.customProgramCacheKey?.bind(mat);
-  mat.customProgramCacheKey = () => `${prevKey ? prevKey() : ''}|glb_lunar_rim_v1`;
+  return nm.includes('glass') || nm.includes('window') || nm.includes('windshield');
+}
+
+function isEmissiveOrExhaustGlowMat(rawMat: THREE.Material): boolean {
+  const nm = (rawMat.name || '').toLowerCase();
+  if (
+    nm.includes('lamp') ||
+    nm.includes('headlight') ||
+    nm.includes('taillight') ||
+    nm.includes('tailred') ||
+    nm.includes('brake') ||
+    nm.includes('ruby') ||
+    nm.includes('reflector') ||
+    nm.includes('dashglow') ||
+    nm.includes('exhaustheat')
+  ) {
+    return true;
+  }
+  if (rawMat instanceof THREE.MeshStandardMaterial || rawMat instanceof THREE.MeshPhysicalMaterial) {
+    const e = rawMat.emissive;
+    if ((rawMat.emissiveIntensity ?? 0) > 0.05 && (e.r > 0.02 || e.g > 0.02 || e.b > 0.02)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPaintTintMat(rawMat: THREE.Material): boolean {
+  const mn = rawMat.name || '';
+  return (
+    mn === 'Mat_BodyPaint' ||
+    mn.startsWith('Mat_BodyPaint.') ||
+    mn === 'Mat_AccentPaint' ||
+    mn.startsWith('Mat_AccentPaint.')
+  );
+}
+
+function hasAnyTexture(mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial): boolean {
+  return Boolean(
+    mat.map ||
+      mat.normalMap ||
+      mat.roughnessMap ||
+      mat.metalnessMap ||
+      mat.emissiveMap ||
+      mat.aoMap ||
+      mat.bumpMap ||
+      mat.alphaMap ||
+      (mat instanceof THREE.MeshPhysicalMaterial &&
+        (mat.clearcoatMap || mat.clearcoatRoughnessMap || mat.clearcoatNormalMap))
+  );
+}
+
+function classifyMaterialPbr(
+  mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial
+): CalibratedPbr {
+  const nm = (mat.name || '').toLowerCase();
+  const baseR = mat.roughness ?? 0.5;
+  const baseM = mat.metalness ?? 0.0;
+
+  if (isGlassLikeMat(mat)) {
+    return {
+      roughness: Math.min(baseR, 0.14),
+      metalness: Math.max(baseM, 0.18),
+      envMapIntensity: 1.3,
+      ssrWeight: 1.0,
+      aoWeight: 0.2,
+      clearcoat: 0.85,
+      clearcoatRoughness: 0.08,
+    };
+  }
+  if (
+    nm.includes('tire') ||
+    nm.includes('tyre') ||
+    nm.includes('rubber') ||
+    nm.includes('bore') ||
+    nm.includes('wheelwell') ||
+    nm.includes('wrap') ||
+    nm.includes('seat') ||
+    nm.includes('leather') ||
+    nm.includes('carpet')
+  ) {
+    return {
+      roughness: Math.max(baseR, 0.86),
+      metalness: Math.min(baseM, 0.04),
+      envMapIntensity: 0.28,
+      ssrWeight: 0.05,
+      aoWeight: 1.0,
+    };
+  }
+  if (
+    nm.includes('chrome') ||
+    nm.includes('titanium') ||
+    nm.includes('tiheat') ||
+    nm.includes('tiblue') ||
+    (baseM >= 0.86 && baseR <= 0.24)
+  ) {
+    return {
+      roughness: Math.max(0.08, Math.min(baseR, 0.22)),
+      metalness: Math.max(baseM, 0.94),
+      envMapIntensity: 1.32,
+      ssrWeight: 1.0,
+      aoWeight: 0.55,
+    };
+  }
+  if (
+    isPaintTintMat(mat) ||
+    nm.includes('rx7_body') ||
+    nm.includes('paint') ||
+    (mat instanceof THREE.MeshPhysicalMaterial && (mat.clearcoat ?? 0) >= 0.3 && baseM <= 0.78)
+  ) {
+    const isPhys = mat instanceof THREE.MeshPhysicalMaterial;
+    const rawCc = isPhys ? (mat.clearcoat ?? 0.55) : 0.55;
+    return {
+      roughness: Math.max(0.16, Math.min(baseR, 0.44)),
+      metalness: Math.max(0.32, Math.min(baseM, 0.76)),
+      envMapIntensity: 1.12,
+      ssrWeight: 0.88,
+      aoWeight: 0.9,
+      clearcoat: Math.max(0.5, Math.min(rawCc, 0.82)),
+      clearcoatRoughness: isPhys
+        ? Math.max(0.12, Math.min(mat.clearcoatRoughness ?? 0.2, 0.28))
+        : 0.2,
+    };
+  }
+  if (
+    nm.includes('armor') ||
+    nm.includes('iron') ||
+    nm.includes('gunmetal') ||
+    nm.includes('steel') ||
+    nm.includes('rotor') ||
+    nm.includes('caliper') ||
+    nm.includes('spring') ||
+    nm.includes('carbon') ||
+    nm.includes('crimson') ||
+    baseM >= 0.55
+  ) {
+    return {
+      roughness: Math.max(0.22, Math.min(baseR, 0.58)),
+      metalness: Math.max(0.52, Math.min(baseM, 0.94)),
+      envMapIntensity: 0.92,
+      ssrWeight: 0.62,
+      aoWeight: 0.95,
+    };
+  }
+  // Default matte plastics / interior / trim
+  return {
+    roughness: Math.max(0.45, baseR),
+    metalness: Math.min(0.35, baseM),
+    envMapIntensity: 0.42,
+    ssrWeight: 0.16,
+    aoWeight: 0.95,
+  };
+}
+
+function bindSharedCarEnvUniforms(shader: THREE.WebGLProgramParametersWithUniforms): void {
+  shader.uniforms.uCarSunDir = CAR_ENV_UNIFORMS.uCarSunDir;
+  shader.uniforms.uCarSunColor = CAR_ENV_UNIFORMS.uCarSunColor;
+  shader.uniforms.uCarFillDir = CAR_ENV_UNIFORMS.uCarFillDir;
+  shader.uniforms.uCarFillRimColor = CAR_ENV_UNIFORMS.uCarFillRimColor;
+  shader.uniforms.uCarSkyColor = CAR_ENV_UNIFORMS.uCarSkyColor;
+  shader.uniforms.uCarGroundBounce = CAR_ENV_UNIFORMS.uCarGroundBounce;
+  shader.uniforms.uCarHorizonColor = CAR_ENV_UNIFORMS.uCarHorizonColor;
+  shader.uniforms.uCarRimIntensity = CAR_ENV_UNIFORMS.uCarRimIntensity;
+  shader.uniforms.uCarGiIntensity = CAR_ENV_UNIFORMS.uCarGiIntensity;
+  shader.uniforms.uCarSsrIntensity = CAR_ENV_UNIFORMS.uCarSsrIntensity;
+  shader.uniforms.uCarAoIntensity = CAR_ENV_UNIFORMS.uCarAoIntensity;
+}
+
+const SHARED_CAR_ENV_PARS = `
+  uniform vec3 uCarSunDir;
+  uniform vec3 uCarSunColor;
+  uniform vec3 uCarFillDir;
+  uniform vec3 uCarFillRimColor;
+  uniform vec3 uCarSkyColor;
+  uniform vec3 uCarGroundBounce;
+  uniform vec3 uCarHorizonColor;
+  uniform float uCarRimIntensity;
+  uniform float uCarGiIntensity;
+  uniform float uCarSsrIntensity;
+  uniform float uCarAoIntensity;
+  varying vec3 vGlbWN;
+  varying vec3 vGlbWPos;`;
+
+/**
+ * Shared low-ALU GLB car shader hook:
+ * - Step 4: Underbody / lower-chassis height AO
+ * - Step 9: Shared-uniform dual-tone Fresnel rim light (Lunar Sapphire / Mars Terracotta / Europa Cyan / MDX Desert)
+ * - Step 11: Analytical GI bounce fill + zero-RT horizon-matched SSR sheen for Intel UHD 620
+ * Canonical cache keys keep ALL 6 cars sharing compiled WebGL shader programs!
+ */
+function applySharedCarEnvShader(
+  mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
+  mode: 'std' | 'phys' | 'glass' | 'merged'
+): void {
+  const cacheKey =
+    mode === 'merged'
+      ? 'glb_car_env_v2_merged'
+      : mode === 'glass'
+        ? 'glb_car_env_v2_glass'
+        : mode === 'phys'
+          ? 'glb_car_env_v2_phys'
+          : 'glb_car_env_v2_std';
+
+  mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     if (
       !shader.vertexShader.includes('#include <begin_vertex>') ||
@@ -284,17 +505,36 @@ function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysica
     ) {
       return;
     }
+    bindSharedCarEnvUniforms(shader);
+
+    const extraVertPars =
+      mode === 'merged'
+        ? `attribute vec4 aCarPbr;
+           attribute float aCarH;
+           varying vec4 vCarPbr;
+           varying float vCarH;`
+        : '';
+    const extraVertAssign =
+      mode === 'merged'
+        ? `vCarPbr = aCarPbr;
+           vCarH = aCarH;`
+        : '';
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
         varying vec3 vGlbWN;
-        varying vec3 vGlbWPos;`
+        varying vec3 vGlbWPos;
+        varying vec3 vGlbLPos;
+        ${extraVertPars}`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vec3 glbLN = length(normal) > 0.001 ? normalize(normal) : vec3(0.0, 1.0, 0.0);
+        vGlbLPos = transformed;
+        ${extraVertAssign}
         #ifdef USE_INSTANCING
           vGlbWN = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * glbLN));
           vGlbWPos = (modelMatrix * (instanceMatrix * vec4(transformed, 1.0))).xyz;
@@ -303,44 +543,359 @@ function applySubtleLunarRim(mat: THREE.MeshStandardMaterial | THREE.MeshPhysica
           vGlbWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
         #endif`
       );
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vGlbWN;
-        varying vec3 vGlbWPos;`
-      )
-      .replace(
+
+    const extraFragPars =
+      mode === 'merged'
+        ? `varying vec4 vCarPbr;
+           varying float vCarH;`
+        : '';
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+      varying vec3 vGlbLPos;
+      ${SHARED_CAR_ENV_PARS}
+      ${extraFragPars}
+      float carHash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      vec3 carHorizonRefl(vec3 r, vec3 skyCol, vec3 horizCol, vec3 gndCol, vec3 sunDir, vec3 sunCol) {
+        // Razor-sharp automotive studio/desert horizon break line so curved paint & chrome read like real metal!
+        float skyMask = smoothstep(-0.035, 0.025, r.y);
+        float upperSky = smoothstep(0.04, 0.55, r.y);
+        vec3 upper = mix(horizCol * 1.15, mix(skyCol * 0.92, vec3(0.07, 0.22, 0.52), 0.45), upperSky);
+        vec3 lower = mix(gndCol * 0.38, gndCol * 1.08, smoothstep(-0.45, -0.02, r.y));
+        vec3 env = mix(lower, upper, skyMask);
+        // Bright solar horizon flare band right along curvature inflection
+        float beltLine = exp(-abs(r.y - 0.01) * 26.0);
+        env += horizCol * beltLine * 0.85;
+        // Dual-lobe specular: broad metallic sheen + razor-sharp clearcoat glint
+        float nds = max(0.0, dot(r, sunDir));
+        env += sunCol * (pow(nds, 14.0) * 0.42 + pow(nds, 72.0) * 1.65);
+        return env;
+      }`
+    );
+
+    if (mode === 'merged') {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+          roughnessFactor = clamp(vCarPbr.x, 0.05, 1.0);`
+        )
+        .replace(
+          '#include <metalnessmap_fragment>',
+          `#include <metalnessmap_fragment>
+          metalnessFactor = clamp(vCarPbr.y, 0.0, 1.0);`
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
+          vec3 gV = normalize(cameraPosition - vGlbWPos);
+          float gNdv = clamp(dot(gN, gV), 0.0, 1.0);
+          // Micro-surface texture: eliminates molded-plastic flatness (metallic flake + brushed grain + panel patina)
+          float gMicro = carHash21(floor(vGlbLPos.xz * 78.0 + vGlbLPos.y * 54.0));
+          float gBrush = carHash21(vec2(floor(vGlbLPos.x * 16.0), floor(vGlbLPos.y * 120.0 + vGlbLPos.z * 28.0)));
+          float gIsMetal = smoothstep(0.45, 0.85, metalnessFactor);
+          float gIsMatte = smoothstep(0.65, 0.90, roughnessFactor);
+          outgoingLight *= mix(1.0, 0.91 + gBrush * 0.16, gIsMetal * 0.65);
+          outgoingLight *= mix(1.0, 0.94 + gMicro * 0.12, gIsMatte * 0.55);
+          // Grounded underbody, wheel-arch & crevice AO + subtle desert road-dust dusting along lower skirt
+          float gAoW = uCarAoIntensity * vCarPbr.w;
+          float gAo = mix(1.0 - 0.52 * gAoW, 1.0, smoothstep(0.02, 0.42, vCarH))
+                    * mix(1.0 - 0.34 * gAoW, 1.0, smoothstep(-0.78, 0.28, gN.y));
+          float gDust = (1.0 - smoothstep(0.06, 0.36, vCarH)) * (0.28 + 0.32 * gIsMatte) * (0.65 + 0.35 * gMicro);
+          outgoingLight = mix(outgoingLight, diffuseColor.rgb * 0.65 + uCarGroundBounce * 0.38, gDust * 0.42);
+          outgoingLight *= mix(1.0, gAo, 0.80);
+          // Analytical canyon/sky GI hemisphere bounce
+          vec3 gGi = mix(uCarGroundBounce, uCarSkyColor, gN.y * 0.5 + 0.5);
+          outgoingLight += diffuseColor.rgb * gGi * (0.22 * uCarGiIntensity) * gAo;
+          // Crisp automotive Fresnel rim (warm sunlit key vs cool sky crest for silhouette pop!)
+          float gRimF = pow(1.0 - gNdv, 3.6);
+          float gSun = smoothstep(-0.14, 0.72, dot(gN, uCarSunDir));
+          float gFill = smoothstep(-0.18, 0.78, dot(gN, uCarFillDir));
+          float gTop = smoothstep(0.10, 0.85, gN.y);
+          vec3 gRimCol = uCarSunColor * gSun * 1.15 + uCarFillRimColor * gFill * 0.78 + uCarSkyColor * gTop * 0.55;
+          outgoingLight += gRimCol * gRimF * smoothstep(-0.50, 0.22, gN.y) * (0.30 * uCarRimIntensity);
+          // Crisp curved-panel horizon reflection + metallic flake glints
+          vec3 gRefl = reflect(-gV, gN);
+          vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
+          float gFlake = smoothstep(0.86, 0.99, gMicro) * (1.0 - gIsMatte) * 0.55;
+          float gEffRough = clamp(roughnessFactor + gDust * 0.35, 0.06, 1.0);
+          float gGloss = (1.0 - gEffRough) * (1.0 - gEffRough);
+          float gSsrF = mix(0.08, 1.0, pow(1.0 - gNdv, 3.2)) * gGloss * mix(0.35, 1.0, metalnessFactor);
+          outgoingLight += (gSsr + uCarSunColor * gFlake) * gSsrF * (0.78 * vCarPbr.z * uCarSsrIntensity) * gAo;
+          #include <opaque_fragment>`
+        );
+    } else if (mode === 'glass') {
+      shader.fragmentShader = shader.fragmentShader.replace(
         '#include <opaque_fragment>',
-        `vec3 gRimN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
-        vec3 gRimV = normalize(cameraPosition - vGlbWPos);
-        float gRimF = pow(1.0 - clamp(dot(gRimN, gRimV), 0.0, 1.0), 3.1);
-        float gSun = smoothstep(-0.18, 0.72, dot(gRimN, vec3(0.807, 0.192, -0.557)));
-        float gEarth = smoothstep(-0.22, 0.78, dot(gRimN, vec3(-0.678, 0.332, 0.656)));
-        float gUp = smoothstep(-0.55, 0.25, gRimN.y);
-        outgoingLight += (vec3(0.95, 0.78, 0.48) * gSun + vec3(0.3, 0.58, 1.02) * gEarth * 0.85) * gRimF * gUp * 0.2;
+        `vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
+        vec3 gV = normalize(cameraPosition - vGlbWPos);
+        float gNdv = clamp(dot(gN, gV), 0.0, 1.0);
+        float gFres = pow(1.0 - gNdv, 2.8);
+        vec3 gRefl = reflect(-gV, gN);
+        vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
+        outgoingLight += gSsr * mix(0.14, 1.0, gFres) * (0.85 * uCarSsrIntensity);
+        diffuseColor.a = clamp(diffuseColor.a + gFres * 0.28, 0.0, 0.94);
         #include <opaque_fragment>`
       );
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <opaque_fragment>',
+        `vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
+        vec3 gV = normalize(cameraPosition - vGlbWPos);
+        float gNdv = clamp(dot(gN, gV), 0.0, 1.0);
+        float gMicro = carHash21(floor(vGlbLPos.xz * 82.0 + vGlbLPos.y * 58.0));
+        float gAo = mix(1.0 - 0.44 * uCarAoIntensity, 1.0, smoothstep(-0.78, 0.28, gN.y));
+        outgoingLight *= mix(1.0, gAo, 0.72);
+        vec3 gGi = mix(uCarGroundBounce, uCarSkyColor, gN.y * 0.5 + 0.5);
+        outgoingLight += diffuseColor.rgb * gGi * (0.22 * uCarGiIntensity) * gAo;
+        float gRimF = pow(1.0 - gNdv, 3.6);
+        float gSun = smoothstep(-0.14, 0.72, dot(gN, uCarSunDir));
+        float gFill = smoothstep(-0.18, 0.78, dot(gN, uCarFillDir));
+        float gTop = smoothstep(0.10, 0.85, gN.y);
+        vec3 gRimCol = uCarSunColor * gSun * 1.15 + uCarFillRimColor * gFill * 0.78 + uCarSkyColor * gTop * 0.55;
+        outgoingLight += gRimCol * gRimF * smoothstep(-0.50, 0.22, gN.y) * (0.30 * uCarRimIntensity);
+        vec3 gRefl = reflect(-gV, gN);
+        vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
+        float gFlake = smoothstep(0.85, 0.99, gMicro) * (1.0 - roughnessFactor) * 0.65;
+        float gGloss = (1.0 - roughnessFactor) * (1.0 - roughnessFactor);
+        float gSsrF = mix(0.08, 1.0, pow(1.0 - gNdv, 3.0)) * gGloss * mix(0.42, 1.0, metalnessFactor);
+        outgoingLight += (gSsr + uCarSunColor * gFlake) * gSsrF * (0.82 * uCarSsrIntensity) * gAo;
+        #include <opaque_fragment>`
+      );
+    }
   };
-  return true;
 }
 
-function tunePrototypeMaterials(root: THREE.Group): void {
+function getSharedMergedCarMaterial(): THREE.MeshStandardMaterial {
+  if (!sharedMergedOpaqueMat) {
+    sharedMergedOpaqueMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 1.0,
+      metalness: 1.0,
+      envMapIntensity: 1.02,
+      side: THREE.DoubleSide,
+    });
+    applySharedCarEnvShader(sharedMergedOpaqueMat, 'merged');
+    sharedMergedOpaqueMat.needsUpdate = true;
+  }
+  return sharedMergedOpaqueMat;
+}
+
+/**
+ * Normalizes and merges meshes into one non-indexed BufferGeometry transformed into targetInv space.
+ * Supports indexed/non-indexed inputs, missing normals/uvs, and negative scale via inverse-transpose normal matrix.
+ */
+function mergeNormalizedMeshes(
+  entries: Array<{ mesh: THREE.Mesh; mat?: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; pbr?: CalibratedPbr }>,
+  targetInv: THREE.Matrix4,
+  options: { withVertexPbr: boolean; withUv: boolean; isWheel: boolean }
+): THREE.BufferGeometry | null {
+  if (entries.length === 0) return null;
+  let totalVerts = 0;
+  let keepUv = options.withUv;
+  const prepared: Array<{
+    geo: THREE.BufferGeometry;
+    mat?: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+    pbr?: CalibratedPbr;
+    worldMat: THREE.Matrix4;
+  }> = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const { mesh, mat, pbr } = entries[i];
+    const src = mesh.geometry;
+    const posAttr = src?.attributes?.position;
+    if (!posAttr || posAttr.count === 0) continue;
+    if (keepUv && !src.attributes.uv) keepUv = false;
+    const g = src.index ? src.toNonIndexed() : src.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    totalVerts += g.attributes.position.count;
+    prepared.push({ geo: g, mat, pbr, worldMat: mesh.matrixWorld });
+  }
+
+  if (totalVerts === 0 || prepared.length === 0) {
+    for (let i = 0; i < prepared.length; i++) prepared[i].geo.dispose();
+    return null;
+  }
+
+  const outPos = new Float32Array(totalVerts * 3);
+  const outNorm = new Float32Array(totalVerts * 3);
+  const outUv = keepUv ? new Float32Array(totalVerts * 2) : null;
+  const outCol = options.withVertexPbr ? new Float32Array(totalVerts * 3) : null;
+  const outPbr = options.withVertexPbr ? new Float32Array(totalVerts * 4) : null;
+  const outH = options.withVertexPbr ? new Float32Array(totalVerts) : null;
+
+  let cursor = 0;
+  for (let i = 0; i < prepared.length; i++) {
+    const { geo, mat, pbr, worldMat } = prepared[i];
+    const posAttr = geo.attributes.position;
+    const normAttr = geo.attributes.normal;
+    const uvAttr = keepUv ? geo.attributes.uv : null;
+    const count = posAttr.count;
+
+    _tmpRelMat.multiplyMatrices(targetInv, worldMat);
+    _tmpNormalMat3.getNormalMatrix(_tmpRelMat);
+
+    const cr = mat?.color.r ?? 1;
+    const cg = mat?.color.g ?? 1;
+    const cb = mat?.color.b ?? 1;
+    const pr = pbr?.roughness ?? 0.5;
+    const pm = pbr?.metalness ?? 0.5;
+    const pSsr = pbr?.ssrWeight ?? 0.5;
+    const pAo = pbr?.aoWeight ?? 0.9;
+
+    for (let v = 0; v < count; v++) {
+      const idx = cursor + v;
+      const i3 = idx * 3;
+      _tmpVec3.set(posAttr.getX(v), posAttr.getY(v), posAttr.getZ(v)).applyMatrix4(_tmpRelMat);
+      outPos[i3] = _tmpVec3.x;
+      outPos[i3 + 1] = _tmpVec3.y;
+      outPos[i3 + 2] = _tmpVec3.z;
+      const vy = _tmpVec3.y;
+
+      _tmpVec3.set(normAttr.getX(v), normAttr.getY(v), normAttr.getZ(v)).applyMatrix3(_tmpNormalMat3);
+      const nl = _tmpVec3.length();
+      if (nl > 1e-5) _tmpVec3.divideScalar(nl);
+      else _tmpVec3.set(0, 1, 0);
+      outNorm[i3] = _tmpVec3.x;
+      outNorm[i3 + 1] = _tmpVec3.y;
+      outNorm[i3 + 2] = _tmpVec3.z;
+
+      if (outUv && uvAttr) {
+        const i2 = idx * 2;
+        outUv[i2] = uvAttr.getX(v);
+        outUv[i2 + 1] = uvAttr.getY(v);
+      }
+      if (outCol && outPbr && outH) {
+        const i4 = idx * 4;
+        outCol[i3] = cr;
+        outCol[i3 + 1] = cg;
+        outCol[i3 + 2] = cb;
+        outPbr[i4] = pr;
+        outPbr[i4 + 1] = pm;
+        outPbr[i4 + 2] = pSsr;
+        outPbr[i4 + 3] = pAo;
+        outH[idx] = options.isWheel ? 0.88 : Math.max(0, Math.min(1, (vy - 0.04) / 0.54));
+      }
+    }
+    cursor += count;
+    geo.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
+  if (outUv) merged.setAttribute('uv', new THREE.BufferAttribute(outUv, 2));
+  if (outCol) merged.setAttribute('color', new THREE.BufferAttribute(outCol, 3));
+  if (outPbr) merged.setAttribute('aCarPbr', new THREE.BufferAttribute(outPbr, 4));
+  if (outH) merged.setAttribute('aCarH', new THREE.BufferAttribute(outH, 1));
+  merged.computeBoundingSphere();
+  merged.computeBoundingBox();
+  return merged;
+}
+
+function tuneSingleMaterial(
+  rawMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial
+): void {
+  const pbr = classifyMaterialPbr(rawMat);
+  const isGlass = isGlassLikeMat(rawMat);
+  rawMat.envMapIntensity = pbr.envMapIntensity;
+  // Clamp Sketchfab KHR_materials_emissive_strength peaks so headlights glow crisply instead of blinding bloom
+  if ((rawMat.emissiveIntensity ?? 0) > 1.35) {
+    rawMat.emissiveIntensity = 1.35;
+  }
+  if (!hasAnyTexture(rawMat)) {
+    rawMat.roughness = pbr.roughness;
+    rawMat.metalness = pbr.metalness;
+  }
+  if (rawMat instanceof THREE.MeshPhysicalMaterial) {
+    if (pbr.clearcoat !== undefined) {
+      rawMat.clearcoat = pbr.clearcoat;
+      rawMat.clearcoatRoughness = pbr.clearcoatRoughness ?? 0.2;
+    } else if ((rawMat.clearcoat ?? 0) > 0) {
+      rawMat.clearcoat = Math.min(rawMat.clearcoat, 0.58);
+      rawMat.clearcoatRoughness = Math.max(rawMat.clearcoatRoughness ?? 0, 0.2);
+    }
+  }
+  if (rawMat.onBeforeCompile === THREE.Material.prototype.onBeforeCompile) {
+    if (isGlass) {
+      applySharedCarEnvShader(rawMat, 'glass');
+    } else if (
+      !rawMat.transparent &&
+      rawMat.opacity >= 0.99 &&
+      rawMat.alphaTest === 0 &&
+      !isEmissiveOrExhaustGlowMat(rawMat)
+    ) {
+      applySharedCarEnvShader(
+        rawMat,
+        rawMat instanceof THREE.MeshPhysicalMaterial ? 'phys' : 'std'
+      );
+    }
+  }
+  rawMat.needsUpdate = true;
+}
+
+/**
+ * Optimizes a normalized GLB prototype in place:
+ * 1. Consolidates untextured opaque non-emissive non-tintable static sub-meshes into 1 vertex-colored PBR draw call
+ * 2. Merges same-material static opaque meshes (preserving paint tinting, headlights, brake lights, exhaust glow, glass)
+ * 3. Merges untextured opaque non-tintable sub-meshes inside each spinning wheel group into 1 draw call per wheel
+ * 4. Calibrates PBR clearcoat/metalness/roughness/envMapIntensity and applies canonical shared rim/GI/SSR shaders
+ * 5. Disables castShadow on glass, emissives, and tiny decorative meshes (< 0.25m world radius)
+ */
+function tuneAndMergePrototype(root: THREE.Group, url: string): void {
+  root.updateMatrixWorld(true);
+  const protoInv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+
+  // Identify animated subtrees (spinning/steering wheels, blower pulleys, throttle flaps)
+  const wheelRoots: THREE.Object3D[] = [];
+  const animatedSet = new Set<THREE.Object3D>();
+  const markSubtree = (node: THREE.Object3D) => {
+    animatedSet.add(node);
+    for (let i = 0; i < node.children.length; i++) markSubtree(node.children[i]);
+  };
+  root.traverse((obj) => {
+    const nm = obj.name || '';
+    if (/^Wheel_(FL|FR|RL2?|RR2?)$/.test(nm)) {
+      wheelRoots.push(obj);
+      markSubtree(obj);
+    } else if (nm.startsWith('Blower_Pulley_') || nm.startsWith('Scoop_Flap_')) {
+      markSubtree(obj);
+    }
+  });
+
   const seenMats = new Set<THREE.Material>();
+  let beforeCount = 0;
+  let afterCount = 0;
+
+  // Collect static meshes into either unified untextured PBR batch or per-material same-attr buckets
+  const unifiedStatic: Array<{
+    mesh: THREE.Mesh;
+    mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+    pbr: CalibratedPbr;
+  }> = [];
+  const sameMatStatic = new Map<
+    string,
+    { mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial; entries: Array<{ mesh: THREE.Mesh }>; hasUv: boolean }
+  >();
+  const toRemove: THREE.Object3D[] = [];
+
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh) return;
+    beforeCount++;
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     let hasGlassLike = false;
+    let hasEmissive = false;
     for (const rawMat of mats) {
       if (!rawMat) continue;
-      if (
-        rawMat.transparent ||
-        rawMat.opacity < 0.99 ||
-        (rawMat instanceof THREE.MeshPhysicalMaterial && (rawMat.transmission ?? 0) > 0.05)
-      ) {
-        hasGlassLike = true;
-      }
+      if (isGlassLikeMat(rawMat)) hasGlassLike = true;
+      if (isEmissiveOrExhaustGlowMat(rawMat)) hasEmissive = true;
       if (seenMats.has(rawMat)) continue;
       seenMats.add(rawMat);
       if (rawMat instanceof THREE.MeshStandardMaterial || rawMat instanceof THREE.MeshPhysicalMaterial) {
@@ -356,18 +911,158 @@ function tunePrototypeMaterials(root: THREE.Group): void {
           }
           // Preserve transmission / glass transparency untouched
         }
-        if (applySubtleLunarRim(rawMat)) {
+        const isPhys = rawMat instanceof THREE.MeshPhysicalMaterial;
+        const hasTransmission = isPhys && (rawMat.transmission ?? 0) > 0.01;
+        const nm = (rawMat.name || '').toLowerCase();
+        if (
+          !rawMat.transparent &&
+          rawMat.opacity >= 0.99 &&
+          rawMat.alphaTest === 0 &&
+          !hasTransmission &&
+          rawMat.emissiveIntensity <= 0.25 &&
+          !nm.includes('glass') &&
+          !nm.includes('window') &&
+          !nm.includes('windshield') &&
+          rawMat.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
+        ) {
+          applySharedCarEnvShader(rawMat, isPhys ? 'phys' : 'std');
           rawMat.needsUpdate = true;
         }
       }
     }
-    mesh.castShadow = !hasGlassLike;
-    mesh.receiveShadow = !hasGlassLike;
-    mesh.frustumCulled = true;
+
     if (mesh.geometry && !mesh.geometry.boundingSphere) {
       mesh.geometry.computeBoundingSphere();
     }
+    mesh.getWorldScale(_tmpWorldScale);
+    const worldR =
+      (mesh.geometry?.boundingSphere?.radius ?? 0) *
+      Math.max(_tmpWorldScale.x, _tmpWorldScale.y, _tmpWorldScale.z);
+
+    mesh.frustumCulled = true;
+    mesh.castShadow = !hasGlassLike && !hasEmissive && worldR >= 0.25;
+    mesh.receiveShadow = !hasGlassLike && !hasEmissive;
+
+    // Leave animated meshes untouched in this pass (wheels merged separately below!)
+    if (animatedSet.has(mesh)) return;
+    if (Array.isArray(mesh.material) || mesh.children.length > 0) return;
+    if ((mesh as THREE.InstancedMesh).isInstancedMesh || (mesh as THREE.SkinnedMesh).isSkinnedMesh) return;
+
+    const mat = mesh.material;
+    if (!(mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial)) return;
+    if (hasGlassLike || mat.alphaTest > 0 || !mesh.geometry?.attributes?.position) return;
+
+    const canUnify =
+      !hasEmissive &&
+      !isPaintTintMat(mat) &&
+      !hasAnyTexture(mat) &&
+      mat.opacity >= 0.99;
+
+    if (canUnify) {
+      unifiedStatic.push({ mesh, mat, pbr: classifyMaterialPbr(mat) });
+    } else if (mat.opacity >= 0.99) {
+      const hasUv = Boolean(mesh.geometry.attributes.uv);
+      const bKey = `${mat.uuid}|${hasUv ? 1 : 0}`;
+      let bucket = sameMatStatic.get(bKey);
+      if (!bucket) {
+        bucket = { mat, entries: [], hasUv };
+        sameMatStatic.set(bKey, bucket);
+      }
+      bucket.entries.push({ mesh });
+    }
   });
+
+  // 1) Merge untextured opaque non-tintable non-emissive static body meshes into 1 draw call!
+  if (unifiedStatic.length >= 2) {
+    const geo = mergeNormalizedMeshes(unifiedStatic, protoInv, {
+      withVertexPbr: true,
+      withUv: false,
+      isWheel: false,
+    });
+    if (geo) {
+      const batch = new THREE.Mesh(geo, getSharedMergedCarMaterial());
+      batch.name = 'GlbStaticMergedPbr';
+      batch.castShadow = true;
+      batch.receiveShadow = true;
+      batch.frustumCulled = true;
+      root.add(batch);
+      for (let i = 0; i < unifiedStatic.length; i++) toRemove.push(unifiedStatic[i].mesh);
+    }
+  }
+
+  // 2) Merge same-material static opaque meshes (e.g. duplicate paint, headlights, taillights, titanium)
+  sameMatStatic.forEach(({ mat, entries, hasUv }) => {
+    if (entries.length < 2) return;
+    const geo = mergeNormalizedMeshes(entries, protoInv, {
+      withVertexPbr: false,
+      withUv: hasUv,
+      isWheel: false,
+    });
+    if (geo) {
+      let anyCast = false;
+      let anyRecv = false;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].mesh.castShadow) anyCast = true;
+        if (entries[i].mesh.receiveShadow) anyRecv = true;
+        toRemove.push(entries[i].mesh);
+      }
+      const batch = new THREE.Mesh(geo, mat);
+      batch.name = `GlbSameMat_${mat.name || 'part'}`;
+      batch.castShadow = anyCast && !isEmissiveOrExhaustGlowMat(mat);
+      batch.receiveShadow = anyRecv;
+      batch.frustumCulled = true;
+      root.add(batch);
+    }
+  });
+
+  // 3) Merge untextured opaque non-tintable sub-meshes inside each wheel group into 1 draw call per wheel!
+  for (let w = 0; w < wheelRoots.length; w++) {
+    const wRoot = wheelRoots[w];
+    const wInv = new THREE.Matrix4().copy(wRoot.matrixWorld).invert();
+    const wheelMeshes: Array<{
+      mesh: THREE.Mesh;
+      mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+      pbr: CalibratedPbr;
+    }> = [];
+    wRoot.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (!m.isMesh || Array.isArray(m.material) || m.children.length > 0) return;
+      const mat = m.material;
+      if (!(mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshPhysicalMaterial)) return;
+      if (isGlassLikeMat(mat) || isEmissiveOrExhaustGlowMat(mat) || isPaintTintMat(mat) || hasAnyTexture(mat)) {
+        return;
+      }
+      if (mat.alphaTest > 0 || mat.opacity < 0.99 || !m.geometry?.attributes?.position) return;
+      wheelMeshes.push({ mesh: m, mat, pbr: classifyMaterialPbr(mat) });
+    });
+    if (wheelMeshes.length >= 2) {
+      const geo = mergeNormalizedMeshes(wheelMeshes, wInv, {
+        withVertexPbr: true,
+        withUv: false,
+        isWheel: true,
+      });
+      if (geo) {
+        const batch = new THREE.Mesh(geo, getSharedMergedCarMaterial());
+        batch.name = `${wRoot.name}_MergedPbr`;
+        batch.castShadow = true;
+        batch.receiveShadow = true;
+        batch.frustumCulled = true;
+        wRoot.add(batch);
+        for (let i = 0; i < wheelMeshes.length; i++) toRemove.push(wheelMeshes[i].mesh);
+      }
+    }
+  }
+
+  for (let i = 0; i < toRemove.length; i++) {
+    toRemove[i].parent?.remove(toRemove[i]);
+  }
+
+  root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) afterCount++;
+  });
+  console.info(
+    `[glbCarAdapter] Merged ${url}: ${beforeCount} -> ${afterCount} meshes (saved ${beforeCount - afterCount} draw calls)`
+  );
 }
 
 function buildPrototype(
@@ -451,7 +1146,7 @@ function buildPrototype(
 
   const group = new THREE.Group();
   group.add(pivot);
-  tunePrototypeMaterials(group);
+  tuneAndMergePrototype(group, url);
 
   const rotDeg = Math.round(((autoRotY * 180) / Math.PI) % 360);
   const rawInfo = `raw=[${rawSize.x.toFixed(2)},${rawSize.y.toFixed(2)},${rawSize.z.toFixed(2)}] norm=[${finalSize.x.toFixed(2)},${finalSize.y.toFixed(2)},${finalSize.z.toFixed(2)}] yaw=${rotDeg}deg minY=${finalMinY.toFixed(3)}`;
@@ -701,9 +1396,34 @@ function buildWarCarRigFromPrototype(
   // Clone parsed GLB hierarchy safely (shares cached geometries/materials/textures!)
   const modelClone = proto.group.clone(true);
   const smallShadowCasters: Array<{ mesh: THREE.Mesh; origCastShadow: boolean }> = [];
+  const bodyPaintMats: THREE.MeshStandardMaterial[] = [];
+  const accentPaintMats: THREE.MeshStandardMaterial[] = [];
+  const wheelEntries: Array<{ obj: THREE.Object3D; steerPivot: THREE.Group | null; isFront: boolean }> = [];
+  const pulleyObjs: THREE.Object3D[] = [];
+  const flapObjs: THREE.Object3D[] = [];
+  const mounts = new Map<string, THREE.Vector3>();
+  const clonedPaintBySource = new Map<THREE.Material, THREE.MeshStandardMaterial>();
   const tmpScale = new THREE.Vector3();
+  const seenWheelNames = new Set<string>();
+
   modelClone.updateMatrixWorld(true);
+  const foundWheels: Array<{ obj: THREE.Object3D; isFront: boolean }> = [];
+
   modelClone.traverse((obj) => {
+    const nm = obj.name || '';
+    if (nm.startsWith('Mount_')) {
+      const wp = new THREE.Vector3();
+      obj.getWorldPosition(wp);
+      mounts.set(nm, wp);
+    } else if (/^Wheel_(FL|FR|RL2?|RR2?)$/.test(nm) && !seenWheelNames.has(nm)) {
+      seenWheelNames.add(nm);
+      foundWheels.push({ obj, isFront: nm === 'Wheel_FL' || nm === 'Wheel_FR' });
+    } else if (nm.startsWith('Blower_Pulley_')) {
+      pulleyObjs.push(obj);
+    } else if (nm.startsWith('Scoop_Flap_')) {
+      flapObjs.push(obj);
+    }
+
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh) return;
     mesh.frustumCulled = true;
@@ -716,8 +1436,68 @@ function buildWarCarRigFromPrototype(
     if (worldR > 0 && worldR < 0.25 && mesh.castShadow) {
       smallShadowCasters.push({ mesh, origCastShadow: true });
     }
+
+    // Per-rig cloned paint materials ONLY for Mat_BodyPaint / Mat_AccentPaint when tintable!
+    if (opts.tintPaint) {
+      const origMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      let replaced = false;
+      const nextMats = origMats.map((m) => {
+        if (!m || !(m instanceof THREE.MeshStandardMaterial)) return m;
+        const mn = m.name || '';
+        const isBody = mn === 'Mat_BodyPaint' || mn.startsWith('Mat_BodyPaint.');
+        const isAccent = mn === 'Mat_AccentPaint' || mn.startsWith('Mat_AccentPaint.');
+        if (!isBody && !isAccent) return m;
+        replaced = true;
+        let cm = clonedPaintBySource.get(m);
+        if (!cm) {
+          cm = m.clone();
+          cm.onBeforeCompile = m.onBeforeCompile;
+          cm.customProgramCacheKey = m.customProgramCacheKey;
+          cm.needsUpdate = true;
+          clonedPaintBySource.set(m, cm);
+          if (isBody) bodyPaintMats.push(cm);
+          else accentPaintMats.push(cm);
+        }
+        return cm;
+      });
+      if (replaced) {
+        mesh.material = Array.isArray(mesh.material) ? nextMats : nextMats[0];
+      }
+    }
   });
+
+  // Apply initial war-paint / bot livery tint immediately if present
+  if (opts.tintPaint) {
+    if (opts.bodyHex) {
+      for (const m of bodyPaintMats) m.color.set(opts.bodyHex);
+    }
+    if (opts.accentHex) {
+      for (const m of accentPaintMats) m.color.set(opts.accentHex);
+    }
+  }
+
+  // Wrap front wheels in steering pivot groups so steerAngle (Y) & wheelSpin (X) never gimbal-lock!
+  for (const fw of foundWheels) {
+    if (fw.isFront && fw.obj.parent) {
+      const steerPivot = new THREE.Group();
+      steerPivot.position.copy(fw.obj.position);
+      steerPivot.rotation.set(0, 0, 0);
+      steerPivot.scale.set(1, 1, 1);
+      fw.obj.parent.add(steerPivot);
+      fw.obj.position.set(0, 0, 0);
+      steerPivot.add(fw.obj);
+      wheelEntries.push({ obj: fw.obj, steerPivot, isFront: true });
+    } else {
+      wheelEntries.push({ obj: fw.obj, steerPivot: null, isFront: false });
+    }
+  }
+
   chassis.add(modelClone);
+  chassis.updateMatrixWorld(true);
+  const localMount = (key: string): THREE.Vector3 | null => {
+    const wp = mounts.get(key);
+    return wp ? chassis.worldToLocal(wp.clone()) : null;
+  };
 
   const { halfW, height, frontZ, rearZ, targetLength } = proto;
 
@@ -737,15 +1517,15 @@ function buildWarCarRigFromPrototype(
   // Dynamic cobalt-blue plasma ground glow beneath rear diffuser during boost
   const boostGlowMat = new THREE.MeshBasicMaterial({
     map: textures.dustSprite,
-    color: new THREE.Color(0x2890ff).multiplyScalar(1.4),
+    color: new THREE.Color(0x2890ff).multiplyScalar(0.85),
     transparent: true,
     opacity: 0.0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
   const boostGroundGlow = new THREE.Mesh(sharedBoostGlowGeo, boostGlowMat);
-  boostGroundGlow.scale.set(halfW * 3.4, 1, targetLength * 1.55);
-  boostGroundGlow.position.set(0, 0.14, rearZ + 0.65);
+  boostGroundGlow.scale.set(halfW * 2.4, 1, targetLength * 1.15);
+  boostGroundGlow.position.set(0, 0.14, rearZ + 0.55);
   boostGroundGlow.renderOrder = 2;
   root.add(boostGroundGlow);
 
@@ -753,6 +1533,7 @@ function buildWarCarRigFromPrototype(
   const thrusterFlames: THREE.Mesh[] = [];
   const plasmaMats: THREE.ShaderMaterial[] = [];
   const heatHazeMats: THREE.ShaderMaterial[] = [];
+  const heatHazeMeshes: THREE.Mesh[] = [];
   const sootRingMat = new THREE.MeshStandardMaterial({
     color: 0x161210,
     roughness: 0.94,
@@ -764,19 +1545,31 @@ function buildWarCarRigFromPrototype(
   const nozzleOffsetX = halfW * 0.44;
   const nozzleY = Math.max(0.24, Math.min(0.38, height * 0.24));
   const nozzleZ = rearZ - 0.1;
+  const thrusterMountL = localMount('Mount_Thruster_L');
+  const thrusterMountR = localMount('Mount_Thruster_R');
 
   for (const side of [-1, 1]) {
+    const customMount = side < 0 ? thrusterMountL : thrusterMountR;
     const pod = new THREE.Group();
-    pod.position.set(side * nozzleOffsetX, nozzleY, nozzleZ);
+    if (customMount) {
+      pod.position.copy(customMount);
+      pod.position.z -= 0.18;
+    } else {
+      pod.position.set(side * nozzleOffsetX, nozzleY, nozzleZ);
+    }
     pod.rotation.x = Math.PI * 0.5;
 
-    const housing = new THREE.Mesh(sharedNozzleGeo, sharedNozzleMat);
-    housing.castShadow = true;
-    pod.add(housing);
+    // Only attach procedural cylinder housings when no Blender-exported turbine mount exists!
+    if (!customMount) {
+      const housing = new THREE.Mesh(sharedNozzleGeo, sharedNozzleMat);
+      housing.castShadow = true;
+      pod.add(housing);
+    }
 
     const lip = new THREE.Mesh(sharedSootLipGeo, sootRingMat);
     lip.rotation.x = Math.PI / 2;
-    lip.position.y = 0.21;
+    lip.position.y = customMount ? 0.19 : 0.21;
+    lip.visible = !customMount;
     pod.add(lip);
 
     const pOuterMat = createGlbPlasmaMaterial(false, side * 1.4);
@@ -816,7 +1609,9 @@ function buildWarCarRigFromPrototype(
     const hazeCone = new THREE.Mesh(sharedHazeConeGeo, hazeMat);
     hazeCone.position.y = 0.26;
     hazeCone.renderOrder = 4;
+    hazeCone.visible = false;
     pod.add(hazeCone);
+    heatHazeMeshes.push(hazeCone);
 
     chassis.add(pod);
   }
@@ -826,38 +1621,44 @@ function buildWarCarRigFromPrototype(
   const hlY = height * 0.39;
   const hlX = halfW * 0.56;
   const hlZ = frontZ + 0.36;
+  const hlMountL = localMount('Mount_Headlight_L') ?? new THREE.Vector3(-hlX, hlY, hlZ);
+  const hlMountR = localMount('Mount_Headlight_R') ?? new THREE.Vector3(hlX, hlY, hlZ);
   const goodHeadlight = new THREE.Mesh(
     sharedHeadlightLensGeo,
     new THREE.MeshBasicMaterial({ color: _cHlGood.clone().multiplyScalar(1.06), visible: false })
   );
   goodHeadlight.visible = false;
-  goodHeadlight.position.set(-hlX, hlY, hlZ);
+  goodHeadlight.position.copy(hlMountL);
   chassis.add(goodHeadlight);
 
   const goodBeamBaseOpacity = opts.isPlayer ? 0.16 : 0.08;
   const goodBeamMat = createGlbBeamMaterial(0xffe6a8, goodBeamBaseOpacity * 0.42);
   const goodCone = new THREE.Mesh(sharedHeadlightConeGeo, goodBeamMat);
-  goodCone.position.set(-hlX, hlY, hlZ);
+  goodCone.position.copy(hlMountL);
   chassis.add(goodCone);
 
   const dimBeamBaseOpacity = opts.isPlayer ? 0.1 : 0.048;
   const dimBeamMat = createGlbBeamMaterial(0xe0c482, dimBeamBaseOpacity * 0.42);
   const dimCone = new THREE.Mesh(sharedHeadlightConeGeo, dimBeamMat);
   dimCone.scale.set(0.75, 0.75, 0.72);
-  dimCone.position.set(hlX, hlY, hlZ);
+  dimCone.position.copy(hlMountR);
   chassis.add(dimCone);
 
-  // Rear red HDR brake-light glow strips tucked cleanly inside the tapered tail fascia
+  // Rear red HDR brake-light glow strips snapped directly to exported Mount_Brake_L/R anchors!
   const brakeLights: THREE.Mesh[] = [];
   const blY = Math.max(0.52, height * 0.49);
   const blZ = rearZ - 0.16;
-  for (const bx of [-halfW * 0.42, halfW * 0.42]) {
+  const blMounts = [
+    localMount('Mount_Brake_L') ?? new THREE.Vector3(-halfW * 0.42, blY, blZ),
+    localMount('Mount_Brake_R') ?? new THREE.Vector3(halfW * 0.42, blY, blZ),
+  ];
+  for (const bm of blMounts) {
     const strip = new THREE.Mesh(
       sharedBrakeStripGeo,
       new THREE.MeshBasicMaterial({ color: _cBrakeIdle.clone() })
     );
     strip.scale.set(0.86, 0.85, 0.85);
-    strip.position.set(bx, blY, blZ);
+    strip.position.copy(bm);
     chassis.add(strip);
     brakeLights.push(strip);
   }
@@ -884,6 +1685,7 @@ function buildWarCarRigFromPrototype(
   let dynamicPitch = 0;
   let exhaustHeat = 0;
   let boostPower = 0;
+  let pulleyAngle = 0;
   let lastLodTier = -1;
 
   const ownedMats: THREE.Material[] = [
@@ -923,6 +1725,10 @@ function buildWarCarRigFromPrototype(
     looseArmor: [],
     contactShadow,
     boostLight,
+    setPaint(bodyHex: string, accentHex: string) {
+      for (let i = 0; i < bodyPaintMats.length; i++) bodyPaintMats[i].color.set(bodyHex);
+      for (let i = 0; i < accentPaintMats.length; i++) accentPaintMats[i].color.set(accentHex);
+    },
     dispose() {
       const seen = new Set<THREE.Material>();
       for (const m of ownedMats) {
@@ -949,6 +1755,8 @@ function buildWarCarRigFromPrototype(
       speedMs,
       throttle,
       braking,
+      steerAngle,
+      wheelSpin,
       boosting,
       airborne,
       damageStage,
@@ -956,31 +1764,51 @@ function buildWarCarRigFromPrototype(
       groundYOffset,
     }) {
       const safeDt = Math.min(0.08, Math.max(0, dt));
+
+      // Animate real Blender-exported spinning wheels, front steering pivots, pulleys & throttle butterflies!
+      for (let i = 0; i < wheelEntries.length; i++) {
+        const we = wheelEntries[i];
+        if (we.steerPivot) we.steerPivot.rotation.y = steerAngle;
+        we.obj.rotation.x = wheelSpin;
+      }
+      if (pulleyObjs.length > 0) {
+        pulleyAngle += safeDt * (10 + throttle * 26 + speedMs * 0.6 + (boosting ? 18 : 0));
+        for (let i = 0; i < pulleyObjs.length; i++) {
+          pulleyObjs[i].rotation.z = pulleyAngle * (i % 3 === 2 ? -1.8 : 1.0);
+        }
+      }
+      if (flapObjs.length > 0) {
+        const flapRot = Math.min(1.15, throttle * 1.15 + (boosting ? 0.25 : 0));
+        for (let i = 0; i < flapObjs.length; i++) {
+          flapObjs[i].rotation.x = flapRot;
+        }
+      }
       const exhTarget = boosting ? 1.0 : Math.max(0, (throttle - 0.5) * 0.85 + Math.min(0.28, speedMs / 160));
       exhaustHeat += (exhTarget - exhaustHeat) * (1 - Math.exp(-(exhTarget > exhaustHeat ? 2.4 : 0.9) * safeDt));
 
       const targetBoostPwr = boosting ? 1.0 : opts.isPlayer && speedMs > 40 ? 0.45 : 0.0;
       boostPower += (targetBoostPwr - boostPower) * (1 - Math.exp(-10.5 * safeDt));
 
-      // Subtle engine idle vibration + road rattle + suspension squat/bounce
+      // Subtle engine idle vibration + road rattle + strictly clamped suspension flex so fused tires never clip ground
       rattlePhase += safeDt * (22 + speedMs * 1.1 + throttle * 18 + (boosting ? 14 : 0));
-      const dmgShake = damageStage >= 2 ? 0.015 * (damageStage - 1) : 0;
-      const rattleAmp = (airborne ? 0.002 : 0.008 + throttle * 0.01 + Math.min(1, speedMs / 48) * 0.012) + dmgShake * 0.45;
-      chassis.position.y = Math.sin(rattlePhase) * rattleAmp - suspensionCompression * 0.3;
+      const dmgShake = damageStage >= 2 ? 0.012 * (damageStage - 1) : 0;
+      const rattleAmp = (airborne ? 0.002 : 0.006 + throttle * 0.008 + Math.min(1, speedMs / 48) * 0.01) + dmgShake * 0.35;
+      const clampedComp = Math.max(-0.14, Math.min(0.18, suspensionCompression));
+      chassis.position.y = Math.sin(rattlePhase) * rattleAmp - clampedComp * 0.14;
 
-      const targetPitch = braking ? -0.055 : throttle * (boosting ? 0.068 : 0.032);
+      const targetPitch = braking ? -0.026 : throttle * (boosting ? 0.036 : 0.018);
       dynamicPitch += (targetPitch - dynamicPitch) * (1 - Math.exp(-8.5 * safeDt));
       const dmgPitchShake =
-        damageStage >= 2 ? Math.sin(time * (28 + speedMs * 0.55)) * 0.012 * (damageStage - 1) : 0;
+        damageStage >= 2 ? Math.sin(time * (28 + speedMs * 0.55)) * 0.01 * (damageStage - 1) : 0;
       chassis.rotation.x += dynamicPitch + dmgPitchShake;
 
-      // Ground contact shadow & cobalt plasma ground glow
-      contactShadow.position.y = Math.max(-14, groundYOffset + 0.09);
+      // Ground contact shadow & cobalt plasma ground glow flush on sand/road surface
+      contactShadow.position.y = Math.max(-14, groundYOffset + 0.075);
       const shadowScale = 1 + Math.min(1.4, Math.abs(groundYOffset) * 0.07);
       contactShadow.scale.set(halfW * 2.6 * shadowScale, 1, targetLength * 1.48 * shadowScale);
       csMat.opacity = Math.max(0.14, 0.9 - Math.abs(groundYOffset) * 0.06);
 
-      boostGroundGlow.position.y = Math.max(-14, groundYOffset + 0.14);
+      boostGroundGlow.position.y = Math.max(-14, groundYOffset + 0.13);
       boostGlowMat.opacity = boostPower > 0.04 ? (0.34 + Math.sin(time * 48) * 0.08) * boostPower : 0.0;
       boostGroundGlow.visible = boostGlowMat.opacity > 0.01;
 
@@ -1013,9 +1841,13 @@ function buildWarCarRigFromPrototype(
       sootRingMat.emissiveIntensity = sootGlow * 1.05;
 
       const hazePower = Math.min(1.0, throttle * 0.35 + boostPower * 0.9 + exhaustHeat * 0.25);
+      const showHaze = hazePower > 0.02;
       for (let i = 0; i < heatHazeMats.length; i++) {
         heatHazeMats[i].uniforms.uTime.value = time;
         heatHazeMats[i].uniforms.uPower.value = hazePower;
+      }
+      for (let i = 0; i < heatHazeMeshes.length; i++) {
+        heatHazeMeshes[i].visible = showHaze;
       }
 
       if (boostLight) {

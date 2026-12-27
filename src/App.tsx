@@ -32,6 +32,38 @@ import {
   TitleOverlay,
 } from './hud/Menus';
 import { RacingHud } from './hud/RacingHud';
+import { MultiplayerModal } from './hud/MultiplayerModal';
+import { useIsTouchDevice } from './hud/useIsTouchDevice';
+import { MultiplayerRoomManager, type RoomSnapshot } from './multiplayer/roomManager';
+
+function requestFullscreenLandscape(): void {
+  try {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      fullscreenElement?: Element | null;
+    };
+    const rootEl = document.documentElement as HTMLElement & {
+      requestFullscreen?: () => Promise<void>;
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    const inFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+    if (!inFs) {
+      if (typeof rootEl.requestFullscreen === 'function') {
+        void rootEl.requestFullscreen().catch(() => {});
+      } else if (typeof rootEl.webkitRequestFullscreen === 'function') {
+        void rootEl.webkitRequestFullscreen();
+      }
+    }
+    const orient = screen.orientation as ScreenOrientation & {
+      lock?: (orientation: 'landscape') => Promise<void>;
+    };
+    if (orient && typeof orient.lock === 'function') {
+      void orient.lock('landscape').catch(() => {});
+    }
+  } catch {
+    // Browser blocked fullscreen/orientation lock silently
+  }
+}
 
 const INITIAL_HUD: HudSnapshot = {
   phase: 'title',
@@ -68,6 +100,17 @@ const INITIAL_HUD: HudSnapshot = {
   speedLinesEnabled: true,
   cameraMode: 'chase_close',
   fps: 60,
+  frameTimeMs: 16.6,
+  frameBoost: 'off',
+  drsScale: 1.0,
+  effectiveResPct: 100,
+  exploreMode: false,
+  playerX: 0,
+  playerZ: 0,
+  headingDeg: 0,
+  altitudeM: 0,
+  nearestLandmark: '',
+  nearestLandmarkDist: 0,
   muted: false,
   launchQuality: '',
   impactFlash: 0,
@@ -78,6 +121,24 @@ const INITIAL_HUD: HudSnapshot = {
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<LunarGameEngine | null>(null);
+  const isTouch = useIsTouchDevice();
+  const [isPortrait, setIsPortrait] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
+  const [dismissRotate, setDismissRotate] = useState(false);
+
+  useEffect(() => {
+    const onOrient = () => {
+      setIsPortrait(window.innerHeight > window.innerWidth);
+    };
+    onOrient();
+    window.addEventListener('resize', onOrient);
+    window.addEventListener('orientationchange', onOrient);
+    return () => {
+      window.removeEventListener('resize', onOrient);
+      window.removeEventListener('orientationchange', onOrient);
+    };
+  }, []);
 
   const [settings, setSettings] = useState<PersistedSettings>(() => loadSettings());
   const [phase, setPhase] = useState<GamePhase>('title');
@@ -85,6 +146,42 @@ export default function App() {
   const [results, setResults] = useState<RaceResultsSnapshot | null>(null);
   const [showHowTo, setShowHowTo] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showMultiplayer, setShowMultiplayer] = useState(false);
+  const roomRef = useRef<MultiplayerRoomManager | null>(null);
+  const [roomSnap, setRoomSnap] = useState<RoomSnapshot>({
+    status: 'idle',
+    code: '',
+    mode: '1v1',
+    role: null,
+    mapId: 'crater_circuit',
+    fillBots: true,
+    localId: '',
+    localName: 'DRIVER',
+    players: [],
+    error: null,
+    maxPlayers: 2,
+  });
+
+  useEffect(() => {
+    const manager = new MultiplayerRoomManager({
+      onUpdate: (snap) => setRoomSnap(snap),
+      onRaceStart: (session) => {
+        setShowMultiplayer(false);
+        setSettings((prev) => ({ ...prev, mapId: session.mapId }));
+        engineRef.current?.startMultiplayerRace(session, (local, hostBots) => {
+          manager.sendLocalState(local, hostBots);
+        });
+      },
+      onRemoteStates: (cars) => {
+        engineRef.current?.ingestRemoteCarStates(cars);
+      },
+    });
+    roomRef.current = manager;
+    return () => {
+      manager.leave();
+      roomRef.current = null;
+    };
+  }, []);
   const [selectInitialTab, setSelectInitialTab] = useState<'circuit' | 'garage'>('circuit');
   const [bootError, setBootError] = useState<string | null>(null);
   const [vehicleStatus, setVehicleStatus] = useState<{
@@ -231,7 +328,8 @@ export default function App() {
       const nextGraphics: GraphicsSettings = { ...prev.graphics, ...partial };
       const keys = Object.keys(partial);
       const prefOnly =
-        keys.length > 0 && keys.every((k) => k === 'showFps' || k === 'fpsCap');
+        keys.length > 0 &&
+        keys.every((k) => k === 'showFps' || k === 'fpsCap' || k === 'frameBoost');
       const matched =
         prefOnly && prev.quality === 'auto'
           ? 'auto'
@@ -242,7 +340,11 @@ export default function App() {
         quality: matched,
       };
       saveSettings(next);
-      engineRef.current?.setGraphicsSettings(nextGraphics, matched);
+      if (partial.frameBoost !== undefined) {
+        engineRef.current?.setFrameBoost(partial.frameBoost);
+      } else {
+        engineRef.current?.setGraphicsSettings(nextGraphics, matched);
+      }
       return next;
     });
   };
@@ -256,6 +358,7 @@ export default function App() {
               ...GRAPHICS_PRESETS[preset],
               showFps: prev.graphics.showFps,
               fpsCap: prev.graphics.fpsCap,
+              frameBoost: prev.graphics.frameBoost,
             };
       const next: PersistedSettings = {
         ...prev,
@@ -336,7 +439,14 @@ export default function App() {
         </div>
       )}
 
-      {showLoading && !bootError && <LoadingScreen progress={boot} />}
+      {showLoading && !bootError && (
+        <LoadingScreen
+          progress={boot}
+          mapName={TRACK_MAPS.find((m) => m.id === settings.mapId)?.name}
+          mapLength={TRACK_MAPS.find((m) => m.id === settings.mapId)?.lengthLabel}
+          mapPlanet={TRACK_MAPS.find((m) => m.id === settings.mapId)?.planetLabel}
+        />
+      )}
 
       {!showLoading && !bootError && (transition.active || transition.error) && (
         <div
@@ -378,12 +488,26 @@ export default function App() {
       {phase === 'title' && boot.done && !bootError && (
         <TitleOverlay
           mapId={settings.mapId}
+          frameBoost={hud.frameBoost ?? settings.graphics.frameBoost}
           onSelectMap={handleSelectMap}
+          onCycleFrameBoost={() => {
+            const next = engineRef.current?.cycleFrameBoost();
+            if (next) updateGraphics({ frameBoost: next });
+          }}
           onOpenSelect={(tab = 'circuit') => {
             setSelectInitialTab(tab);
             engineRef.current?.openSelect();
           }}
-          onQuickRace={() => engineRef.current?.startRace(false)}
+          onQuickRace={() => {
+            if (isTouch) requestFullscreenLandscape();
+            engineRef.current?.exitMultiplayer();
+            engineRef.current?.startRace(false);
+          }}
+          onExploreMap={() => {
+            if (isTouch) requestFullscreenLandscape();
+            engineRef.current?.startExplore();
+          }}
+          onOpenMultiplayer={() => setShowMultiplayer(true)}
           onOpenHowTo={() => setShowHowTo(true)}
           onOpenSettings={() => setShowSettings(true)}
           bestRaceTime={settings.bestRecordsByMap?.[settings.mapId]?.raceTime ?? settings.bestRaceTime}
@@ -405,7 +529,14 @@ export default function App() {
           onSelectDifficulty={(id: DifficultyId) => updateSettings({ difficulty: id })}
           onSelectPaint={(id: PlayerPaintId) => updateSettings({ paint: id })}
           onSelectVehicle={(id) => updateSettings({ vehicle: id })}
-          onLaunch={() => engineRef.current?.startRace(false)}
+          onLaunch={() => {
+            if (isTouch) requestFullscreenLandscape();
+            engineRef.current?.startRace(false);
+          }}
+          onExplore={() => {
+            if (isTouch) requestFullscreenLandscape();
+            engineRef.current?.startExplore();
+          }}
           onBack={() => engineRef.current?.backToTitle()}
         />
       )}
@@ -416,8 +547,15 @@ export default function App() {
           circuit={engineRef.current?.getCircuit() ?? null}
           onTogglePause={() => engineRef.current?.togglePause()}
           onCycleCamera={() => engineRef.current?.cycleCamera()}
+          onCycleFrameBoost={() => {
+            const next = engineRef.current?.cycleFrameBoost();
+            if (next) updateGraphics({ frameBoost: next });
+          }}
           onToggleMute={() => updateSettings({ muted: !settings.muted })}
           onResetTrack={() => engineRef.current?.triggerReset()}
+          onStartExplore={() => engineRef.current?.startExplore()}
+          onStartRaceMode={() => engineRef.current?.startRace(false)}
+          onTeleport={(x, z, yaw) => engineRef.current?.teleportTo(x, z, yaw)}
           onTouchControl={handleTouch}
         />
       )}
@@ -425,14 +563,20 @@ export default function App() {
       {phase === 'paused' && !showSettings && (
         <PauseModal
           mapName={hud.mapName}
+          exploreMode={Boolean(hud.exploreMode)}
           onResume={() => engineRef.current?.togglePause()}
-          onRestart={() => engineRef.current?.startRace(false)}
+          onRestart={() => (hud.exploreMode ? engineRef.current?.startExplore() : engineRef.current?.startRace(false))}
+          onToggleExplore={() => (hud.exploreMode ? engineRef.current?.startRace(false) : engineRef.current?.startExplore())}
           onSwitchCircuit={() => {
             setSelectInitialTab('circuit');
             engineRef.current?.openSelect();
           }}
           onSettings={() => setShowSettings(true)}
-          onMainMenu={() => engineRef.current?.backToTitle()}
+          onMainMenu={() => {
+            roomRef.current?.leave();
+            engineRef.current?.exitMultiplayer();
+            engineRef.current?.backToTitle();
+          }}
         />
       )}
 
@@ -442,15 +586,58 @@ export default function App() {
           onRestart={() => engineRef.current?.startRace(false)}
           onNextMap={handleLaunchNextMap}
           nextMapName={`NEXT: ${nextMapMeta.shortName}`}
-          onMenu={() => engineRef.current?.backToTitle()}
+          onMenu={() => {
+            roomRef.current?.leave();
+            engineRef.current?.exitMultiplayer();
+            engineRef.current?.backToTitle();
+          }}
         />
       )}
 
       {showHowTo && <HowToPlayModal onClose={() => setShowHowTo(false)} />}
 
+      {showMultiplayer && (
+        <MultiplayerModal
+          room={roomSnap}
+          defaultMapId={settings.mapId}
+          onHostRoom={({ mode, mapId, fillBots, playerName }) => {
+            roomRef.current?.hostRoom({
+              mode,
+              mapId,
+              fillBots,
+              playerName,
+              vehicle: settings.vehicle,
+            });
+          }}
+          onJoinRoom={({ code, playerName }) => {
+            roomRef.current?.joinRoom({
+              code,
+              playerName,
+              vehicle: settings.vehicle,
+            });
+          }}
+          onChangeLobbyOptions={(opts) => roomRef.current?.setLobbyOptions(opts)}
+          onStartRace={() => {
+            if (isTouch) requestFullscreenLandscape();
+            roomRef.current?.startRace();
+          }}
+          onLeaveRoom={() => {
+            roomRef.current?.leave();
+            engineRef.current?.exitMultiplayer();
+          }}
+          onClose={() => setShowMultiplayer(false)}
+        />
+      )}
+
       {showSettings && (
         <SettingsModal
-          settings={settings}
+          settings={{
+            ...settings,
+            graphics: {
+              ...settings.graphics,
+              frameBoost: hud.frameBoost ?? settings.graphics.frameBoost,
+            },
+          }}
           activeQuality={hud.qualityTier}
           fps={hud.fps}
           backend={hud.rendererBackend}
@@ -462,6 +649,46 @@ export default function App() {
           }
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {/* Minimal mobile portrait -> fullscreen landscape prompt */}
+      {isTouch && isPortrait && !dismissRotate && !bootError && (
+        <div
+          className="fixed inset-0 z-[60] bg-[#07080A]/96 flex flex-col items-center justify-center p-6 text-center select-none"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Rotate device to landscape"
+        >
+          <div className="az-rotate-icon w-14 h-24 rounded-xl border-2 border-[#F2C200] flex items-center justify-center mb-5 relative">
+            <span className="w-4 h-1 rounded-full bg-[#EDE8DF]/50 absolute bottom-2" />
+            <svg viewBox="0 0 24 24" className="w-6 h-6 text-[#F2C200] fill-current" aria-hidden="true">
+              <polygon points="8,6 18,12 8,18" />
+            </svg>
+          </div>
+          <h2 className="font-display font-black text-4xl tracking-wide text-[#EDE8DF] leading-none">
+            ROTATE FOR FULLSCREEN
+          </h2>
+          <p className="font-mono-hud text-[11px] tracking-[0.14em] text-[#EDE8DF]/65 mt-2 max-w-[28ch]">
+            BEST PLAYED IN LANDSCAPE MODE
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              requestFullscreenLandscape();
+              setDismissRotate(true);
+            }}
+            className="wasteland-btn mt-6 px-6 py-2.5 bg-[#F2C200] text-[#08090C] font-display font-black text-xl tracking-[0.12em] rounded-[3px]"
+          >
+            FULLSCREEN LANDSCAPE
+          </button>
+          <button
+            type="button"
+            onClick={() => setDismissRotate(true)}
+            className="mt-3 font-mono-hud text-[10px] tracking-[0.18em] text-[#EDE8DF]/52 hover:text-[#EDE8DF]"
+          >
+            CONTINUE ANYWAY
+          </button>
+        </div>
       )}
     </main>
   );

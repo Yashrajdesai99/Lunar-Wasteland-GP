@@ -15,13 +15,16 @@ import {
 import {
   BOT_PROFILES,
   DIFFICULTIES,
+  FRAME_BOOST_MODES,
   GRAPHICS_PRESETS,
   PHYSICS_CONSTANTS,
   PLAYER_PAINTS,
   PLAYER_VEHICLES,
+  TRACK_MAPS,
   type BootProgress,
   type CameraMode,
   type DifficultyId,
+  type FrameBoostMode,
   type GamePhase,
   type GraphicsPresetMode,
   type GraphicsSettings,
@@ -34,12 +37,22 @@ import {
   type RaceResultsSnapshot,
   wrapAnglePi,
 } from '../game/types';
+import { getCircuitPois, type MapPoi } from '../hud/topoMapCanvas';
 import { BotController } from '../opponents/BotController';
+import { NetworkController } from '../opponents/NetworkController';
 import type { OpponentController } from '../opponents/OpponentController';
+import type { CarNetState, MultiplayerSession } from '../multiplayer/roomManager';
 import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
-import { PlayerVehiclePhysics } from '../vehicle/playerPhysics';
+import {
+  DEFAULT_VEHICLE_COLLIDER,
+  PlayerVehiclePhysics,
+} from '../vehicle/playerPhysics';
 import { buildWarCar, type WarCarRig } from '../vehicle/warCarBuilder';
-import { disposeGlbCarCache, loadGlbWarCar } from '../vehicle/glbCarAdapter';
+import {
+  disposeGlbCarCache,
+  loadGlbWarCar,
+  setCarEnvironmentLighting,
+} from '../vehicle/glbCarAdapter';
 import { TireTrackPool, WastelandParticlePool } from '../visuals/particles';
 import {
   createProceduralTexturesAsync,
@@ -119,7 +132,10 @@ interface ExtendedPostUpdateParams {
   vignetteEnabled?: boolean;
   colorGradingEnabled?: boolean;
   contrast?: number;
-  gradeProfile?: 'wasteland' | 'mdx';
+  gradeProfile?: 'wasteland' | 'mdx' | 'frontier';
+  energyPulse?: number;
+  taaEnabled?: boolean;
+  taaReset?: boolean;
 }
 
 interface WakeAdvectCapable {
@@ -148,6 +164,7 @@ interface WakeAdvectCapable {
 interface WorldExtHandles {
   isPointOccluded?: (camPos: THREE.Vector3, targetPos: THREE.Vector3, radius: number) => boolean;
   isOccluded?: (camPos: THREE.Vector3, x: number, y: number, z: number, radius: number) => boolean;
+  setCameraFrustum?: (frustum: THREE.Frustum | null) => void;
   getStats?: () => {
     culledFrustum: number;
     culledOcclusion: number;
@@ -193,9 +210,41 @@ interface LunarPerfSnapshot {
   batchedCount: number;
   engineProfile: 'v8' | 'rotary';
   vehicleId: PlayerVehicleId;
+  drsScale: number;
+  frameBoost: FrameBoostMode;
+  effectiveResPct: number;
+  exploreMode: boolean;
 }
 
 const CAMERA_MODES: readonly CameraMode[] = ['chase_close', 'chase_wide', 'hood'];
+
+const PLAYER_WHEEL_DEFS: ReadonlyArray<{
+  side: number;
+  zOff: number;
+  isRear: boolean;
+  wIdx: 0 | 1 | 2 | 3;
+}> = [
+  { side: -1.44, zOff: -1.85, isRear: false, wIdx: 0 }, // front left
+  { side: 1.44, zOff: -1.85, isRear: false, wIdx: 1 },  // front right
+  { side: -1.68, zOff: 1.56, isRear: true, wIdx: 2 },   // rear left
+  { side: 1.68, zOff: 1.56, isRear: true, wIdx: 3 },    // rear right
+];
+
+type OpponentSnapshot = ReturnType<OpponentController['getState']>;
+type VisualStatePayload = Parameters<WarCarRig['applyVisualState']>[0];
+interface RivalSnapEntry {
+  id: string;
+  position: { x: number; y: number; z: number };
+  speed: number;
+  progress: number;
+  isPlayer: boolean;
+}
+interface PendingBotSwap {
+  botId: string;
+  botIdx: number;
+  bot: OpponentController;
+  rig: WarCarRig;
+}
 
 export class LunarGameEngine {
   private readonly container: HTMLElement;
@@ -203,6 +252,15 @@ export class LunarGameEngine {
 
   private mapId: MapId = 'crater_circuit';
   private circuit: CraterCircuit = new CraterCircuit(480, 'crater_circuit');
+  private cachedPois: MapPoi[] = getCircuitPois(this.circuit);
+  private exploreMode = false;
+  private mpActive = false;
+  private mpSession: MultiplayerSession | null = null;
+  private mpSendTimer = 0;
+  private mpEmitStateCb: ((local: CarNetState, hostBots?: CarNetState[]) => void) | null = null;
+  private readonly mpExtraRigPool: WarCarRig[] = [];
+  private readonly mpRemoteById = new Map<string, NetworkController>();
+  private readonly mpSlotById = new Map<string, number>();
   private readonly playerPhysics = new PlayerVehiclePhysics(this.circuit);
   private readonly audio = new HelmetAudioEngine();
   private readonly opponents: OpponentController[] = [];
@@ -235,6 +293,13 @@ export class LunarGameEngine {
 
   private playerCar!: WarCarRig;
   private opponentCars = new Map<string, WarCarRig>();
+  private readonly opponentRigList: Array<WarCarRig | undefined> = [];
+  private readonly cachedBotStates: OpponentSnapshot[] = [];
+  private readonly rivalSnapsCache: RivalSnapEntry[] = [];
+  private readonly pendingBotSwaps: PendingBotSwap[] = [];
+  private drainingBotSwaps = false;
+  private proceduralCarCache = new Map<string, WarCarRig>();
+  private readonly maxCachedProceduralCars = 8;
 
   private racersProgress: RacerProgress[] = [];
   private phase: GamePhase = 'title';
@@ -244,6 +309,21 @@ export class LunarGameEngine {
   private vehicleSwapSeq = 0;
   private mapSwapSeq = 0;
   private vehicleAbortController: AbortController | null = null;
+  private mapSwapping = false;
+  private pendingStartAfterMap: boolean | null = null;
+  private shaderCompileToken = 0;
+  private graphicsApplyRaf = 0;
+  private pendingGraphicsApply = false;
+  private lastAppliedPixelRatio = -1;
+  private lastShadowsEnabled: boolean | null = null;
+  private lastShadowAutoUpdate: boolean | null = null;
+  private lastSunCastShadow: boolean | null = null;
+  private lastSunShadowSize = 0;
+  private lastSunShadowExtent = 0;
+  private lastCsmShadowMask = -1;
+  private lastCsmRadiusScale = -1;
+  private readonly prevTaaCamPos = new THREE.Vector3(1e9, 1e9, 1e9);
+  private lastTaaPhase: GamePhase = 'title';
   private playerCarIsGlb = false;
   private qualityMode: GraphicsPresetMode = 'auto';
   private activeQuality: QualityTier = 'high';
@@ -251,10 +331,13 @@ export class LunarGameEngine {
   private cameraMode: CameraMode = 'chase_close';
 
   private rafId = 0;
+  private resizeRaf = 0;
+  private lastResizeW = 0;
+  private lastResizeH = 0;
+  private contextLost = false;
   private initialized = false;
   private pendingStart: boolean | null = null;
   private destroyed = false;
-  private contextLost = false;
   private lastTimeMs = 0;
   private accumulator = 0;
   private simTime = 0;
@@ -273,6 +356,7 @@ export class LunarGameEngine {
   private boostVisual = 0;
   private boostKick = 0;
   private prevBoosting = false;
+  private lastGearNum = 1;
   private camRoll = 0;
   private camDriftYawLag = 0;
   private camBlendDist = 8.2;
@@ -327,6 +411,7 @@ export class LunarGameEngine {
 
   private postPipeline: CinematicPostPipeline | null = null;
   private impactFlash = 0;
+  private energyPulse = 0;
   private launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL' = '';
   private launchToastTimer = 0;
   private toastText = '';
@@ -340,8 +425,17 @@ export class LunarGameEngine {
   private adaptiveQualityState: AdaptiveQualityState = { tier: 'high', lastSwitchMs: 0 };
   private pendingAutoTier: QualityTier | null = null;
   private frameSamples: number[] = [];
+  private readonly frameSampleBuf = new Float32Array(36);
+  private frameSampleHead = 0;
+  private frameSampleCount = 0;
   private currentFps = 60;
-  private shadowTick = 0;
+  private emaFrameMs = 16.6;
+  private drsScale = 1.0;
+  private lastDrsSwitchMs = 0;
+  private igpuShadowTick = 0;
+  private csmShadowTick = 0;
+  private lastDrsDataset = '';
+  private lastFrameBoostDataset = '';
   private hudEmitTimer = 0;
   private dustEmitTimer = 0;
 
@@ -389,9 +483,50 @@ export class LunarGameEngine {
   private readonly frameFrustum = new THREE.Frustum();
   private readonly frameProjMat = new THREE.Matrix4();
   private readonly cullSphere = new THREE.Sphere();
+  private readonly tmpGroundHit: import('../track/meshRaycaster').GroundHitOut = {
+    hit: false,
+    y: 0,
+    nx: 0,
+    ny: 1,
+    nz: 0,
+    looseSand: false,
+    surface: 'road',
+    sampleIndex: 0,
+  };
   private readonly rivalInView: boolean[] = [];
   private culledRivals = 0;
   private perfEmitTimer = 0;
+  private readonly botHitScratch = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
+  private readonly playerVisualPayload: VisualStatePayload = {
+    dt: 0,
+    time: 0,
+    speedMs: 0,
+    throttle: 0,
+    braking: false,
+    steerAngle: 0,
+    wheelSpin: 0,
+    boosting: false,
+    airborne: false,
+    damageStage: 0,
+    suspensionCompression: 0,
+    groundYOffset: 0,
+    dustIntensity: 0,
+  };
+  private readonly botVisualPayload: VisualStatePayload = {
+    dt: 0,
+    time: 0,
+    speedMs: 0,
+    throttle: 0,
+    braking: false,
+    steerAngle: 0,
+    wheelSpin: 0,
+    boosting: false,
+    airborne: false,
+    damageStage: 0,
+    suspensionCompression: 0,
+    groundYOffset: 0,
+    dustIntensity: 0,
+  };
   private readonly audioPayload: ExtendedAudioInput = {
     dt: 0,
     active: true,
@@ -423,11 +558,16 @@ export class LunarGameEngine {
     batchedCount: 0,
     engineProfile: 'v8',
     vehicleId: 'war_rig',
+    drsScale: 1.0,
+    frameBoost: 'off',
+    effectiveResPct: 100,
+    exploreMode: false,
   };
 
   private onKeyDownBound: (e: KeyboardEvent) => void;
   private onKeyUpBound: (e: KeyboardEvent) => void;
   private onBlurBound: () => void;
+  private onVisibilityChangeBound: () => void;
   private onResizeBound: () => void;
   private onPointerDownBound: (e: PointerEvent) => void;
   private onPointerMoveBound: (e: PointerEvent) => void;
@@ -448,6 +588,7 @@ export class LunarGameEngine {
     this.onKeyDownBound = this.handleKeyDown.bind(this);
     this.onKeyUpBound = this.handleKeyUp.bind(this);
     this.onBlurBound = this.handleBlur.bind(this);
+    this.onVisibilityChangeBound = this.handleVisibilityChange.bind(this);
     this.onResizeBound = this.handleResize.bind(this);
     this.onPointerDownBound = this.handlePointerDown.bind(this);
     this.onPointerMoveBound = this.handlePointerMove.bind(this);
@@ -487,10 +628,15 @@ export class LunarGameEngine {
     autostart: boolean;
   }): Promise<void> {
     this.mapId = opts.mapId ?? 'crater_circuit';
-    this.circuit = new CraterCircuit(480, this.mapId);
+    this.circuit = new CraterCircuit(this.mapId === 'frontier' ? 600 : 480, this.mapId);
+    this.cachedPois = getCircuitPois(this.circuit);
     this.playerPhysics.setCircuit(this.circuit);
     const sunCfg = this.circuit.config.sunOffset;
     this.sunOffset.set(sunCfg.x, sunCfg.y, sunCfg.z);
+    setCarEnvironmentLighting({
+      preset: this.circuit.config.environment,
+      sunDir: this.sunOffset,
+    });
     this.difficultyId = opts.difficulty;
     this.paintId = opts.paint;
     this.vehicleId = opts.vehicle ?? 'war_rig';
@@ -502,15 +648,62 @@ export class LunarGameEngine {
     }
     this.audio.setMuted(opts.muted);
 
-    this.emitBoot('INIT WEBGL2 & ACES PIPELINE', 8);
+    this.emitBoot('INITIALIZING GRAPHICS PIPELINE', 10);
     await this.yieldBootFrame();
     if (this.destroyed) return;
 
-    this.handle = await createAdaptiveRenderer(this.container);
+    this.handle = await createAdaptiveRenderer(this.container, {
+      resolveInitialPixelRatio: (isSoftwareGl, isIntegratedGpu) => {
+        const tier =
+          this.qualityMode === 'auto' || this.qualityMode === 'custom'
+            ? isSoftwareGl || isIntegratedGpu
+              ? 'smooth'
+              : 'high'
+            : this.qualityMode;
+        const g =
+          this.qualityMode === 'auto'
+            ? GRAPHICS_PRESETS[tier]
+            : this.graphicsSettings;
+        const base = getCappedPixelRatio(
+          tier,
+          this.isAndroid,
+          window.devicePixelRatio || 1,
+          isSoftwareGl,
+          g.resolutionScale
+        );
+        if (isSoftwareGl) return base;
+        if (isIntegratedGpu) {
+          return Math.max(tier === 'smooth' ? 0.65 : 0.85, Math.min(1.0, base));
+        }
+        return base;
+      },
+      onContextLost: () => {
+        this.contextLost = true;
+        cancelAnimationFrame(this.rafId);
+        window.clearTimeout(this.rafId);
+        this.rafId = 0;
+      },
+      onContextRestored: () => {
+        this.contextLost = false;
+        this.lastAppliedPixelRatio = -1;
+        this.lastShadowsEnabled = null;
+        this.lastShadowAutoUpdate = null;
+        this.lastSunCastShadow = null;
+        this.lastCsmShadowMask = -1;
+        this.applyGraphicsSettingsNow();
+        if (!this.destroyed && this.initialized && !this.rafId) {
+          this.resetFrameClock();
+          this.rafId = this.handle.afterDraw(this.loop);
+        }
+      },
+    });
     if (this.destroyed) {
+      this.handle.detachContextListeners?.();
       this.handle.renderer.dispose();
       return;
     }
+    this.lastResizeW = Math.max(1, this.container.clientWidth || window.innerWidth);
+    this.lastResizeH = Math.max(1, this.container.clientHeight || window.innerHeight);
 
     document.body.dataset.renderer = this.handle.backend;
     document.body.dataset.gpuTier = this.handle.isSoftwareGl
@@ -530,6 +723,7 @@ export class LunarGameEngine {
         ...GRAPHICS_PRESETS[autoTier],
         showFps: this.graphicsSettings.showFps,
         fpsCap: this.graphicsSettings.fpsCap,
+        frameBoost: this.graphicsSettings.frameBoost ?? 'balanced',
       };
       this.callbacks.onResolvedQuality?.(autoTier, { ...this.graphicsSettings });
     }
@@ -562,6 +756,8 @@ export class LunarGameEngine {
     const baseShadowSize = this.handle.isIntegratedGpu || this.isAndroid ? 1024 : 2048;
     this.sunLight.shadow.mapSize.width = baseShadowSize;
     this.sunLight.shadow.mapSize.height = baseShadowSize;
+    this.lastSunShadowSize = baseShadowSize;
+    this.lastSunShadowExtent = 96;
     const d = 96;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
@@ -662,12 +858,15 @@ export class LunarGameEngine {
       return;
     }
     this.syncGantryLights(this.world.gantryLightAnchors);
-    this.playerPhysics.offRoadRoam = false;
+    this.playerPhysics.offRoadRoam = this.exploreMode;
     this.playerPhysics.worldRadius = this.world.worldRadius;
     this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
+    this.playerPhysics.groundSampler = this.world.sampleGround ?? null;
+    this.world.setExploreMode?.(this.exploreMode);
+    this.world.setFrameBoost?.(this.graphicsSettings.frameBoost ?? 'off');
 
     // War rigs & pooled VFX
-    this.emitBoot('BUILDING WAR RIGS & VFX', 66);
+    this.emitBoot('ASSEMBLING VEHICLES & PHYSICS', 68);
     await this.yieldBootFrame();
     if (this.destroyed) return;
 
@@ -775,6 +974,7 @@ export class LunarGameEngine {
           enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
           bodyHex: paint.bodyHex,
           accentHex: paint.accentHex,
+          tintPaint: Boolean(initialVehicleOpt.tintable),
           fallbackSizeMb: initialVehicleOpt.sizeMb,
           signal: abortCtrl.signal,
           timeoutMs: 15000,
@@ -803,6 +1003,9 @@ export class LunarGameEngine {
       if (this.destroyed) return;
     }
 
+    // Apply quality/shadow flags BEFORE shader compile so we never invalidate compiled programs.
+    this.applyQualityTier(this.activeQuality);
+
     // Position camera cleanly before shader compile + warm-up render so frame 1 opens butter-smooth
     if (opts.autostart || this.pendingStart !== null) {
       const skip = opts.autostart ? true : (this.pendingStart ?? false);
@@ -819,7 +1022,7 @@ export class LunarGameEngine {
     this.emitBoot('PREPARING GPU RESOURCES', 91);
     await this.yieldBootFrame();
     if (this.destroyed) return;
-    this.applyGraphicsSettings();
+    this.applyGraphicsSettingsNow();
     if (!this.handle.isSoftwareGl && this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
       const wr = this.handle.renderer;
       await initTexturesGradually(wr, this.scene, {
@@ -849,7 +1052,6 @@ export class LunarGameEngine {
         wr.shadowMap.autoUpdate = prevShadowUpdate;
       }
     }
-    if (this.destroyed) return;
     try {
       this.world.update(
         this.simTime,
@@ -886,6 +1088,7 @@ export class LunarGameEngine {
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
     window.addEventListener('blur', this.onBlurBound);
+    document.addEventListener('visibilitychange', this.onVisibilityChangeBound);
     window.addEventListener('resize', this.onResizeBound);
 
     this.applyQualityTier(this.activeQuality);
@@ -896,7 +1099,7 @@ export class LunarGameEngine {
       this.scheduleIdlePreload();
     }
 
-    this.lastTimeMs = performance.now();
+    this.resetFrameClock();
     this.loop();
   }
 
@@ -1051,13 +1254,15 @@ export class LunarGameEngine {
       // 1. Environment-specific PMREM sky dome (Lunar vacuum | Mars dust | Europa arctic | MDX golden-hour canyon)
       const skyGeo = track(new THREE.SphereGeometry(52, 24, 16));
       const skyColor =
-        worldEnv === 'mdx'
-          ? new THREE.Color().setRGB(0.62, 0.36, 0.18)
-          : worldEnv === 'mars'
-            ? new THREE.Color().setRGB(0.55, 0.26, 0.13)
-            : worldEnv === 'europa'
-              ? new THREE.Color().setRGB(0.035, 0.085, 0.18)
-              : new THREE.Color().setRGB(0.004, 0.005, 0.011);
+        worldEnv === 'frontier'
+          ? new THREE.Color().setRGB(0.32, 0.48, 0.68)
+          : worldEnv === 'mdx'
+            ? new THREE.Color().setRGB(0.76, 0.46, 0.24)
+            : worldEnv === 'mars'
+              ? new THREE.Color().setRGB(0.55, 0.26, 0.13)
+              : worldEnv === 'europa'
+                ? new THREE.Color().setRGB(0.035, 0.085, 0.18)
+                : new THREE.Color().setRGB(0.004, 0.005, 0.011);
       const skyMat = track(
         new THREE.MeshBasicMaterial({
           color: skyColor,
@@ -1068,16 +1273,113 @@ export class LunarGameEngine {
       envScene.add(new THREE.Mesh(skyGeo, skyMat));
 
       if (worldEnv === 'mdx') {
+        // Authentic MDX Golden-Hour Desert Canyon PMREM (size 128, zero lunar ash/colony floodlights!)
+        // Pale desert blue zenith -> dusty peach sky -> glowing golden horizon -> sunlit terracotta walls -> warm sand -> cool water glint
         const sandGround = new THREE.Mesh(
           track(new THREE.CircleGeometry(48, 32)),
-          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.46, 0.21, 0.08), side: THREE.DoubleSide, fog: false }))
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.56, 0.28, 0.11),
+              side: THREE.DoubleSide,
+              fog: false,
+            })
+          )
+        );
+        sandGround.rotation.x = -Math.PI / 2;
+        sandGround.position.y = -11;
+        envScene.add(sandGround);
+
+        // Subtle cool teal water-crossing bounce strip directly ahead (-Z) so wet rocks/chrome catch desert oasis contrast
+        const waterGlint = new THREE.Mesh(
+          track(new THREE.CircleGeometry(14, 24)),
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.06, 0.34, 0.44),
+              transparent: true,
+              opacity: 0.58,
+              side: THREE.DoubleSide,
+              fog: false,
+            })
+          )
+        );
+        waterGlint.rotation.x = -Math.PI / 2;
+        waterGlint.position.set(0, -10.2, -16);
+        envScene.add(waterGlint);
+
+        // Glowing golden-orange dust horizon ring
+        const horizonBand = new THREE.Mesh(
+          track(new THREE.CylinderGeometry(45, 45, 11, 32, 1, true)),
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(1.18, 0.62, 0.26),
+              side: THREE.BackSide,
+              fog: false,
+            })
+          )
+        );
+        horizonBand.position.y = 0.5;
+        envScene.add(horizonBand);
+
+        // 4 sunlit warm terracotta canyon-wall silhouettes flanking the horizon
+        const wallMat = track(
+          new THREE.MeshBasicMaterial({
+            color: new THREE.Color().setRGB(0.62, 0.25, 0.10),
+            side: THREE.BackSide,
+            fog: false,
+          })
+        );
+        const wallGeo = track(new THREE.PlaneGeometry(34, 15));
+        const wallSpecs: ReadonlyArray<readonly [number, number, number]> = [
+          [-34, -2, -4],
+          [34, -1, 2],
+          [-6, -3, 36],
+          [8, -3, -38],
+        ];
+        for (let wi = 0; wi < wallSpecs.length; wi++) {
+          const [wx, wy, wz] = wallSpecs[wi];
+          const wall = new THREE.Mesh(wallGeo, wallMat);
+          wall.position.set(wx, wy, wz);
+          wall.lookAt(0, wy, 0);
+          envScene.add(wall);
+        }
+
+        // Pale blue high-altitude desert zenith cap
+        const zenithCap = new THREE.Mesh(
+          track(new THREE.CircleGeometry(38, 32)),
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.28, 0.48, 0.68),
+              side: THREE.DoubleSide,
+              fog: false,
+            })
+          )
+        );
+        zenithCap.rotation.x = Math.PI / 2;
+        zenithCap.position.y = 24;
+        envScene.add(zenithCap);
+      } else if (worldEnv === 'frontier') {
+        const sandGround = new THREE.Mesh(
+          track(new THREE.CircleGeometry(48, 32)),
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.52, 0.34, 0.19),
+              side: THREE.DoubleSide,
+              fog: false,
+            })
+          )
         );
         sandGround.rotation.x = -Math.PI / 2;
         sandGround.position.y = -11;
         envScene.add(sandGround);
         const zenithCap = new THREE.Mesh(
           track(new THREE.CircleGeometry(34, 32)),
-          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.24, 0.36, 0.50), side: THREE.DoubleSide, fog: false }))
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.18, 0.38, 0.62),
+              side: THREE.DoubleSide,
+              fog: false,
+            })
+          )
         );
         zenithCap.rotation.x = Math.PI / 2;
         zenithCap.position.y = 26;
@@ -1158,7 +1460,7 @@ export class LunarGameEngine {
       envScene.add(sunOuterHalo);
 
       // 3. Luminous sapphire-blue Earth globe hemisphere fill aligned with EARTH_DIRECTION (skipped on warm MDX desert!)
-      if (worldEnv !== 'mdx') {
+      if (worldEnv !== 'mdx' && worldEnv !== 'frontier') {
       const earthDir = new THREE.Vector3(EARTH_DIRECTION.x, EARTH_DIRECTION.y, EARTH_DIRECTION.z).normalize();
       const earthAtmoWide = new THREE.Mesh(
         track(new THREE.CircleGeometry(24, 32)),
@@ -1230,58 +1532,60 @@ export class LunarGameEngine {
       envScene.add(earthCloudCrescent);
       }
 
-      // 4. Dim warm-ash regolith ground bounce strip + subtle sunlit ash sheen
-      const regolithFloor = new THREE.Mesh(
-        track(new THREE.CircleGeometry(46, 36)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(0.19, 0.165, 0.135),
-            side: THREE.DoubleSide,
-            fog: false,
-          })
-        )
-      );
-      regolithFloor.rotation.x = -Math.PI / 2;
-      regolithFloor.position.y = -11;
-      envScene.add(regolithFloor);
+      // 4. Dim warm-ash regolith ground bounce strip & colony floodlights (non-desert worlds only!)
+      if (worldEnv !== 'mdx' && worldEnv !== 'frontier') {
+        const regolithFloor = new THREE.Mesh(
+          track(new THREE.CircleGeometry(46, 36)),
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.19, 0.165, 0.135),
+              side: THREE.DoubleSide,
+              fog: false,
+            })
+          )
+        );
+        regolithFloor.rotation.x = -Math.PI / 2;
+        regolithFloor.position.y = -11;
+        envScene.add(regolithFloor);
 
-      const sunlitAshStrip = new THREE.Mesh(
-        track(new THREE.CircleGeometry(24, 28)),
-        track(
+        const sunlitAshStrip = new THREE.Mesh(
+          track(new THREE.CircleGeometry(24, 28)),
+          track(
+            new THREE.MeshBasicMaterial({
+              color: new THREE.Color().setRGB(0.32, 0.27, 0.205),
+              transparent: true,
+              opacity: 0.45,
+              blending: THREE.AdditiveBlending,
+              depthWrite: false,
+              fog: false,
+            })
+          )
+        );
+        sunlitAshStrip.rotation.x = -Math.PI / 2;
+        sunlitAshStrip.position.set(sunDir.x * 16, -9.8, sunDir.z * 16);
+        envScene.add(sunlitAshStrip);
+
+        // 5. Subtle distant warm rust/cadmium Colony floodlight bounce ribbons on horizon
+        const floodMat = track(
           new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(0.32, 0.27, 0.205),
+            color: new THREE.Color().setRGB(1.05, 0.48, 0.16),
             transparent: true,
-            opacity: 0.45,
+            opacity: 0.34,
             blending: THREE.AdditiveBlending,
             depthWrite: false,
             fog: false,
           })
-        )
-      );
-      sunlitAshStrip.rotation.x = -Math.PI / 2;
-      sunlitAshStrip.position.set(sunDir.x * 16, -9.8, sunDir.z * 16);
-      envScene.add(sunlitAshStrip);
-
-      // 5. Subtle distant warm rust/cadmium Colony floodlight bounce ribbons on horizon
-      const floodMat = track(
-        new THREE.MeshBasicMaterial({
-          color: new THREE.Color().setRGB(1.05, 0.48, 0.16),
-          transparent: true,
-          opacity: 0.34,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          fog: false,
-        })
-      );
-      const floodGeo = track(new THREE.PlaneGeometry(24, 2.2));
-      const floodA = new THREE.Mesh(floodGeo, floodMat);
-      floodA.position.set(-14, -2.5, -24);
-      floodA.lookAt(0, 0, 0);
-      envScene.add(floodA);
-      const floodB = new THREE.Mesh(floodGeo, floodMat);
-      floodB.position.set(16, -3.0, 26);
-      floodB.lookAt(0, 0, 0);
-      envScene.add(floodB);
+        );
+        const floodGeo = track(new THREE.PlaneGeometry(24, 2.2));
+        const floodA = new THREE.Mesh(floodGeo, floodMat);
+        floodA.position.set(-14, -2.5, -24);
+        floodA.lookAt(0, 0, 0);
+        envScene.add(floodA);
+        const floodB = new THREE.Mesh(floodGeo, floodMat);
+        floodB.position.set(16, -3.0, 26);
+        floodB.lookAt(0, 0, 0);
+        envScene.add(floodB);
+      }
 
       pmrem = new THREE.PMREMGenerator(renderer);
       const target = pmrem.fromScene(envScene, 0.02, 0.1, 100, { size: 256 });
@@ -1451,11 +1755,25 @@ export class LunarGameEngine {
     });
   }
 
-  private buildPlayerCar(): void {
-    const opt = PLAYER_VEHICLES.find((v) => v.id === this.vehicleId) ?? PLAYER_VEHICLES[0];
+  private resetFrameClock(): void {
+    this.lastTimeMs = performance.now();
+    this.accumulator = 0;
+    this.hitstopTimer = 0;
+  }
+
+  private getOrBuildProceduralCar(vehicleId: PlayerVehicleId, paintId: PlayerPaintId): WarCarRig {
+    const opt = PLAYER_VEHICLES.find((v) => v.id === vehicleId) ?? PLAYER_VEHICLES[0];
     const useOpt = opt.source === 'procedural' ? opt : PLAYER_VEHICLES[0];
-    const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
-    const next = buildWarCar({
+    const paint = PLAYER_PAINTS.find((p) => p.id === paintId) ?? PLAYER_PAINTS[0];
+    const cacheKey = `${useOpt.id}|${paint.id}`;
+    const cached = this.proceduralCarCache.get(cacheKey);
+    if (cached) {
+      // Refresh LRU insertion order
+      this.proceduralCarCache.delete(cacheKey);
+      this.proceduralCarCache.set(cacheKey, cached);
+      return cached;
+    }
+    const built = buildWarCar({
       bodyHex: paint.bodyHex,
       accentHex: paint.accentHex,
       number: useOpt.number,
@@ -1465,6 +1783,20 @@ export class LunarGameEngine {
       enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
       lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
     });
+    if (this.proceduralCarCache.size >= this.maxCachedProceduralCars) {
+      for (const [k, rig] of this.proceduralCarCache) {
+        if (rig !== this.playerCar) {
+          this.proceduralCarCache.delete(k);
+          break;
+        }
+      }
+    }
+    this.proceduralCarCache.set(cacheKey, built);
+    return built;
+  }
+
+  private buildPlayerCar(): void {
+    const next = this.getOrBuildProceduralCar(this.vehicleId, this.paintId);
     this.swapPlayerCarRig(next, false);
   }
 
@@ -1490,6 +1822,8 @@ export class LunarGameEngine {
   }
 
   private swapPlayerCarRig(next: WarCarRig, isGlb: boolean): void {
+    if (this.playerCar === next) return;
+    const isFirstTime = !this.playerCar;
     if (this.playerCar) {
       next.root.position.copy(this.playerCar.root.position);
       next.root.quaternion.copy(this.playerCar.root.quaternion);
@@ -1500,10 +1834,27 @@ export class LunarGameEngine {
     }
     this.playerCar = next;
     this.playerCarIsGlb = isGlb;
+    this.playerPhysics.colliderDims = isGlb
+      ? {
+          ...DEFAULT_VEHICLE_COLLIDER,
+          frontAxleZ: -1.36,
+          rearAxleZ: 1.36,
+          frontHalfTrack: 0.9,
+          rearHalfTrack: 0.92,
+          frontBumperZ: -2.35,
+          rearBumperZ: 2.35,
+          restChassisClearance: 0.22,
+          minGroundClearance: 0.08,
+        }
+      : { ...DEFAULT_VEHICLE_COLLIDER };
     this.scene.add(next.root);
     this.registerObjectForCsm(next.root);
     const ps = this.playerPhysics.state;
-    this.syncCarVisuals(next, ps.pos, ps.yaw, ps.pitch, ps.roll);
+    this.syncCarVisuals(next, ps.pos, ps.yaw, ps.pitch, ps.roll, ps.slopePitch, ps.slopeRoll);
+    if (!isFirstTime && this.initialized) {
+      this.resetFrameClock();
+      void this.compileShadersAsync(600);
+    }
   }
 
   private triggerSwapPulse(accentHex: string): void {
@@ -1533,10 +1884,30 @@ export class LunarGameEngine {
   private async initOpponentsAsync(): Promise<void> {
     const diff = DIFFICULTIES[this.difficultyId];
     let sliceStart = performance.now();
-    for (const profile of BOT_PROFILES) {
+    this.opponentRigList.length = 0;
+    this.cachedBotStates.length = 0;
+    this.rivalSnapsCache.length = 0;
+    this.rivalSnapsCache.push({
+      id: 'player',
+      position: { x: 0, y: 0, z: 0 },
+      speed: 0,
+      progress: 0,
+      isPlayer: true,
+    });
+    for (let idx = 0; idx < BOT_PROFILES.length; idx++) {
       if (this.destroyed) return;
+      const profile = BOT_PROFILES[idx];
       const bot = new BotController(profile, this.circuit, diff);
+      bot.groundSampler = this.world?.sampleGround ?? null;
       this.opponents.push(bot);
+      this.cachedBotStates.push(bot.getState());
+      this.rivalSnapsCache.push({
+        id: bot.id,
+        position: { x: 0, y: 0, z: 0 },
+        speed: 0,
+        progress: 0,
+        isPlayer: false,
+      });
       const rig = buildWarCar({
         bodyHex: profile.color,
         accentHex: profile.accent,
@@ -1546,7 +1917,34 @@ export class LunarGameEngine {
         lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
       });
       this.opponentCars.set(bot.id, rig);
+      this.opponentRigList.push(rig);
       this.scene.add(rig.root);
+
+      // Upgrade each AI bot seamlessly to its bespoke Blender 5.2 hero GLB in the background!
+      const vOpt = PLAYER_VEHICLES.find((v) => v.archetype === profile.archetype && v.modelUrl);
+      if (vOpt?.modelUrl) {
+        const botId = bot.id;
+        const botIdx = idx;
+        void loadGlbWarCar({
+          url: vOpt.modelUrl,
+          targetLength: vOpt.targetLength ?? PHYSICS_CONSTANTS.carLength,
+          defaultYaw: vOpt.defaultYaw ?? 0,
+          textures: this.textures,
+          isPlayer: false,
+          bodyHex: profile.color,
+          accentHex: profile.accent,
+          tintPaint: true,
+          fallbackSizeMb: vOpt.sizeMb,
+        })
+          .then((glbBotRig) => {
+            if (this.destroyed || !this.scene) return;
+            this.pendingBotSwaps.push({ botId, botIdx, bot, rig: glbBotRig });
+            void this.drainBotSwapQueue();
+          })
+          .catch(() => {
+            // Keep procedural fallback safely on load failure
+          });
+      }
       if (performance.now() - sliceStart >= 6) {
         await yieldToMainThread();
         sliceStart = performance.now();
@@ -1554,13 +1952,198 @@ export class LunarGameEngine {
     }
   }
 
+  private refreshBotSnapshots(): void {
+    for (let i = 0; i < this.opponents.length; i++) {
+      this.cachedBotStates[i] = this.opponents[i].getState();
+    }
+    this.cachedBotStates.length = this.opponents.length;
+  }
+
+  private async drainBotSwapQueue(): Promise<void> {
+    if (this.drainingBotSwaps) return;
+    this.drainingBotSwaps = true;
+    try {
+      const seenTex = new Set<THREE.Texture>();
+      const texKeys = [
+        'map',
+        'normalMap',
+        'roughnessMap',
+        'metalnessMap',
+        'emissiveMap',
+        'aoMap',
+        'bumpMap',
+        'alphaMap',
+      ] as const;
+
+      while (this.pendingBotSwaps.length > 0 && !this.destroyed && this.scene) {
+        const entry = this.pendingBotSwaps.shift()!;
+        const r =
+          this.handle?.renderer instanceof THREE.WebGLRenderer
+            ? (this.handle.renderer as THREE.WebGLRenderer & {
+                compileAsync?: (obj: THREE.Object3D, cam: THREE.Camera, targetScene?: THREE.Scene | null) => Promise<unknown>;
+              })
+            : null;
+
+        // Patch CSM hooks BEFORE compiling so compileAsync compiles the exact live shader variant
+        this.registerObjectForCsm(entry.rig.root);
+
+        // Discrete hardware only: stagger texture uploads & run compileAsync before swapping.
+        // Never run initTexture / compileAsync on integrated GPUs (ANGLE D3D11 can stall 20s+
+        // and eagerly uploads hidden/off-screen GLB sub-meshes & textures into shared RAM!).
+        if (r && !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu && !this.contextLost) {
+          if (this.initialized) {
+            const toUpload: THREE.Texture[] = [];
+            entry.rig.root.traverse((obj) => {
+              const mesh = obj as THREE.Mesh;
+              if (!mesh.isMesh || !mesh.material) return;
+              const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+              for (let mi = 0; mi < mats.length; mi++) {
+                const rec = mats[mi] as unknown as Record<string, unknown>;
+                for (let ki = 0; ki < texKeys.length; ki++) {
+                  const tex = rec[texKeys[ki]];
+                  if (tex instanceof THREE.Texture && !seenTex.has(tex)) {
+                    seenTex.add(tex);
+                    toUpload.push(tex);
+                  }
+                }
+              }
+            });
+            for (let ti = 0; ti < toUpload.length; ti++) {
+              if (this.destroyed || this.contextLost) return;
+              try {
+                r.initTexture(toUpload[ti]);
+              } catch {
+                // Ignore if texture not yet ready
+              }
+              if ((ti & 1) === 1) await this.yieldBootFrame();
+            }
+          }
+
+          if (this.camera && typeof r.compileAsync === 'function') {
+            const gl = r.getContext?.();
+            if (gl && gl.getExtension('KHR_parallel_shader_compile')) {
+              let timer = 0;
+              try {
+                await Promise.race([
+                  r.compileAsync(entry.rig.root, this.camera, this.scene),
+                  new Promise<void>((resolve) => {
+                    timer = window.setTimeout(resolve, 600);
+                  }),
+                ]);
+              } catch {
+                // Fallback safely
+              } finally {
+                if (timer) window.clearTimeout(timer);
+              }
+            }
+          }
+        }
+
+        if (this.destroyed || !this.scene) return;
+        const prev = this.opponentCars.get(entry.botId);
+        if (prev) {
+          entry.rig.root.position.copy(prev.root.position);
+          entry.rig.root.quaternion.copy(prev.root.quaternion);
+          entry.rig.root.scale.copy(prev.root.scale);
+          entry.rig.root.visible = prev.root.visible;
+          this.scene.remove(prev.root);
+        }
+        this.opponentCars.set(entry.botId, entry.rig);
+        this.opponentRigList[entry.botIdx] = entry.rig;
+        this.scene.add(entry.rig.root);
+        const activeBot = this.opponents[entry.botIdx] ?? entry.bot;
+        const st = activeBot.getState();
+        this.cachedBotStates[entry.botIdx] = st;
+        this.syncCarVisuals(entry.rig, st.position, st.yaw, st.pitch, st.roll);
+        // Yield at least 1 frame between bot swaps so 5 GLBs never pile onto a single vblank
+        await this.yieldBootFrame();
+      }
+    } finally {
+      this.drainingBotSwaps = false;
+    }
+  }
+
+  private initOpponents(): void {
+    const diff = DIFFICULTIES[this.difficultyId];
+    this.opponentRigList.length = 0;
+    this.cachedBotStates.length = 0;
+    this.rivalSnapsCache.length = 0;
+    this.rivalSnapsCache.push({
+      id: 'player',
+      position: { x: 0, y: 0, z: 0 },
+      speed: 0,
+      progress: 0,
+      isPlayer: true,
+    });
+    for (let idx = 0; idx < BOT_PROFILES.length; idx++) {
+      const profile = BOT_PROFILES[idx];
+      const bot = new BotController(profile, this.circuit, diff);
+      bot.groundSampler = this.world?.sampleGround ?? null;
+      this.opponents.push(bot);
+      this.cachedBotStates.push(bot.getState());
+      this.rivalSnapsCache.push({
+        id: bot.id,
+        position: { x: 0, y: 0, z: 0 },
+        speed: 0,
+        progress: 0,
+        isPlayer: false,
+      });
+      const rig = buildWarCar({
+        bodyHex: profile.color,
+        accentHex: profile.accent,
+        number: profile.number,
+        archetype: profile.archetype,
+        textures: this.textures,
+        lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
+      });
+      this.opponentCars.set(bot.id, rig);
+      this.opponentRigList.push(rig);
+      this.scene.add(rig.root);
+      // Upgrade each AI bot seamlessly to its bespoke Blender 5.2 hero GLB in the background!
+      const vOpt = PLAYER_VEHICLES.find((v) => v.archetype === profile.archetype && v.modelUrl);
+      if (vOpt?.modelUrl) {
+        const botId = bot.id;
+        const botIdx = idx;
+        void loadGlbWarCar({
+          url: vOpt.modelUrl,
+          targetLength: vOpt.targetLength ?? PHYSICS_CONSTANTS.carLength,
+          defaultYaw: vOpt.defaultYaw ?? 0,
+          textures: this.textures,
+          isPlayer: false,
+          bodyHex: profile.color,
+          accentHex: profile.accent,
+          tintPaint: true,
+          fallbackSizeMb: vOpt.sizeMb,
+        })
+          .then((glbBotRig) => {
+            if (this.destroyed || !this.scene) return;
+            this.pendingBotSwaps.push({ botId, botIdx, bot, rig: glbBotRig });
+            void this.drainBotSwapQueue();
+          })
+          .catch(() => {
+            // Keep procedural fallback safely on load failure
+          });
+      }
+    }
+  }
+
   private resetGridPositions(): void {
     if (!this.playerCar || !this.particles || !this.tireTracks) return;
     const paint = PLAYER_PAINTS.find((p) => p.id === this.paintId) ?? PLAYER_PAINTS[0];
-    // Player starts slot 4 (middle-back pack for instant thrilling overtakes!)
-    const playerSpawn = this.circuit.getGridSpawn(4);
+    // Player starts slot 4 in solo, or exact assigned slot in multiplayer!
+    const playerSlot = this.mpActive && this.mpSession ? this.mpSession.localSlot : 4;
+    const playerSpawn = this.circuit.getGridSpawn(playerSlot);
     this.playerPhysics.reset(playerSpawn.position, playerSpawn.yaw, playerSpawn.s, false);
-    this.syncCarVisuals(this.playerCar, this.playerPhysics.state.pos, this.playerPhysics.state.yaw, this.playerPhysics.state.pitch, this.playerPhysics.state.roll);
+    this.playerPhysics.step(0.016, this.cachedFrameInput, false);
+    this.syncCarVisuals(
+      this.playerCar,
+      this.playerPhysics.state.pos,
+      this.playerPhysics.state.yaw,
+      this.playerPhysics.state.pitch,
+      this.playerPhysics.state.roll,
+      this.playerPhysics.state.slopePitch,
+      this.playerPhysics.state.slopeRoll
+    );
 
     const sectorLen = this.circuit.totalLength / PHYSICS_CONSTANTS.checkpointCount;
     const gridProgress = (s: number, slot: number): number =>
@@ -1576,17 +2159,18 @@ export class LunarGameEngine {
       color: paint.bodyHex,
       initialS: playerSpawn.s,
     });
-    playerProg.progress = gridProgress(playerSpawn.s, 4);
+    playerProg.progress = gridProgress(playerSpawn.s, playerSlot);
     this.racersProgress = [playerProg];
 
-    const gridMap = [0, 1, 2, 3, 5]; // bots occupy rest of 2x3 grid
+    const gridMap = [0, 1, 2, 3, 5]; // bots occupy rest of 2x3 solo grid
     this.opponents.forEach((op, idx) => {
-      const slot = gridMap[idx];
+      const slot = this.mpActive ? (this.mpSlotById.get(op.id) ?? idx) : (gridMap[idx] ?? idx);
       const sp = this.circuit.getGridSpawn(slot);
       op.reset(sp.position, sp.yaw, sp.s);
-      const rig = this.opponentCars.get(op.id);
+      const rig = this.opponentRigList[idx] ?? this.opponentCars.get(op.id);
       if (rig) {
         const st = op.getState();
+        this.cachedBotStates[idx] = st;
         this.syncCarVisuals(rig, st.position, st.yaw, st.pitch, st.roll);
       }
       const botProg = createInitialRacerProgress({
@@ -1621,10 +2205,14 @@ export class LunarGameEngine {
     this.blurStrength = 0;
     this.boostVisual = 0;
     this.boostKick = 0;
+    this.energyPulse = 0;
     this.prevBoosting = false;
+    this.lastGearNum = 1;
     this.camRoll = 0;
     this.camDriftYawLag = 0;
     this.hitstopTimer = 0;
+    // Also keep cachedBotStates in sync after map reset even if a bot rig hasn't mounted yet
+    this.refreshBotSnapshots();
     if (this.world?.boostZones) {
       for (const bz of this.world.boostZones) bz.cooldown = 0;
     }
@@ -1640,12 +2228,13 @@ export class LunarGameEngine {
 
   public setMap(mapId: MapId): void {
     const seq = ++this.mapSwapSeq;
-    if (this.mapId === mapId && this.initialized && !this.transition.isActive) return;
+    if (this.mapId === mapId && this.initialized && !this.transition.isActive && !this.mapSwapping) return;
     if (!this.initialized || !this.scene || !this.textures || !this.handle) {
       this.mapId = mapId;
       return;
     }
     this.cancelIdlePreload();
+    this.mapSwapping = true;
     this.activeTransitionKind = 'map';
     const label = `LOADING ${mapId.replace(/_/g, ' ').toUpperCase()}`;
     const handle = this.transition.begin('map', label);
@@ -1673,7 +2262,7 @@ export class LunarGameEngine {
 
       // 2. Heavy terrain / canyon floor geometry in Web Worker
       this.transition.progress(trSeq, 'map', label, 28);
-      const nextCircuit = new CraterCircuit(480, mapId);
+      const nextCircuit = new CraterCircuit(mapId === 'frontier' ? 600 : 480, mapId);
       const isMdx = nextCircuit.config.environment === 'mdx';
       const [preTerrain, preMdxFloor] = isMdx
         ? [null, await generateMdxFloorBuffersAsync(mapId, useLightWorld, signal)]
@@ -1737,12 +2326,17 @@ export class LunarGameEngine {
       const oldWorld = this.world;
       this.mapId = mapId;
       this.circuit = nextCircuit;
+      this.cachedPois = getCircuitPois(this.circuit);
       const pal = this.circuit.config.palette;
       this.sunOffset.set(
         this.circuit.config.sunOffset.x,
         this.circuit.config.sunOffset.y,
         this.circuit.config.sunOffset.z
       );
+      setCarEnvironmentLighting({
+        preset: this.circuit.config.environment,
+        sunDir: this.sunOffset,
+      });
       if (this.hemiLight) {
         this.hemiLight.color.setHex(this.circuit.config.hemiSkyHex ?? 0x6496d8);
         this.hemiLight.groundColor.setHex(this.circuit.config.hemiGroundHex ?? 0x16110e);
@@ -1781,12 +2375,16 @@ export class LunarGameEngine {
       this.world = nextWorld;
       this.syncGantryLights(nextWorld.gantryLightAnchors);
       nextWorld = null;
-      this.playerPhysics.offRoadRoam = false;
+      this.playerPhysics.offRoadRoam = this.exploreMode;
       this.playerPhysics.worldRadius = this.world.worldRadius;
       this.playerPhysics.solidResolver = this.world.resolveSolidCollision;
+      this.playerPhysics.groundSampler = this.world.sampleGround ?? null;
+      this.world.setExploreMode?.(this.exploreMode);
+      this.world.setFrameBoost?.(this.graphicsSettings.frameBoost ?? 'off');
 
       if (this.csm) {
-        this.csm.maxFar = isMdx ? 210 : 360;
+        const isMdxOrFrontier = isMdx || this.circuit.config.environment === 'frontier';
+        this.csm.maxFar = isMdxOrFrontier ? 210 : 360;
         const lightDir = this.sunOffset.clone().negate().normalize();
         this.csm.lightDirection.copy(lightDir);
         for (let i = 0; i < this.csm.lights.length; i++) {
@@ -1801,16 +2399,40 @@ export class LunarGameEngine {
       }
       const tPmrem = this.benchMode ? performance.now() : 0;
 
-      this.playerPhysics.setCircuit(this.circuit);
-      const diff = DIFFICULTIES[this.difficultyId];
-      this.opponents.length = 0;
-      for (const profile of BOT_PROFILES) {
-        this.opponents.push(new BotController(profile, this.circuit, diff));
+      if (this.mpActive && this.mpSession) {
+        this.configureMultiplayerOpponents(this.mpSession);
+      } else {
+        this.playerPhysics.setCircuit(this.circuit);
+        const diff = DIFFICULTIES[this.difficultyId];
+        this.opponents.length = 0;
+        for (const profile of BOT_PROFILES) {
+          const bot = new BotController(profile, this.circuit, diff);
+          bot.groundSampler = this.world.sampleGround ?? null;
+          this.opponents.push(bot);
+        }
+        this.rivalSnapsCache.length = 0;
+        this.rivalSnapsCache.push({
+          id: 'player',
+          position: { x: 0, y: 0, z: 0 },
+          speed: 0,
+          progress: 0,
+          isPlayer: true,
+        });
+        for (const op of this.opponents) {
+          this.rivalSnapsCache.push({
+            id: op.id,
+            position: { x: 0, y: 0, z: 0 },
+            speed: 0,
+            progress: 0,
+            isPlayer: false,
+          });
+        }
       }
+      this.playerPhysics.setCircuit(this.circuit);
 
       this.resetGridPositions();
       if (this.phase === 'title') this.snapTitleCamera();
-      this.applyGraphicsSettings();
+      this.applyGraphicsSettingsNow();
       this.triggerSwapPulse(this.circuit.config.accentHex);
       this.world.update(
         this.simTime,
@@ -1818,6 +2440,8 @@ export class LunarGameEngine {
         getDrawDistanceScale(this.graphicsSettings.drawDistance),
         this.camera
       );
+      this.mapSwapping = false;
+      this.resetFrameClock();
       this.emitHud();
       this.showToast(`TRACK: ${this.circuit.config.name}`);
 
@@ -1838,6 +2462,10 @@ export class LunarGameEngine {
       if (this.pendingStart !== null) {
         const skip = this.pendingStart;
         this.pendingStart = null;
+        this.startRace(skip);
+      } else if (this.pendingStartAfterMap !== null) {
+        const skip = this.pendingStartAfterMap;
+        this.pendingStartAfterMap = null;
         this.startRace(skip);
       }
 
@@ -1864,10 +2492,13 @@ export class LunarGameEngine {
       if (mapSeq !== this.mapSwapSeq || this.destroyed) return;
       const msg = err instanceof Error ? err.message : 'Unable to switch circuit.';
       this.transition.fail(trSeq, 'map', label, msg);
+    } finally {
+      if (mapSeq === this.mapSwapSeq) this.mapSwapping = false;
     }
   }
 
   public setVehicle(id: PlayerVehicleId): void {
+    if (id === this.vehicleId && this.playerCar && this.initialized) return;
     const seq = ++this.vehicleSwapSeq;
     this.vehicleAbortController?.abort();
     this.vehicleAbortController = null;
@@ -1921,6 +2552,7 @@ export class LunarGameEngine {
             enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
             bodyHex: paint.bodyHex,
             accentHex: paint.accentHex,
+            tintPaint: Boolean(opt.tintable),
             fallbackSizeMb: opt.sizeMb,
             signal: abortCtrl.signal,
             timeoutMs: 15000,
@@ -2028,16 +2660,30 @@ export class LunarGameEngine {
     this.paintId = id;
     if (!this.initialized || !this.scene || !this.textures) return;
     const paint = PLAYER_PAINTS.find((p) => p.id === id) ?? PLAYER_PAINTS[0];
-    // Preserve stock livery when a GLB vehicle is active; pulse rim light & persist paint choice
-    if (!this.playerCarIsGlb) {
+    const opt = PLAYER_VEHICLES.find((v) => v.id === this.vehicleId);
+    // Live-repaint tintable Blender hero GLBs in-place; preserve stock RX-7 liveries!
+    if (this.playerCarIsGlb) {
+      if (opt?.tintable && this.playerCar?.setPaint) {
+        this.playerCar.setPaint(paint.bodyHex, paint.accentHex);
+      }
+    } else {
       this.buildPlayerCar();
       const ps = this.playerPhysics.state;
-      this.syncCarVisuals(this.playerCar, ps.pos, ps.yaw, ps.pitch, ps.roll);
+      this.syncCarVisuals(
+        this.playerCar,
+        ps.pos,
+        ps.yaw,
+        ps.pitch,
+        ps.roll,
+        ps.slopePitch,
+        ps.slopeRoll
+      );
     }
     this.triggerSwapPulse(paint.accentHex);
   }
 
   private graphicsNeedsPostPipeline(g: GraphicsSettings = this.graphicsSettings): boolean {
+    if ((g.frameBoost ?? 'off') === 'max') return false;
     return (
       g.ambientOcclusion ||
       (g.bloom && g.bloomIntensity > 0.01) ||
@@ -2048,8 +2694,7 @@ export class LunarGameEngine {
       g.filmGrain ||
       g.vignette ||
       g.colorGrading ||
-      Math.abs(g.contrast - 1.0) > 0.005 ||
-      (g.cameraShake && this.impactFlash >= 0.015)
+      Math.abs(g.contrast - 1.0) > 0.005
     );
   }
 
@@ -2075,13 +2720,7 @@ export class LunarGameEngine {
         this.handle.isSoftwareGl,
         this.handle.isIntegratedGpu
       );
-      const ratio = getCappedPixelRatio(
-        this.activeQuality,
-        this.isAndroid,
-        window.devicePixelRatio || 1,
-        this.handle.isSoftwareGl,
-        this.graphicsSettings.resolutionScale
-      );
+      const ratio = this.computeEffectivePixelRatio();
       this.postPipeline.setPixelRatio(ratio);
       if (this.benchMode) {
         this.benchLastTimings = {
@@ -2089,6 +2728,8 @@ export class LunarGameEngine {
           postPipelineCreateMs: Number((performance.now() - t0).toFixed(1)),
         };
       }
+      this.lastAppliedPixelRatio = ratio;
+      this.resetFrameClock();
     } catch {
       this.postPipeline = null;
     }
@@ -2102,6 +2743,7 @@ export class LunarGameEngine {
 
   public setQuality(mode: GraphicsPresetMode, graphics?: GraphicsSettings): void {
     this.qualityMode = mode;
+    const preserveFrameBoost = this.graphicsSettings.frameBoost ?? 'balanced';
     const nextGraphics = graphics
       ? { ...graphics }
       : mode !== 'auto' && mode !== 'custom'
@@ -2109,12 +2751,14 @@ export class LunarGameEngine {
             ...GRAPHICS_PRESETS[mode],
             showFps: this.graphicsSettings.showFps,
             fpsCap: this.graphicsSettings.fpsCap,
+            frameBoost: preserveFrameBoost,
           }
         : mode === 'auto'
           ? {
               ...GRAPHICS_PRESETS[this.getAutoStartTier()],
               showFps: this.graphicsSettings.showFps,
               fpsCap: this.graphicsSettings.fpsCap,
+              frameBoost: preserveFrameBoost,
             }
           : { ...this.graphicsSettings };
     const nextTier: QualityTier =
@@ -2184,12 +2828,27 @@ export class LunarGameEngine {
 
   public setGraphicsSettings(graphics: GraphicsSettings, mode: GraphicsPresetMode = 'custom'): void {
     this.qualityMode = mode;
+    if (mode !== 'auto') {
+      this.drsScale = 1.0;
+    }
     this.graphicsSettings = { ...graphics };
     if (mode !== 'auto' && mode !== 'custom') {
       this.activeQuality = mode;
     }
     if (!this.handle) return;
-    this.applyGraphicsSettings();
+    // Coalesce rapid slider drags / setting toggles / preset switches onto a single animation frame
+    this.scheduleGraphicsSettings();
+  }
+
+  private scheduleGraphicsSettings(): void {
+    if (this.pendingGraphicsApply) return;
+    this.pendingGraphicsApply = true;
+    this.graphicsApplyRaf = requestAnimationFrame(() => {
+      this.graphicsApplyRaf = 0;
+      if (!this.pendingGraphicsApply || this.destroyed) return;
+      this.pendingGraphicsApply = false;
+      this.applyGraphicsSettingsNow();
+    });
   }
 
   private applyQualityTier(tier: QualityTier): void {
@@ -2200,10 +2859,11 @@ export class LunarGameEngine {
         ...GRAPHICS_PRESETS[tier],
         showFps: this.graphicsSettings.showFps,
         fpsCap: this.graphicsSettings.fpsCap,
+        frameBoost: this.graphicsSettings.frameBoost,
       };
       this.callbacks.onResolvedQuality?.(tier, { ...this.graphicsSettings });
     }
-    this.applyGraphicsSettings();
+    this.scheduleGraphicsSettings();
   }
 
   private scheduleAsyncShaderPrewarm(): void {
@@ -2361,7 +3021,48 @@ export class LunarGameEngine {
     this.idlePreloadAbort = null;
   }
 
+  private async compileShadersAsync(timeoutMs = 1200): Promise<void> {
+    if (
+      this.destroyed ||
+      this.contextLost ||
+      !this.handle ||
+      this.handle.isSoftwareGl ||
+      this.handle.isIntegratedGpu ||
+      this.handle.backend !== 'webgl2' ||
+      !this.scene ||
+      !this.camera
+    ) {
+      return;
+    }
+    const r = this.handle.renderer as THREE.WebGLRenderer & {
+      compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<unknown>;
+    };
+    if (typeof r.compileAsync !== 'function') return;
+    // Skip eager bulk compile unless driver supports non-blocking parallel shader compilation
+    const gl = r.getContext?.();
+    if (!gl || !gl.getExtension('KHR_parallel_shader_compile')) return;
+
+    const token = ++this.shaderCompileToken;
+    const restoreVfx = this.particles?.beginShaderPrewarm() ?? null;
+    let compileTimer = 0;
+    try {
+      await Promise.race([
+        r.compileAsync(this.scene, this.camera),
+        new Promise<void>((resolve) => {
+          compileTimer = window.setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } catch {
+      // Safe fallback if driver rejects async compile
+    } finally {
+      if (compileTimer) window.clearTimeout(compileTimer);
+      restoreVfx?.();
+    }
+    if (token !== this.shaderCompileToken || this.destroyed) return;
+  }
+
   private computeEffectivePixelRatio(): number {
+    const fb = this.graphicsSettings.frameBoost ?? 'off';
     const baseRatio = getCappedPixelRatio(
       this.activeQuality,
       this.isAndroid,
@@ -2370,41 +3071,118 @@ export class LunarGameEngine {
       this.graphicsSettings.resolutionScale
     );
     if (this.handle.isSoftwareGl) return baseRatio;
+    if (fb === 'max') {
+      return Math.max(0.5, Math.min(0.58, baseRatio));
+    }
+    if (fb === 'turbo') {
+      const cap = Math.min(0.74, baseRatio);
+      return Math.max(0.52, Math.round(cap * this.drsScale * 100) / 100);
+    }
+    if (fb === 'balanced') {
+      const maxCap = this.handle.isIntegratedGpu ? 0.80 : this.isAndroid ? 0.90 : 1.02;
+      const cap = Math.min(maxCap, baseRatio);
+      return Math.max(0.55, Math.round(cap * this.drsScale * 100) / 100);
+    }
     // Crisp 1:1 native ceiling on integrated GPUs & Brave masked GPUs (locked 60 FPS!)
     if (this.handle.isIntegratedGpu) {
       return Math.max(this.activeQuality === 'smooth' ? 0.65 : 0.85, Math.min(1.0, baseRatio));
     }
-    // Keep MDX canyon super crisp while preventing 4x DPI fill-rate stalls on scaled laptops
-    if (this.circuit.config.environment === 'mdx') {
-      return Math.min(1.15, baseRatio);
+    // Keep MDX & Frontier crisp and responsive across integrated & laptop GPUs (prevents pixel-fill drops!)
+    if (this.circuit.config.environment === 'mdx' || this.circuit.config.environment === 'frontier') {
+      const cap = Math.min(this.handle.isIntegratedGpu ? 0.85 : 1.08, baseRatio);
+      return Math.max(0.55, Math.round(cap * this.drsScale * 100) / 100);
     }
-    return baseRatio;
+    return Math.max(0.55, Math.round(baseRatio * this.drsScale * 100) / 100);
   }
 
-  private applyGraphicsSettings(): void {
+  private applyGraphicsSettingsNow(): void {
     if (!this.handle) return;
+    this.pendingGraphicsApply = false;
+    if (this.graphicsApplyRaf) {
+      cancelAnimationFrame(this.graphicsApplyRaf);
+      this.graphicsApplyRaf = 0;
+    }
     const g = this.graphicsSettings;
     const r = this.handle.renderer;
     const ratio = this.computeEffectivePixelRatio();
-    r.setPixelRatio(ratio);
-    this.postPipeline?.setPixelRatio(ratio);
-
-    if (r instanceof THREE.WebGLRenderer) {
-      r.toneMappingExposure = 1.02 * Math.max(0.75, Math.min(1.35, g.brightness));
+    if (Math.abs(ratio - this.lastAppliedPixelRatio) > 0.002) {
+      this.lastAppliedPixelRatio = ratio;
+      r.setPixelRatio(ratio);
+      this.postPipeline?.setPixelRatio(ratio);
     }
 
-    const shadowsOn = !this.handle.isSoftwareGl && g.shadows && g.shadowQuality !== 'off';
+    if (r instanceof THREE.WebGLRenderer) {
+      // Step 12: ACES Filmic tone mapping runs on EVERY preset incl. smooth (no extra pass;
+      // EffectComposer's RenderPass renders linear HDR into baseRT so OutputPass applies ACES once).
+      r.toneMapping = THREE.ACESFilmicToneMapping;
+      const baseExp = this.circuit.config.environment === 'mdx' ? 1.06 : 1.02;
+      r.toneMappingExposure = baseExp * Math.max(0.75, Math.min(1.35, g.brightness));
+    }
+
+    const fb = g.frameBoost ?? 'off';
+    const isMdxEnv = this.circuit.config.environment === 'mdx';
+    // Lean 768px soft directional PCFShadowMap strictly on MDX for Intel i3 / UHD 620 so boulders,
+    // gantry & flags cast long golden-hour shadows even on auto/smooth (refreshed every 4th frame).
+    const mdxIgpuLeanShadow =
+      isMdxEnv && !this.handle.isSoftwareGl && this.handle.isIntegratedGpu && fb !== 'max';
+    const shadowsOn =
+      mdxIgpuLeanShadow ||
+      (!this.handle.isSoftwareGl &&
+        fb !== 'max' &&
+        !(fb === 'turbo' && (this.handle.isIntegratedGpu || this.isAndroid)) &&
+        g.shadows &&
+        g.shadowQuality !== 'off');
+    const shadowAutoUpdate = shadowsOn && !this.handle.isIntegratedGpu && fb === 'off';
     if (r instanceof THREE.WebGLRenderer) {
       // Keep shadowMap.enabled true when CSM is active so Smooth <-> Extreme never flips
       // USE_SHADOWMAP / NUM_DIR_LIGHT_SHADOWS and stalls the main thread with shader recompiles!
-      r.shadowMap.enabled = this.csm ? !this.handle.isSoftwareGl : shadowsOn;
-      r.shadowMap.autoUpdate = shadowsOn && !this.handle.isIntegratedGpu;
-      if (shadowsOn && this.handle.isIntegratedGpu) r.shadowMap.needsUpdate = true;
+      const nextEnabled = this.csm ? !this.handle.isSoftwareGl : shadowsOn;
+      if (this.lastShadowsEnabled !== nextEnabled) {
+        this.lastShadowsEnabled = nextEnabled;
+        r.shadowMap.enabled = nextEnabled;
+      }
+      if (this.lastShadowAutoUpdate !== shadowAutoUpdate) {
+        this.lastShadowAutoUpdate = shadowAutoUpdate;
+        r.shadowMap.autoUpdate = shadowAutoUpdate;
+      }
+      if (shadowsOn && !shadowAutoUpdate) {
+        this.igpuShadowTick = -1;
+        r.shadowMap.needsUpdate = true;
+      }
+    }
+    if (this.sunLight && !this.csm) {
+      const targetMapSize = mdxIgpuLeanShadow
+        ? 768
+        : this.handle.isIntegratedGpu || this.isAndroid
+          ? 1024
+          : 2048;
+      const targetExtent = mdxIgpuLeanShadow ? 64 : 96;
+      if (this.lastSunShadowSize !== targetMapSize) {
+        this.lastSunShadowSize = targetMapSize;
+        this.sunLight.shadow.mapSize.width = targetMapSize;
+        this.sunLight.shadow.mapSize.height = targetMapSize;
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+      }
+      if (this.lastSunShadowExtent !== targetExtent) {
+        this.lastSunShadowExtent = targetExtent;
+        this.sunLight.shadow.camera.left = -targetExtent;
+        this.sunLight.shadow.camera.right = targetExtent;
+        this.sunLight.shadow.camera.top = targetExtent;
+        this.sunLight.shadow.camera.bottom = -targetExtent;
+        this.sunLight.shadow.camera.near = mdxIgpuLeanShadow ? 12 : 10;
+        this.sunLight.shadow.camera.far = mdxIgpuLeanShadow ? 360 : 480;
+        this.sunLight.shadow.radius = mdxIgpuLeanShadow ? 1.85 : 0.28;
+        this.sunLight.shadow.bias = mdxIgpuLeanShadow ? -0.0014 : -0.0012;
+        this.sunLight.shadow.normalBias = mdxIgpuLeanShadow ? 0.09 : 0.085;
+        this.sunLight.shadow.camera.updateProjectionMatrix();
+      }
     }
     if (this.csm) {
-      const isMdx = this.circuit.config.environment === 'mdx';
+      const isMdx = this.circuit.config.environment === 'mdx' || this.circuit.config.environment === 'frontier';
       const maxCsm = isMdx ? Math.min(this.csm.lights.length, 2) : this.csm.lights.length;
-      const shadowMaxActiveCascades =
+      const fbCascadeCap = fb === 'turbo' ? 1 : fb === 'balanced' ? Math.min(maxCsm, 2) : maxCsm;
+      const rawCascades =
         g.shadowQuality === 'ultra'
           ? maxCsm
           : g.shadowQuality === 'high'
@@ -2414,6 +3192,7 @@ export class LunarGameEngine {
               : g.shadowQuality === 'low'
                 ? 1
                 : 0;
+      const shadowMaxActiveCascades = Math.min(rawCascades, fbCascadeCap);
       const radiusScale =
         g.shadowQuality === 'ultra'
           ? 0.72
@@ -2444,18 +3223,280 @@ export class LunarGameEngine {
         this.sunLight.intensity = inactiveCascades * this.circuit.config.palette.sunIntensity;
         this.sunLight.position.copy(this.sunOffset);
       }
-    } else if (this.sunLight) {
+    } else if (this.sunLight && this.lastSunCastShadow !== shadowsOn) {
+      this.lastSunCastShadow = shadowsOn;
       this.sunLight.castShadow = shadowsOn;
     }
 
+    const fbParticleMult = fb === 'max' ? 0 : fb === 'turbo' ? 0.42 : fb === 'balanced' ? 0.72 : 1.0;
     const particleScale = g.particles
-      ? getParticleDensityScale(g.particleQuality) * (this.handle.isSoftwareGl ? 0.78 : 1.0)
+      ? getParticleDensityScale(g.particleQuality) * fbParticleMult * (this.handle.isSoftwareGl ? 0.78 : 1.0)
       : 0;
     this.particles?.setDensityScale(particleScale);
 
     if (this.tireTracks) {
-      this.tireTracks.object.visible = g.tireTracks;
+      this.tireTracks.object.visible = g.tireTracks && fb !== 'turbo' && fb !== 'max';
     }
+    this.world?.setFrameBoost?.(fb);
+    this.world?.setExploreMode?.(this.exploreMode);
+    this.resetFrameClock();
+  }
+
+  public setFrameBoost(mode: FrameBoostMode): void {
+    this.graphicsSettings = { ...this.graphicsSettings, frameBoost: mode };
+    if (mode === 'off') this.drsScale = 1.0;
+    if (this.handle) this.applyGraphicsSettingsNow();
+    const label =
+      mode === 'off'
+        ? 'FRAME BOOST: OFF'
+        : mode === 'balanced'
+          ? 'FRAME BOOST: BALANCED'
+          : mode === 'turbo'
+            ? 'FRAME BOOST: TURBO'
+            : 'FRAME BOOST: MAX FPS';
+    this.showToast(label);
+    this.emitHud();
+  }
+
+  public cycleFrameBoost(): FrameBoostMode {
+    const cur = this.graphicsSettings.frameBoost ?? 'off';
+    const next = FRAME_BOOST_MODES[(FRAME_BOOST_MODES.indexOf(cur) + 1) % FRAME_BOOST_MODES.length];
+    this.setFrameBoost(next);
+    return next;
+  }
+
+  private configureMultiplayerOpponents(session: MultiplayerSession): void {
+    this.mpRemoteById.clear();
+    this.mpSlotById.clear();
+
+    // Hide any previously shown opponent rigs before re-assigning
+    const availableRigs: WarCarRig[] = [];
+    for (const rig of this.opponentRigList) {
+      if (!rig) continue;
+      rig.root.visible = false;
+      availableRigs.push(rig);
+    }
+    for (const rig of this.mpExtraRigPool) {
+      rig.root.visible = false;
+    }
+
+    const nextOpponents: OpponentController[] = [];
+    const nextMap = new Map<string, WarCarRig>();
+    const nextRigList: WarCarRig[] = [];
+
+    const claimRig = (color: string, accent: string, number: string): WarCarRig => {
+      if (availableRigs.length > 0) {
+        const rig = availableRigs.shift()!;
+        rig.root.visible = true;
+        return rig;
+      }
+      if (this.mpExtraRigPool.length > 0) {
+        const rig = this.mpExtraRigPool[0];
+        rig.root.visible = true;
+        return rig;
+      }
+      const extra = buildWarCar({
+        bodyHex: color,
+        accentHex: accent,
+        number,
+        archetype: 'wildcard',
+        textures: this.textures,
+        lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
+      });
+      this.scene.add(extra.root);
+      this.mpExtraRigPool.push(extra);
+      return extra;
+    };
+
+    const usedSlots = new Set<number>();
+    usedSlots.add(session.localSlot);
+
+    // 1. Add every remote human player as a NetworkController
+    for (const p of session.players) {
+      if (p.id === session.localId) continue;
+      const net = new NetworkController({
+        id: p.id,
+        name: p.name,
+        number: p.number,
+        color: p.color,
+        accent: p.accent,
+      });
+      nextOpponents.push(net);
+      this.mpRemoteById.set(p.id, net);
+      this.mpSlotById.set(p.id, p.slot);
+      usedSlots.add(p.slot);
+      const rig = claimRig(p.color, p.accent, p.number);
+      nextMap.set(net.id, rig);
+      nextRigList.push(rig);
+    }
+
+    // 2. For 1v6 with Fill Bots enabled, fill remaining slots up to 7 total racers (1 vs 6)
+    const targetTotal = session.mode === '1v1' ? 2 : 7;
+    if (session.mode === '1v6' && session.fillBots) {
+      const diff = DIFFICULTIES[this.difficultyId];
+      let slotCursor = 0;
+      let botIdx = 0;
+      while (1 + nextOpponents.length < targetTotal) {
+        while (usedSlots.has(slotCursor)) slotCursor++;
+        const profile = BOT_PROFILES[botIdx % BOT_PROFILES.length];
+        const botId = `mp_bot_${botIdx}`;
+        if (session.role === 'host') {
+          const bot = new BotController({ ...profile, id: botId }, this.circuit, diff);
+          bot.groundSampler = this.world?.sampleGround ?? null;
+          nextOpponents.push(bot);
+          this.mpSlotById.set(botId, slotCursor);
+          const rig = claimRig(profile.color, profile.accent, profile.number);
+          nextMap.set(botId, rig);
+          nextRigList.push(rig);
+        } else {
+          const netBot = new NetworkController({
+            id: botId,
+            name: profile.name,
+            number: profile.number,
+            archetype: profile.archetype,
+            color: profile.color,
+            accent: profile.accent,
+          });
+          nextOpponents.push(netBot);
+          this.mpRemoteById.set(botId, netBot);
+          this.mpSlotById.set(botId, slotCursor);
+          const rig = claimRig(profile.color, profile.accent, profile.number);
+          nextMap.set(botId, rig);
+          nextRigList.push(rig);
+        }
+        usedSlots.add(slotCursor);
+        slotCursor++;
+        botIdx++;
+      }
+    }
+
+    this.opponents.length = 0;
+    this.opponents.push(...nextOpponents);
+    this.opponentCars = nextMap;
+    this.opponentRigList.length = 0;
+    this.opponentRigList.push(...nextRigList);
+    this.rivalInView.length = this.opponents.length;
+    this.cachedBotStates.length = this.opponents.length;
+    this.rivalSnapsCache.length = 0;
+    this.rivalSnapsCache.push({
+      id: 'player',
+      position: { x: 0, y: 0, z: 0 },
+      speed: 0,
+      progress: 0,
+      isPlayer: true,
+    });
+    for (const op of this.opponents) {
+      this.rivalSnapsCache.push({
+        id: op.id,
+        position: { x: 0, y: 0, z: 0 },
+        speed: 0,
+        progress: 0,
+        isPlayer: false,
+      });
+    }
+    this.refreshBotSnapshots();
+  }
+
+  public startMultiplayerRace(
+    session: MultiplayerSession,
+    onSendState: (local: CarNetState, hostBots?: CarNetState[]) => void
+  ): void {
+    this.mpActive = true;
+    this.mpSession = session;
+    this.mpEmitStateCb = onSendState;
+    this.mpSendTimer = 0;
+    this.exploreMode = false;
+    this.playerPhysics.offRoadRoam = false;
+    this.world?.setExploreMode?.(false);
+
+    if (this.mapId !== session.mapId && this.initialized) {
+      this.setMap(session.mapId);
+      this.pendingStartAfterMap = false;
+      return;
+    }
+    if (this.initialized) {
+      this.configureMultiplayerOpponents(session);
+      this.startRace(false, false);
+    }
+  }
+
+  public ingestRemoteCarStates(cars: CarNetState[]): void {
+    if (!this.mpActive || !this.mpSession) return;
+    const localId = this.mpSession.localId;
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      if (c.id === localId) continue;
+      const net = this.mpRemoteById.get(c.id);
+      if (!net) continue;
+      net.ingestSnapshot({
+        serverTime: c.t,
+        position: { x: c.x, y: c.y, z: c.z },
+        rotation: { x: 0, y: 0, z: 0, w: 1 },
+        yaw: c.yaw,
+        pitch: c.pitch,
+        roll: c.roll,
+        speed: c.speedKmh,
+        s: c.s,
+        lap: c.lap,
+        checkpoint: c.checkpoint,
+        progress: c.progress,
+        boosting: c.boosting,
+        drifting: c.drifting,
+        damageStage: c.damageStage,
+      });
+    }
+  }
+
+  public exitMultiplayer(): void {
+    if (!this.mpActive && !this.mpSession) return;
+    this.mpActive = false;
+    this.mpSession = null;
+    this.mpEmitStateCb = null;
+    this.mpRemoteById.clear();
+    this.mpSlotById.clear();
+    for (const rig of this.mpExtraRigPool) {
+      this.scene?.remove(rig.root);
+    }
+    this.mpExtraRigPool.length = 0;
+    if (this.initialized && this.scene && this.textures) {
+      // Dispose old list refs and rebuild clean 5-bot solo grid
+      for (const rig of this.opponentRigList) {
+        if (rig) this.scene.remove(rig.root);
+      }
+      this.opponentCars.clear();
+      this.opponentRigList.length = 0;
+      this.opponents.length = 0;
+      this.initOpponents();
+      this.rivalInView.length = this.opponents.length;
+    }
+  }
+
+  public startExplore(): void {
+    this.exitMultiplayer();
+    this.exploreMode = true;
+    this.playerPhysics.offRoadRoam = true;
+    this.world?.setExploreMode?.(true);
+    this.startRace(true, true);
+    this.showToast(`EXPLORE: ${this.circuit.config.name}`);
+  }
+
+  public teleportTo(x: number, z: number, yaw?: number): void {
+    if (!this.initialized) return;
+    const q = this.circuit.querySurface(x, z);
+    const groundY = this.world?.sampleGround
+      ? (() => {
+          const out = { hit: false, y: 0, nx: 0, ny: 1, nz: 0, looseSand: false, surface: 'road' as const, sampleIndex: 0 };
+          this.world.sampleGround(x, q.groundY + 12, z, out, q.sampleIndex);
+          return out.hit ? out.y : this.circuit.terrainHeightAt(x, z);
+        })()
+      : this.circuit.terrainHeightAt(x, z);
+    const targetYaw = yaw !== undefined ? yaw : Math.atan2(-q.tangent.x, -q.tangent.z);
+    this.playerPhysics.reset({ x, y: groundY + 0.55, z }, targetYaw, q.s, true);
+    this.playerPhysics.offRoadRoam = this.exploreMode;
+    this.camSmoothY = groundY + 2.8;
+    this.camLookYaw = targetYaw;
+    this.showToast('RELOCATED');
+    this.emitHud();
   }
 
   public unlockAudio(): void {
@@ -2502,6 +3543,7 @@ export class LunarGameEngine {
     this.keys.clear();
     this.touchInput = {};
     this.pendingStart = null;
+    this.pendingStartAfterMap = null;
     this.orbitDragging = false;
     this.orbitPointerId = -1;
     if (!this.initialized) {
@@ -2550,8 +3592,13 @@ export class LunarGameEngine {
     this.camera.updateProjectionMatrix();
   }
 
-  public startRace(skipCountdown = false): void {
+  public startRace(skipCountdown = false, keepExplore = false): void {
     const t0 = this.benchMode ? performance.now() : 0;
+    if (!keepExplore) {
+      this.exploreMode = false;
+      this.playerPhysics.offRoadRoam = false;
+      this.world?.setExploreMode?.(false);
+    }
     this.audio.unlock();
     const tAudio = this.benchMode ? performance.now() : 0;
     this.keys.clear();
@@ -2564,6 +3611,11 @@ export class LunarGameEngine {
       return;
     }
     this.cancelIdlePreload();
+    if (this.mapSwapping) {
+      // Wait for the queued map swap to finish so we start on the newly selected circuit
+      this.pendingStartAfterMap = skipCountdown;
+      return;
+    }
     this.resetGridPositions();
 
     // Snap chase camera cleanly behind player car facing down Scrap Colony Start toward Earthrise!
@@ -2609,6 +3661,7 @@ export class LunarGameEngine {
         startRaceMs: Number((performance.now() - t0).toFixed(1)),
       };
     }
+    this.resetFrameClock();
     this.emitHud();
   }
 
@@ -2722,6 +3775,14 @@ export class LunarGameEngine {
       this.triggerReset();
       return;
     }
+    if (e.code === 'KeyF') {
+      this.cycleFrameBoost();
+      return;
+    }
+    if (e.code === 'KeyE' && this.phase === 'title') {
+      this.startExplore();
+      return;
+    }
     if ((e.code === 'Enter' || e.code === 'Space') && this.phase === 'title') {
       this.startRace(false);
       return;
@@ -2748,15 +3809,31 @@ export class LunarGameEngine {
     this.touchInput = {};
   }
 
+  private handleVisibilityChange(): void {
+    this.keys.clear();
+    this.lastSteerDir = 0;
+    this.touchInput = {};
+    this.resetFrameClock();
+  }
+
   private handleResize(): void {
-    if (!this.handle || !this.camera) return;
-    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
-    this.csm?.updateFrustums();
-    this.handle.renderer.setSize(w, h);
-    this.postPipeline?.setSize(w, h);
+    if (!this.handle || !this.camera || this.resizeRaf) return;
+    this.resizeRaf = requestAnimationFrame(() => {
+      this.resizeRaf = 0;
+      if (this.destroyed || !this.handle || !this.camera) return;
+      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+      if (w === this.lastResizeW && h === this.lastResizeH) return;
+      this.lastResizeW = w;
+      this.lastResizeH = h;
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      if (this.csm && this.graphicsSettings.shadows && this.graphicsSettings.shadowQuality !== 'off') {
+        this.csm.updateFrustums();
+      }
+      this.handle.renderer.setSize(w, h);
+      this.postPipeline?.setSize(w, h);
+    });
   }
 
   private handlePointerDown(e: PointerEvent): void {
@@ -2857,7 +3934,16 @@ export class LunarGameEngine {
     let padReset = false;
     try {
       const pads = navigator.getGamepads ? navigator.getGamepads() : null;
-      const pad = pads ? pads.find((p) => p && p.connected) : null;
+      let pad: Gamepad | null = null;
+      if (pads) {
+        for (let i = 0; i < pads.length; i++) {
+          const p = pads[i];
+          if (p && p.connected) {
+            pad = p;
+            break;
+          }
+        }
+      }
       if (pad) {
         const rawX = pad.axes[0] ?? 0;
         const deadzone = 0.12;
@@ -2910,14 +3996,14 @@ export class LunarGameEngine {
           ? padSteer
           : touchSteer;
 
-    return {
-      throttle: Math.max(kbThrottle, padThrottle, this.touchInput.throttle ?? 0),
-      brake: Math.max(kbBrake, padBrake, this.touchInput.brake ?? 0),
-      steer,
-      drift: kbDrift || padDrift || Boolean(this.touchInput.drift),
-      boost: kbBoost || padBoost || Boolean(this.touchInput.boost),
-      resetPressed: padReset || Boolean(this.touchInput.resetPressed),
-    };
+    const out = this.cachedFrameInput;
+    out.throttle = Math.max(kbThrottle, padThrottle, this.touchInput.throttle ?? 0);
+    out.brake = Math.max(kbBrake, padBrake, this.touchInput.brake ?? 0);
+    out.steer = steer;
+    out.drift = kbDrift || padDrift || Boolean(this.touchInput.drift);
+    out.boost = kbBoost || padBoost || Boolean(this.touchInput.boost);
+    out.resetPressed = padReset || Boolean(this.touchInput.resetPressed);
+    return out;
   }
 
   private handleContextLost(e: Event): void {
@@ -2939,12 +4025,13 @@ export class LunarGameEngine {
     if (this.handle?.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
       this.buildLunarEnvironment(this.handle.renderer);
     }
-    this.applyGraphicsSettings();
+    this.applyGraphicsSettingsNow();
     this.handleResize();
     this.callbacks.onContextLoss?.(false);
-    this.lastTimeMs = performance.now();
+    this.resetFrameClock();
     this.loop();
   }
+
 
   private loop = (): void => {
     if (this.destroyed || this.contextLost) return;
@@ -2963,15 +4050,59 @@ export class LunarGameEngine {
     // Clamp max frame step to 2x fixed ticks (33.4ms) so slow frames never spiral into 3x physics work
     const frameDt = Math.min(rawDt, 0.034);
 
-    // Track rolling FPS for auto quality tiers (ZERO mid-race setPixelRatio/render-target reallocations!)
-    this.frameSamples.push(1 / Math.max(0.005, rawDt));
-    if (this.frameSamples.length > 36) this.frameSamples.shift();
-    if (this.frameSamples.length >= 12) {
-      let sum = 0;
-      for (const s of this.frameSamples) sum += s;
-      this.currentFps = sum / this.frameSamples.length;
+    // Exclude extreme tab-switch pauses (>450ms) from rolling FPS samples, while catching real GPU stalls!
+    if (rawDt < 0.45) {
+      const ms = rawDt * 1000;
+      this.emaFrameMs = this.emaFrameMs * 0.86 + ms * 0.14;
+      this.frameSampleBuf[this.frameSampleHead] = 1 / Math.max(0.005, rawDt);
+      this.frameSampleHead = (this.frameSampleHead + 1) % this.frameSampleBuf.length;
+      if (this.frameSampleCount < this.frameSampleBuf.length) this.frameSampleCount++;
 
-      if (this.frameSamples.length >= 24 && this.qualityMode === 'auto' && !this.handle.isSoftwareGl) {
+      // Dynamic Resolution Scaling (DRS) FPS Booster: active in AUTO or Frame Boost BALANCED/TURBO
+      // Responds quickly to heavy GPU stalls even in menus so the game never stays stuck/frozen!
+      const fb = this.graphicsSettings.frameBoost ?? 'off';
+      const severeStall = ms > 48 && (fb === 'balanced' || fb === 'turbo' || this.qualityMode === 'auto');
+      const drsEnabled =
+        (this.qualityMode === 'auto' || fb === 'balanced' || fb === 'turbo') &&
+        this.phase !== 'paused';
+      const cooldownMs = severeStall ? 450 : fb === 'turbo' ? 700 : 1100;
+      if (
+        drsEnabled &&
+        !this.handle.isSoftwareGl &&
+        (this.activeQuality !== 'smooth' || fb !== 'off') &&
+        now - this.lastDrsSwitchMs > cooldownMs
+      ) {
+        const budgetHighMs = fb === 'turbo' ? 15.0 : fb === 'balanced' ? 17.0 : this.isAndroid ? 21.0 : 20.5;
+        const budgetLowMs = fb === 'turbo' ? 10.0 : fb === 'balanced' ? 12.0 : this.isAndroid ? 13.5 : 12.5;
+        const drsFloor = fb === 'turbo' ? 0.52 : fb === 'balanced' ? 0.56 : 0.62;
+        if (this.emaFrameMs > budgetHighMs && this.drsScale > drsFloor) {
+          const dropStep = this.emaFrameMs > 42 ? 0.12 : this.emaFrameMs > 28 ? 0.08 : 0.05;
+          this.drsScale = Math.max(drsFloor, Math.round((this.drsScale - dropStep) * 100) / 100);
+          this.lastDrsSwitchMs = now;
+          const effRatio = this.computeEffectivePixelRatio();
+          if (Math.abs(effRatio - this.lastAppliedPixelRatio) > 0.002) {
+            this.lastAppliedPixelRatio = effRatio;
+            this.handle.renderer.setPixelRatio(effRatio);
+            this.postPipeline?.setPixelRatio(effRatio);
+          }
+        } else if (this.emaFrameMs < budgetLowMs && this.drsScale < 1.0) {
+          this.drsScale = Math.min(1.0, Math.round((this.drsScale + 0.05) * 100) / 100);
+          this.lastDrsSwitchMs = now;
+          const effRatio = this.computeEffectivePixelRatio();
+          if (Math.abs(effRatio - this.lastAppliedPixelRatio) > 0.002) {
+            this.lastAppliedPixelRatio = effRatio;
+            this.handle.renderer.setPixelRatio(effRatio);
+            this.postPipeline?.setPixelRatio(effRatio);
+          }
+        }
+      }
+    }
+    if (this.frameSampleCount >= 12) {
+      let sum = 0;
+      for (let i = 0; i < this.frameSampleCount; i++) sum += this.frameSampleBuf[i];
+      this.currentFps = sum / this.frameSampleCount;
+
+      if (this.frameSampleCount >= 24 && this.qualityMode === 'auto' && !this.handle.isSoftwareGl) {
         const nextTier = computeAdaptiveQualityTier(
           this.adaptiveQualityState,
           this.currentFps,
@@ -2995,23 +4126,32 @@ export class LunarGameEngine {
       }
     }
 
-    // Smooth shadow refresh cadence on integrated GPUs (every 3rd frame) prevents frame-stuck stalls
+    // Smooth shadow refresh cadence on integrated GPUs & Frame Boost modes (paused freezes shadow map)
+    const fbShadow = this.graphicsSettings.frameBoost ?? 'off';
     if (
-      this.handle.isIntegratedGpu &&
+      this.phase !== 'paused' &&
+      (this.handle.isIntegratedGpu || fbShadow === 'balanced' || fbShadow === 'turbo') &&
       this.handle.renderer instanceof THREE.WebGLRenderer &&
       this.handle.renderer.shadowMap.enabled
     ) {
-      this.shadowTick = (this.shadowTick + 1) % 3;
-      this.handle.renderer.shadowMap.needsUpdate = this.shadowTick === 0;
+      const mod = fbShadow === 'turbo' ? 6 : fbShadow === 'balanced' ? 3 : 4;
+      if (this.igpuShadowTick < 0) {
+        this.igpuShadowTick = 0;
+        this.handle.renderer.shadowMap.needsUpdate = true;
+      } else {
+        this.igpuShadowTick = (this.igpuShadowTick + 1) % mod;
+        this.handle.renderer.shadowMap.needsUpdate = this.igpuShadowTick === 0;
+      }
     }
 
     this.simTime += frameDt;
     if (this.toastTimer > 0) this.toastTimer = Math.max(0, this.toastTimer - frameDt);
     if (this.launchToastTimer > 0) this.launchToastTimer = Math.max(0, this.launchToastTimer - frameDt);
     if (this.impactFlash > 0) this.impactFlash = Math.max(0, this.impactFlash - frameDt * 2.8);
+    if (this.energyPulse > 0) this.energyPulse = Math.max(0, this.energyPulse - frameDt * 2.4);
 
-    // Poll keyboard/gamepad/touch ONCE per frame instead of 3-5x inside substeps & audio
-    this.cachedFrameInput = this.readInput();
+    // Poll keyboard/gamepad/touch ONCE per frame (mutates cachedFrameInput in-place, zero GC)
+    this.readInput();
 
     if (this.benchPose) {
       this.applyBenchPose();
@@ -3020,11 +4160,18 @@ export class LunarGameEngine {
     } else if (this.phase === 'countdown' || this.phase === 'playing') {
       this.accumulator += frameDt;
       const fixed = PHYSICS_CONSTANTS.fixedDt;
-      while (this.accumulator >= fixed) {
+      // Strict max-2 substeps prevents physics spiral-of-death freezes on slow frames!
+      let substeps = 0;
+      while (this.accumulator >= fixed && substeps < 2) {
         this.stepSimulation(fixed);
         this.accumulator -= fixed;
+        substeps++;
       }
+      if (this.accumulator >= fixed) this.accumulator = 0;
     }
+
+    // Cache opponent states ONCE per rendered frame for culling, audio, heat, dust, rig-sync & HUD
+    this.refreshBotSnapshots();
 
     // Update camera FIRST so frustum culling for rivals, world & particles uses exact current-frame pose
     if (!this.benchPose) {
@@ -3039,13 +4186,15 @@ export class LunarGameEngine {
       this.camera.matrixWorldInverse
     );
     this.frameFrustum.setFromProjectionMatrix(this.frameProjMat);
+    this.particles.setCameraFrustum(this.frameFrustum);
     const worldExt = this.world as WorldHandles & WorldExtHandles;
+    worldExt.setCameraFrustum?.(this.frameFrustum);
     const camX = this.camera.position.x;
     const camY = this.camera.position.y;
     const camZ = this.camera.position.z;
     let culledRivals = 0;
     for (let i = 0; i < this.opponents.length; i++) {
-      const st = this.opponents[i].getState();
+      const st = this.cachedBotStates[i];
       const dx = st.position.x - camX;
       const dy = st.position.y - camY;
       const dz = st.position.z - camZ;
@@ -3071,42 +4220,72 @@ export class LunarGameEngine {
       }
       if (!visible) culledRivals++;
       this.rivalInView[i] = visible;
-      const rig = this.opponentCars.get(this.opponents[i].id);
+      const rig = this.opponentRigList[i];
       if (rig) rig.root.visible = visible;
     }
     this.culledRivals = culledRivals;
 
     // Visual world updates + camera-distance LOD crossfade + camera frustum culling
+    const fbLodMult =
+      fbShadow === 'max' ? 0.48 : fbShadow === 'turbo' ? 0.64 : fbShadow === 'balanced' ? 0.84 : 1.0;
     (this.world.update as WorldUpdateWithCamera)(
       this.simTime,
       this.camera.position,
-      getDrawDistanceScale(this.graphicsSettings.drawDistance),
+      getDrawDistanceScale(this.graphicsSettings.drawDistance) * fbLodMult,
       this.camera
     );
     if (
       this.phase !== 'paused' &&
+      fbShadow !== 'max' &&
       this.graphicsSettings.particles &&
       this.graphicsSettings.particleQuality !== 'off'
     ) {
       const pSt = this.playerPhysics.state;
       this.particles.setPlayerSightline(pSt.pos.x, pSt.pos.y, pSt.pos.z, this.camera.position);
+      this.particles.updateVfxOverlays(
+        frameDt,
+        pSt.pos.x,
+        pSt.pos.y,
+        pSt.pos.z,
+        pSt.yaw,
+        pSt.speedMs,
+        pSt.boosting,
+        pSt.drifting,
+        pSt.driftCharge,
+        this.camera,
+        this.phase === 'playing',
+        this.graphicsSettings.speedLines && !this.reducedMotion
+      );
       (this.particles.update as ParticleUpdateWithCamera)(frameDt, this.camera);
     }
     this.updateCarRigsAndDust(frameDt);
 
     // Keep directional sun / CSM shadow frustums synced when shadows are active
     const ps = this.playerPhysics.state;
-    this.sunLight.position.set(
-      ps.pos.x + this.sunOffset.x,
-      ps.pos.y + this.sunOffset.y,
-      ps.pos.z + this.sunOffset.z
-    );
-    this.sunLight.target.position.set(ps.pos.x, ps.pos.y, ps.pos.z);
+    if (!this.csm) {
+      this.sunLight.position.set(
+        ps.pos.x + this.sunOffset.x,
+        ps.pos.y + this.sunOffset.y,
+        ps.pos.z + this.sunOffset.z
+      );
+      this.sunLight.target.position.set(ps.pos.x, ps.pos.y, ps.pos.z);
+    }
+    const csmRefreshNow =
+      !this.handle.isIntegratedGpu &&
+      fbShadow !== 'turbo' &&
+      fbShadow !== 'max' &&
+      (fbShadow === 'off' &&
+      this.emaFrameMs < 15.5 &&
+      (this.graphicsSettings.shadowQuality === 'ultra' ||
+        this.graphicsSettings.shadowQuality === 'high')
+        ? true
+        : (this.csmShadowTick = (this.csmShadowTick + 1) % (fbShadow === 'balanced' ? 3 : 2)) === 0);
     if (
       this.phase !== 'paused' &&
       this.csm &&
       this.graphicsSettings.shadows &&
-      this.graphicsSettings.shadowQuality !== 'off'
+      this.graphicsSettings.shadowQuality !== 'off' &&
+      csmRefreshNow
     ) {
       this.csm.update();
     }
@@ -3115,8 +4294,8 @@ export class LunarGameEngine {
     const input = this.cachedFrameInput;
     let closestDist = 999;
     let revengeNearby = false;
-    for (const op of this.opponents) {
-      const st = op.getState();
+    for (let i = 0; i < this.opponents.length; i++) {
+      const st = this.cachedBotStates[i];
       const d = Math.hypot(st.position.x - ps.pos.x, st.position.z - ps.pos.z);
       if (d < closestDist) closestDist = d;
       if (st.revengeActive && d < 28) revengeNearby = true;
@@ -3191,7 +4370,7 @@ export class LunarGameEngine {
           this.topHeatScore[1] = 1e9;
           this.topHeatScore[2] = 1e9;
           for (let i = 0; i < this.opponents.length; i++) {
-            const st = this.opponents[i].getState();
+            const st = this.cachedBotStates[i];
             const d = Math.hypot(
               st.position.x - this.camera.position.x,
               st.position.z - this.camera.position.z
@@ -3218,7 +4397,7 @@ export class LunarGameEngine {
           for (let k = 0; k < 3 && heatCount < 4; k++) {
             const oi = this.topHeatIdx[k];
             if (oi < 0) continue;
-            const st = this.opponents[oi].getState();
+            const st = this.cachedBotStates[oi];
             const rBackX = Math.sin(st.yaw);
             const rBackZ = Math.cos(st.yaw);
             const rInt = st.boosting ? 0.92 : Math.min(0.62, st.speedMs / 50 + 0.14);
@@ -3253,6 +4432,8 @@ export class LunarGameEngine {
         }
       }
 
+      const fbPost = g.frameBoost ?? 'off';
+      const trimHeavy = fbPost === 'balanced' || fbPost === 'turbo';
       const aoScaleByTier =
         this.activeQuality === 'extreme'
           ? 1.25
@@ -3263,37 +4444,72 @@ export class LunarGameEngine {
               : this.activeQuality === 'medium'
                 ? 0.6
                 : 0.45;
-      const aoStrength = this.handle.isSoftwareGl || this.handle.isIntegratedGpu || !g.ambientOcclusion ? 0 : aoScaleByTier;
+      const aoStrength =
+        this.handle.isSoftwareGl || this.handle.isIntegratedGpu || trimHeavy || !g.ambientOcclusion
+          ? 0
+          : aoScaleByTier;
       const heatStrength =
-        !g.heatHaze || this.handle.isIntegratedGpu
+        !g.heatHaze || this.handle.isIntegratedGpu || trimHeavy
           ? 0
           : isRaceLive
-            ? Math.min(1.0, 0.18 + input.throttle * 0.34 + (ps.speedMs / 65) * 0.26 + this.boostVisual * 0.42)
+            ? Math.min(0.55, 0.10 + input.throttle * 0.18 + (ps.speedMs / 65) * 0.14 + this.boostVisual * 0.22)
             : isShowroom
-              ? 0.18
+              ? 0.10
               : 0.0;
 
       this.postUpdatePayload.time = this.simTime;
-      this.postUpdatePayload.blurStrength = g.motionBlur && !this.handle.isIntegratedGpu ? this.blurStrength : 0;
+      this.postUpdatePayload.blurStrength =
+        g.motionBlur && !this.handle.isIntegratedGpu && fbPost !== 'turbo' ? this.blurStrength : 0;
       this.postUpdatePayload.boostFactor = this.boostVisual;
       this.postUpdatePayload.impactFlash = g.cameraShake ? this.impactFlash : 0;
       this.postUpdatePayload.aoStrength = aoStrength;
       this.postUpdatePayload.heatStrength = heatStrength;
       this.postUpdatePayload.heatSources = this.heatSources;
-      this.postUpdatePayload.heatSourceCount = g.heatHaze && !this.handle.isIntegratedGpu ? heatCount : 0;
+      this.postUpdatePayload.heatSourceCount =
+        g.heatHaze && !this.handle.isIntegratedGpu && !trimHeavy ? heatCount : 0;
       this.postUpdatePayload.horizonY = horizonY;
-      this.postUpdatePayload.bloomEnabled = g.bloom && g.bloomIntensity > 0.01 && !this.handle.isIntegratedGpu;
-      this.postUpdatePayload.bloomStrength = g.bloom && !this.handle.isIntegratedGpu ? 0.25 * g.bloomIntensity : 0;
-      this.postUpdatePayload.anamorphicEnabled = g.anamorphicFlare && !this.handle.isIntegratedGpu;
-      this.postUpdatePayload.chromaticAberrationEnabled = g.chromaticAberration;
-      this.postUpdatePayload.filmGrainEnabled = g.filmGrain;
+      this.postUpdatePayload.bloomEnabled =
+        g.bloom && g.bloomIntensity > 0.01 && !this.handle.isIntegratedGpu && fbPost !== 'turbo';
+      const dynamicBloomSurge = 1 + this.boostKick * 0.24 + this.energyPulse * 0.26 + this.impactFlash * 0.15;
+      this.postUpdatePayload.bloomStrength =
+        g.bloom && !this.handle.isIntegratedGpu && fbPost !== 'turbo'
+          ? 0.15 * g.bloomIntensity * dynamicBloomSurge
+          : 0;
+      this.postUpdatePayload.anamorphicEnabled =
+        g.anamorphicFlare && !this.handle.isIntegratedGpu && fbPost !== 'turbo';
+      this.postUpdatePayload.chromaticAberrationEnabled =
+        g.chromaticAberration && fbPost !== 'turbo';
+      this.postUpdatePayload.filmGrainEnabled = g.filmGrain && fbPost !== 'turbo';
       this.postUpdatePayload.vignetteEnabled = g.vignette;
       this.postUpdatePayload.colorGradingEnabled = g.colorGrading;
       this.postUpdatePayload.contrast = g.contrast;
-      this.postUpdatePayload.gradeProfile = this.circuit.config.environment === 'mdx' ? 'mdx' : 'wasteland';
+      this.postUpdatePayload.energyPulse = g.cameraShake ? this.energyPulse : 0;
+      this.postUpdatePayload.gradeProfile =
+        this.circuit.config.environment === 'frontier'
+          ? 'frontier'
+          : this.circuit.config.environment === 'mdx'
+            ? 'mdx'
+            : 'wasteland';
+      const allowTaa =
+        !this.handle.isSoftwareGl &&
+        !this.handle.isIntegratedGpu &&
+        !this.isAndroid &&
+        fbPost === 'off' &&
+        this.emaFrameMs < 15.0 &&
+        (this.activeQuality === 'medium' ||
+          this.activeQuality === 'high' ||
+          this.activeQuality === 'ultra' ||
+          this.activeQuality === 'extreme');
+      const taaCamCut =
+        this.lastTaaPhase !== this.phase ||
+        this.camera.position.distanceToSquared(this.prevTaaCamPos) > 36;
+      this.lastTaaPhase = this.phase;
+      this.prevTaaCamPos.copy(this.camera.position);
+      this.postUpdatePayload.taaEnabled = allowTaa;
+      this.postUpdatePayload.taaReset = taaCamCut;
 
       pipeline.update(this.postUpdatePayload);
-      pipeline.composer.render();
+      pipeline.renderFrame(this.camera);
     } else {
       this.handle.renderer.render(this.scene, this.camera);
     }
@@ -3304,18 +4520,21 @@ export class LunarGameEngine {
       this.benchWorkMs = performance.now() - loopWorkT0;
     }
 
-    // Throttled HUD updates (~12 Hz) and read-only perf diagnostics (~2 Hz)
-    this.hudEmitTimer += frameDt;
+    // Throttled HUD updates (~12 Hz) ONLY during active race phases, and read-only perf diagnostics (~2 Hz)
     this.perfEmitTimer += frameDt;
-    if (this.hudEmitTimer >= 0.08) {
-      this.hudEmitTimer = 0;
-      this.emitHud();
+    if (this.phase === 'playing' || this.phase === 'countdown') {
+      this.hudEmitTimer += frameDt;
+      if (this.hudEmitTimer >= 0.08) {
+        this.hudEmitTimer = 0;
+        this.emitHud();
+      }
     }
     if (this.perfEmitTimer >= 0.5) {
       this.perfEmitTimer = 0;
       this.updatePerfSnapshot();
     }
 
+    // Stay strictly vsync-locked via afterDraw (requestAnimationFrame on hardware/iGPU) — never drop to setTimeout jitter!
     this.rafId = this.handle.afterDraw(this.loop);
   };
 
@@ -3370,6 +4589,7 @@ export class LunarGameEngine {
       if (this.countdownTimer <= 0) {
         this.audio.playCountdownBeep(true);
         this.setPhase('playing');
+        this.resetFrameClock();
         // Launch timing reward!
         if (input.throttle > 0.6) {
           this.playerPhysics.grantLaunchSurge(15.5);
@@ -3379,8 +4599,19 @@ export class LunarGameEngine {
             this.playerPhysics.state.pos.x,
             this.playerPhysics.state.pos.y,
             this.playerPhysics.state.pos.z,
-            18
+            24,
+            1.15
           );
+          this.particles.emitSonicBurst(
+            this.playerPhysics.state.pos.x + Math.sin(this.playerPhysics.state.yaw) * 2.4,
+            this.playerPhysics.state.pos.y + 0.65,
+            this.playerPhysics.state.pos.z + Math.cos(this.playerPhysics.state.yaw) * 2.4,
+            -Math.sin(this.playerPhysics.state.yaw),
+            0.05,
+            -Math.cos(this.playerPhysics.state.yaw),
+            { colorHexA: 0xf2c200, colorHexB: 0xffffff, maxScale: 10.5, life: 0.44, strength: 1.2 }
+          );
+          this.energyPulse = 1.0;
           this.cameraTrauma = 0.35;
         }
         this.emitHud();
@@ -3414,23 +4645,103 @@ export class LunarGameEngine {
     // Player physics step
     this.playerPhysics.step(dt, input, true, isDrafting);
     const ps = this.playerPhysics.state;
+    if (this.exploreMode) {
+      ps.wrongWay = false;
+      this.playerPhysics.addBoost(dt * 10);
+    }
+
+    // Live exhaust backfire pop on high-speed gear upshift & plasma spark spray under boost!
+    const vfxActive =
+      this.graphicsSettings.particles && this.graphicsSettings.particleQuality !== 'off';
+    if (vfxActive && ps.gearNum > this.lastGearNum && ps.speedMs > 12 && !ps.airborne) {
+      const bx = Math.sin(ps.yaw);
+      const bz = Math.cos(ps.yaw);
+      this.particles.emitGlowBurst(
+        ps.pos.x + bx * 2.25,
+        ps.pos.y + 0.56,
+        ps.pos.z + bz * 2.25,
+        7,
+        bx * 0.9,
+        bz * 0.9,
+        9,
+        0,
+        ps.groundY
+      );
+      this.energyPulse = Math.max(this.energyPulse, 0.24);
+    }
+    this.lastGearNum = ps.gearNum;
+    if (vfxActive && ps.boosting && Math.random() < 0.65) {
+      const bx = Math.sin(ps.yaw);
+      const bz = Math.cos(ps.yaw);
+      this.particles.emitGlowBurst(
+        ps.pos.x + bx * 2.45 + (Math.random() - 0.5) * 1.1,
+        ps.pos.y + 0.5 + (Math.random() - 0.5) * 0.2,
+        ps.pos.z + bz * 2.45 + (Math.random() - 0.5) * 1.1,
+        2,
+        bx * 1.25,
+        bz * 1.25,
+        8,
+        1,
+        ps.groundY
+      );
+    }
 
     if (ps.driftReleasedBoost) {
       const isSuper = ps.driftReleasedTier === 2;
+      const bx = Math.sin(ps.yaw);
+      const bz = Math.cos(ps.yaw);
       this.audio.playCheckpointBeep(isSuper);
       this.particles.emitSparks(
-        ps.pos.x + Math.sin(ps.yaw) * 2.1,
+        ps.pos.x + bx * 2.1,
         ps.pos.y + 0.35,
-        ps.pos.z + Math.cos(ps.yaw) * 2.1,
-        isSuper ? 18 : 10
+        ps.pos.z + bz * 2.1,
+        isSuper ? 26 : 14,
+        bx,
+        bz,
+        ps.groundY
+      );
+      this.particles.emitGlowBurst(
+        ps.pos.x + bx * 2.35,
+        ps.pos.y + 0.55,
+        ps.pos.z + bz * 2.35,
+        isSuper ? 26 : 14,
+        bx,
+        bz,
+        isSuper ? 18 : 12,
+        isSuper ? 1 : 0,
+        ps.groundY
+      );
+      this.particles.emitSonicBurst(
+        ps.pos.x + bx * 2.45,
+        ps.pos.y + 0.65,
+        ps.pos.z + bz * 2.45,
+        -bx,
+        0.04,
+        -bz,
+        {
+          colorHexA: isSuper ? 0x26d4ff : 0xffa626,
+          colorHexB: 0xffffff,
+          maxScale: isSuper ? 11.0 : 7.0,
+          life: isSuper ? 0.46 : 0.34,
+          strength: isSuper ? 1.3 : 0.9,
+        }
       );
       this.showToast(isSuper ? 'SUPER SLINGSHOT +16 NITRO' : 'DRIFT SLINGSHOT +NITRO');
-      this.boostKick = Math.max(this.boostKick, isSuper ? 1.15 : 0.65);
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + (isSuper ? 0.28 : 0.16));
+      this.boostKick = Math.max(this.boostKick, isSuper ? 1.25 : 0.72);
+      this.energyPulse = Math.max(this.energyPulse, isSuper ? 0.95 : 0.55);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + (isSuper ? 0.3 : 0.16));
     }
     if (ps.cleanLandingBonus) {
       this.showToast('CLEAN LANDING +22 NITRO');
       this.audio.playCheckpointBeep(true);
+      this.energyPulse = Math.max(this.energyPulse, 0.72);
+      this.particles.emitSonicBurst(ps.pos.x, ps.pos.y + 0.45, ps.pos.z, 0, 1, 0, {
+        colorHexA: 0xf2c200,
+        colorHexB: 0xffffff,
+        maxScale: 12.5,
+        life: 0.48,
+        strength: 1.1,
+      });
     }
 
     if (ps.landedImpact > 0) {
@@ -3504,46 +4815,58 @@ export class LunarGameEngine {
         bz.cooldown = 7.5;
         this.playerPhysics.triggerSpeedBurst(1.15, 32);
         this.audio.playCheckpointBeep(true);
-        this.particles.emitSparks(bz.x, bz.y + 1.0, bz.z, 18);
-        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.28);
+        this.particles.emitSparks(bz.x, bz.y + 1.0, bz.z, 26, 0, 0, bz.y);
+        this.particles.emitGlowBurst(bz.x, bz.y + 1.1, bz.z, 28, 0, 0, 22, 1, bz.y);
+        this.particles.emitSonicBurst(bz.x, bz.y + 1.0, bz.z, 0, 1, 0, {
+          colorHexA: 0xf2c200,
+          colorHexB: 0x62e5ff,
+          maxScale: 11.5,
+          life: 0.45,
+          strength: 1.25,
+        });
+        this.energyPulse = Math.max(this.energyPulse, 0.88);
+        this.boostKick = Math.max(this.boostKick, 0.95);
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.32);
         this.showToast('FUEL CANISTER +32 NITRO');
       }
     }
 
-    // 2. Step all OpponentControllers (NFR-05: bots today, Colyseus tomorrow!)
+    // 2. Step all OpponentControllers with zero-GC reused snapshot array
     const pProg = this.racersProgress[0];
-    const rivalSnaps = [
-      {
-        id: 'player',
-        position: { ...ps.pos },
-        speed: ps.speedMs,
-        progress: pProg ? pProg.progress : 0,
-        isPlayer: true,
-      },
-      ...this.opponents.map((op) => {
-        const st = op.getState();
-        return {
-          id: op.id,
-          position: st.position,
-          speed: st.speedMs,
-          progress: st.progress,
-          isPlayer: false,
-        };
-      }),
-    ];
+    this.refreshBotSnapshots();
+    const pSnap = this.rivalSnapsCache[0];
+    pSnap.id = 'player';
+    pSnap.position.x = ps.pos.x;
+    pSnap.position.y = ps.pos.y;
+    pSnap.position.z = ps.pos.z;
+    pSnap.speed = ps.speedMs;
+    pSnap.progress = pProg ? pProg.progress : 0;
+    pSnap.isPlayer = true;
+    for (let i = 0; i < this.opponents.length; i++) {
+      const st = this.cachedBotStates[i];
+      const entry = this.rivalSnapsCache[i + 1];
+      entry.id = this.opponents[i].id;
+      entry.position.x = st.position.x;
+      entry.position.y = st.position.y;
+      entry.position.z = st.position.z;
+      entry.speed = st.speedMs;
+      entry.progress = st.progress;
+      entry.isPlayer = false;
+    }
 
-    for (const op of this.opponents) {
-      op.update(dt, {
+    for (let i = 0; i < this.opponents.length; i++) {
+      this.opponents[i].update(dt, {
         raceTime: this.raceTime,
         racingActive: true,
         playerProgress: pProg ? pProg.progress : 0,
         playerPosition: ps.pos,
         playerId: 'player',
-        rivals: rivalSnaps,
+        rivals: this.rivalSnapsCache,
       });
     }
 
     // 3. Vehicle-to-vehicle contact & ramming impulses (deterministic resolveCollisions handles 100% of contacts)
+    this.refreshBotSnapshots();
     this.resolveCollisions(dt);
 
     // 4. Update sequential checkpoint progression & standings
@@ -3559,9 +4882,15 @@ export class LunarGameEngine {
       this.playerPhysics.addBoost(pRes.completedLap ? 24 : 10);
       this.audio.playCheckpointBeep(pRes.completedLap);
       if (pRes.completedLap && !pRes.finishedRace) {
-        this.showToast(pProg.lap === PHYSICS_CONSTANTS.totalLaps ? 'FINAL LAP' : `LAP ${pProg.lap}/3`);
+        const isFinal = pProg.lap === PHYSICS_CONSTANTS.totalLaps;
+        this.showToast(isFinal ? 'FINAL LAP' : `LAP ${pProg.lap}/3`);
+        if (this.graphicsSettings.particles && this.graphicsSettings.particleQuality !== 'off') {
+          this.particles.emitLapCelebration(ps.pos.x, ps.pos.y, ps.pos.z, ps.yaw, isFinal);
+          this.energyPulse = Math.max(this.energyPulse, isFinal ? 1.0 : 0.78);
+          this.boostKick = Math.max(this.boostKick, 0.75);
+        }
       }
-      if (pRes.finishedRace) {
+      if (pRes.finishedRace && !this.exploreMode) {
         const snapshot = buildResultsSnapshot(
           this.racersProgress,
           'player',
@@ -3578,9 +4907,10 @@ export class LunarGameEngine {
       }
     }
 
-    this.opponents.forEach((op, idx) => {
-      const rp = this.racersProgress[idx + 1];
-      const st = op.getState();
+    for (let i = 0; i < this.opponents.length; i++) {
+      const op = this.opponents[i];
+      const rp = this.racersProgress[i + 1];
+      const st = this.cachedBotStates[i];
       updateRacerProgress(rp, {
         id: op.id,
         s: st.s,
@@ -3594,7 +4924,62 @@ export class LunarGameEngine {
         op.checkpoint = rp.checkpointsPassed;
         op.progress = rp.progress;
       }
-    });
+    }
+
+    // 5. Broadcast local car state (+ host-simulated bots) at 20 Hz when in a multiplayer race
+    if (this.mpActive && this.mpSession && this.mpEmitStateCb) {
+      this.mpSendTimer += dt;
+      if (this.mpSendTimer >= 0.05) {
+        this.mpSendTimer = 0;
+        const localCar: CarNetState = {
+          id: this.mpSession.localId,
+          x: ps.pos.x,
+          y: ps.pos.y,
+          z: ps.pos.z,
+          yaw: ps.yaw,
+          pitch: ps.pitch,
+          roll: ps.roll,
+          speedKmh: ps.speedKmh,
+          s: ps.s,
+          lap: pProg ? pProg.lap : 1,
+          checkpoint: pProg ? pProg.checkpointsPassed : 0,
+          progress: pProg ? pProg.progress : 0,
+          boosting: ps.boosting,
+          drifting: ps.drifting,
+          damageStage: ps.damageStage,
+          t: this.raceTime,
+        };
+        let hostBots: CarNetState[] | undefined;
+        if (this.mpSession.role === 'host') {
+          hostBots = [];
+          for (let i = 0; i < this.opponents.length; i++) {
+            const op = this.opponents[i];
+            if (!(op instanceof BotController)) continue;
+            const st = this.cachedBotStates[i];
+            const rp = this.racersProgress[i + 1];
+            hostBots.push({
+              id: op.id,
+              x: st.position.x,
+              y: st.position.y,
+              z: st.position.z,
+              yaw: st.yaw,
+              pitch: st.pitch,
+              roll: st.roll,
+              speedKmh: st.speed,
+              s: st.s,
+              lap: rp ? rp.lap : 1,
+              checkpoint: rp ? rp.checkpointsPassed : 0,
+              progress: rp ? rp.progress : 0,
+              boosting: st.boosting,
+              drifting: st.drifting,
+              damageStage: st.damageStage,
+              t: this.raceTime,
+            });
+          }
+        }
+        this.mpEmitStateCb(localCar, hostBots);
+      }
+    }
   }
 
   private resolveCollisions(dt: number): void {
@@ -3602,8 +4987,9 @@ export class LunarGameEngine {
     const minSep = PHYSICS_CONSTANTS.carRadius * 2.05;
 
     // Player vs each opponent
-    for (const op of this.opponents) {
-      const ost = op.getState();
+    for (let i = 0; i < this.opponents.length; i++) {
+      const op = this.opponents[i];
+      const ost = this.cachedBotStates[i];
       const dx = ps.pos.x - ost.position.x;
       const dz = ps.pos.z - ost.position.z;
       const dy = Math.abs(ps.pos.y - ost.position.y);
@@ -3633,10 +5019,15 @@ export class LunarGameEngine {
         }
         const pSurf = this.circuit.querySurface(ps.pos.x, ps.pos.z, ps.sampleHint);
         const roadDist = Math.abs(pSurf.lateralOffset);
-        const pFloor =
+        let pFloor =
           roadDist <= pSurf.halfWidth + 4.0
             ? pSurf.groundY
-            : Math.max(pSurf.groundY * Math.max(0, 1 - (roadDist - (pSurf.halfWidth + 4.0)) / 10), this.circuit.terrainHeightAt(ps.pos.x, ps.pos.z) + 0.08);
+            : Math.max(pSurf.groundY * Math.max(0, 1 - (roadDist - (pSurf.halfWidth + 4.0)) / 10), this.circuit.terrainHeightAt(ps.pos.x, ps.pos.z));
+        if (this.world.sampleGround) {
+          if (this.world.sampleGround(ps.pos.x, ps.pos.y + 1.0, ps.pos.z, this.tmpGroundHit, pSurf.sampleIndex)) {
+            pFloor = this.tmpGroundHit.y - (this.tmpGroundHit.looseSand ? 0.045 : 0.008);
+          }
+        }
         ps.pos.y = Math.max(ps.pos.y, pFloor);
 
         const impactStrength = Math.max(4.5, Math.min(18, Math.abs(ps.speedMs - ost.speedMs) * 0.6 + 6.5));
@@ -3654,23 +5045,13 @@ export class LunarGameEngine {
         const mx = (ps.pos.x + ost.position.x) * 0.5;
         const my = ps.pos.y + 0.9;
         const mz = (ps.pos.z + ost.position.z) * 0.5;
-        this.particles.emitSparks(mx, my, mz, isShunt ? 42 : 26, nx, nz, ps.groundY);
-        (this.particles as WakeAdvectCapable).emitDebris?.(
-          mx,
-          my - 0.15,
-          mz,
-          nx * (isShunt ? 5.2 : 3.2),
-          isShunt ? 5.2 : 3.4,
-          nz * (isShunt ? 5.2 : 3.2),
-          this.handle.isSoftwareGl ? (isShunt ? 6 : 3) : (isShunt ? 14 : 7)
-        );
-        // Kick up an impact shock-dust puff at contact point
-        this.particles.emitDust(mx, my - 0.35, mz, nx * 3.5, 2.2, nz * 3.5, isShunt ? 1.35 : 0.95, false, 'ejecta');
+        this.particles.emitShuntExplosion(mx, my, mz, nx, nz, ps.groundY, isShunt);
         this.audio.playImpactCrunch(isShunt ? 1.35 : impactStrength / 10);
         this.addDirectionalTrauma(isShunt ? 0.82 : 0.56, nx, 0.25, nz);
         this.impactFlash = Math.min(1, isShunt ? 0.95 : impactStrength / 11);
         if (isShunt) {
           this.shunts += 1;
+          this.energyPulse = Math.max(this.energyPulse, 1.0);
           this.playerPhysics.addBoost(28);
           this.showToast('SHUNT! +28 NITRO');
         }
@@ -3678,12 +5059,13 @@ export class LunarGameEngine {
     }
 
     // Opponent vs Opponent soft spacing with 50/50 positional separation + wall clamping so bots never glue/overlap
+    this.refreshBotSnapshots();
     for (let i = 0; i < this.opponents.length; i++) {
       for (let j = i + 1; j < this.opponents.length; j++) {
         const a = this.opponents[i];
         const b = this.opponents[j];
-        const sa = a.getState();
-        const sb = b.getState();
+        const sa = this.cachedBotStates[i];
+        const sb = this.cachedBotStates[j];
         const dx = sa.position.x - sb.position.x;
         const dz = sa.position.z - sb.position.z;
         const dist = Math.hypot(dx, dz);
@@ -3702,6 +5084,8 @@ export class LunarGameEngine {
           const impact = sa.boosting || sb.boosting ? 5.8 : 3.6;
           a.applyImpact({ x: nx * impact, y: 0, z: nz * impact }, sa.boosting || sb.boosting ? 5.5 : 2.2, b.id);
           b.applyImpact({ x: -nx * impact, y: 0, z: -nz * impact }, sa.boosting || sb.boosting ? 5.5 : 2.2, a.id);
+          this.cachedBotStates[i] = a.getState();
+          this.cachedBotStates[j] = b.getState();
           this.particles.emitSparks(
             (sa.position.x + sb.position.x) * 0.5,
             sa.position.y + 0.85,
@@ -3716,16 +5100,18 @@ export class LunarGameEngine {
     }
 
     // Bots vs solid world colliders (zero clipping into boulders, gantry legs, domes, spires, etc.)
-    const botHit = { hit: false, nx: 0, nz: 0, push: 0, kind: '' };
+    const botHit = this.botHitScratch;
+    botHit.hit = false;
     for (let i = 0; i < this.opponents.length; i++) {
       const op = this.opponents[i];
       if (!(op instanceof BotController)) continue;
-      const st = op.getState();
+      const st = this.cachedBotStates[i];
       if (this.world.resolveSolidCollision(st.position.x, st.position.y, st.position.z, PHYSICS_CONSTANTS.carRadius, botHit)) {
         op.nudgePosition(botHit.nx * botHit.push, botHit.nz * botHit.push);
         op.applyImpact({ x: botHit.nx * 5.2, y: 0, z: botHit.nz * 5.2 }, 1.2);
       }
     }
+    this.refreshBotSnapshots();
   }
 
   private syncCarVisuals(
@@ -3733,15 +5119,18 @@ export class LunarGameEngine {
     pos: { x: number; y: number; z: number },
     yaw: number,
     pitch: number,
-    roll: number
+    roll: number,
+    slopePitch = pitch,
+    slopeRoll = roll
   ): void {
     if (!rig) return;
+    // Align root (wheels, axles, calipers, shadow) directly to the 4-wheel terrain slope plane!
     rig.root.position.set(pos.x, pos.y, pos.z);
     rig.root.rotation.order = 'YXZ';
-    rig.root.rotation.y = yaw;
+    rig.root.rotation.set(slopePitch, yaw, slopeRoll);
+    // Apply only relative dynamic suspension squat/dive/body-roll on top of the slope-aligned frame
     rig.chassis.rotation.order = 'YXZ';
-    rig.chassis.rotation.x = pitch;
-    rig.chassis.rotation.z = roll;
+    rig.chassis.rotation.set(pitch - slopePitch, 0, roll - slopeRoll);
   }
 
   private updateCarRigsAndDust(dt: number): void {
@@ -3754,26 +5143,35 @@ export class LunarGameEngine {
       (ps.drifting ? 0.48 : 0.0) +
       Math.min(0.45, ps.speedMs / 60);
 
-    this.syncCarVisuals(this.playerCar, ps.pos, ps.yaw, ps.pitch, ps.roll);
+    this.syncCarVisuals(
+      this.playerCar,
+      ps.pos,
+      ps.yaw,
+      ps.pitch,
+      ps.roll,
+      ps.slopePitch,
+      ps.slopeRoll
+    );
     const idlePulse =
       this.phase === 'title' || this.phase === 'select'
         ? 0.05 + Math.pow(Math.max(0, Math.sin(this.simTime * 0.65)), 8) * 0.14
         : 0.05;
-    this.playerCar.applyVisualState({
-      dt,
-      time: this.simTime,
-      speedMs: ps.speedMs,
-      throttle: this.phase === 'countdown' ? input.throttle : isPlaying ? input.throttle : idlePulse,
-      braking: isPlaying && input.brake > 0.2,
-      steerAngle: ps.steerAngle,
-      wheelSpin: ps.wheelSpin,
-      boosting: ps.boosting,
-      airborne: ps.airborne,
-      damageStage: ps.damageStage,
-      suspensionCompression: ps.suspensionCompression,
-      groundYOffset: ps.groundY - ps.pos.y,
-      dustIntensity: dustLoad,
-    });
+    const pvp = this.playerVisualPayload;
+    pvp.dt = dt;
+    pvp.time = this.simTime;
+    pvp.speedMs = ps.speedMs;
+    pvp.throttle = this.phase === 'countdown' ? input.throttle : isPlaying ? input.throttle : idlePulse;
+    pvp.braking = isPlaying && input.brake > 0.2;
+    pvp.steerAngle = ps.steerAngle;
+    pvp.wheelSpin = ps.wheelSpin;
+    pvp.boosting = ps.boosting;
+    pvp.airborne = ps.airborne;
+    pvp.damageStage = ps.damageStage;
+    pvp.suspensionCompression = ps.suspensionCompression;
+    pvp.groundYOffset = ps.groundY - ps.pos.y;
+    pvp.dustIntensity = dustLoad;
+    pvp.wheelOffsets = ps.wheelOffsets;
+    this.playerCar.applyVisualState(pvp);
 
     // Subtle sunlit drifting lunar dust rolling across the Scrap Colony grid during Title / Select
     if (
@@ -3800,17 +5198,17 @@ export class LunarGameEngine {
       }
     }
 
-    // 4-wheel persistent lunar chevron tire tracks
+    // 4-wheel persistent lunar chevron tire tracks seated right on the ground surface
     if (this.graphicsSettings.tireTracks && isPlaying && !ps.airborne && ps.speedMs > 4.2) {
       this.tireTracks.stamp(
         ps.pos.x,
-        ps.pos.y,
+        ps.groundY,
         ps.pos.z,
         ps.yaw,
-        ps.pitch,
-        ps.bankRoll,
+        ps.slopePitch,
+        ps.slopeRoll,
         ps.drifting,
-        ps.offTrack
+        ps.offTrack || ps.sandFactor > 0.35
       );
     }
 
@@ -3835,7 +5233,7 @@ export class LunarGameEngine {
       }
       for (let i = 0; i < this.opponents.length; i++) {
         if (!this.rivalInView[i]) continue;
-        const st = this.opponents[i].getState();
+        const st = this.cachedBotStates[i];
         if (st.speedMs <= 12) continue;
         const dSq =
           (st.position.x - ps.pos.x) * (st.position.x - ps.pos.x) +
@@ -3907,14 +5305,8 @@ export class LunarGameEngine {
       if (!ps.airborne && ps.speedMs > 2.8) {
         const spdRatio = Math.min(1, ps.speedMs / 36);
         const isSliding = ps.drifting || Math.abs(ps.driftSlipAngle) > 0.14;
-        const wheelDefs: Array<{ side: number; zOff: number; isRear: boolean }> = [
-          { side: -1.44, zOff: -1.85, isRear: false }, // front left
-          { side: 1.44, zOff: -1.85, isRear: false },  // front right
-          { side: -1.68, zOff: 1.56, isRear: true },   // rear left
-          { side: 1.68, zOff: 1.56, isRear: true },    // rear right
-        ];
-
-        for (const w of wheelDefs) {
+        for (let wi = 0; wi < PLAYER_WHEEL_DEFS.length; wi++) {
+          const w = PLAYER_WHEEL_DEFS[wi];
           // Always emit rear wheels; front wheels spray at speed, off-track, or drifting!
           if (!w.isRear && spdRatio < 0.25 && !ps.offTrack && !isSliding) continue;
           if (!w.isRear && this.activeQuality === 'low' && Math.random() > 0.55) continue;
@@ -3923,35 +5315,74 @@ export class LunarGameEngine {
           const wy = ps.pos.y + (w.isRear ? 0.42 : 0.28);
           const wz = ps.pos.z + rightZ * w.side + backZ * w.zOff;
           const sideOut = w.side > 0 ? 1 : -1;
+          // Zero-raycast water lookup straight from physics 4-wheel probe cache!
+          const isWater = ps.wheelSurfaces[w.wIdx] === 'water';
 
           if (w.isRear && isSliding) {
-            // Dramatic high-arcing DRIFT ROOSTER-TAIL plume blasting backward & outward!
-            const slipPush = -ps.driftSlipAngle * 14.5;
-            const tailSpd = 7.2 + spdRatio * 10.5 + (ps.boosting ? 5.2 : 0);
-            this.particles.emitDust(
-              wx,
-              wy + 0.14,
-              wz,
-              backX * tailSpd + rightX * (sideOut * 5.2 + slipPush) + (Math.random() - 0.5) * 2.4,
-              4.0 + Math.random() * 4.4 + ps.driftCharge * 3.1,
-              backZ * tailSpd + rightZ * (sideOut * 5.2 + slipPush) + (Math.random() - 0.5) * 2.4,
-              1.5 + Math.random() * 0.55,
-              false,
-              'rooster'
-            );
+            if (isWater) {
+              this.particles.emitWaterSplash(
+                wx,
+                ps.groundY,
+                wz,
+                backX * 5.2 + rightX * (sideOut * 5.0),
+                backZ * 5.2 + rightZ * (sideOut * 5.0),
+                ps.speedMs
+              );
+            } else {
+              // Dramatic high-arcing DRIFT ROOSTER-TAIL plume blasting backward & outward!
+              const slipPush = -ps.driftSlipAngle * 14.5;
+              const tailSpd = 7.2 + spdRatio * 10.5 + (ps.boosting ? 5.2 : 0);
+              this.particles.emitDust(
+                wx,
+                wy + 0.14,
+                wz,
+                backX * tailSpd + rightX * (sideOut * 5.2 + slipPush) + (Math.random() - 0.5) * 2.4,
+                4.0 + Math.random() * 4.4 + ps.driftCharge * 3.1,
+                backZ * tailSpd + rightZ * (sideOut * 5.2 + slipPush) + (Math.random() - 0.5) * 2.4,
+                1.5 + Math.random() * 0.55,
+                false,
+                'rooster'
+              );
+              // Live diegetic tire friction sparks ramping amber -> electric cyan at Super Slingshot ready!
+              if (ps.driftCharge > 0.18) {
+                const isSuperReady = ps.driftCharge >= 0.72;
+                this.particles.emitGlowBurst(
+                  wx,
+                  wy - 0.12,
+                  wz,
+                  isSuperReady ? 3 : 2,
+                  backX * 0.6 + rightX * (sideOut * 0.25),
+                  backZ * 0.6 + rightZ * (sideOut * 0.25),
+                  isSuperReady ? 9 : 6,
+                  isSuperReady ? 1 : 0,
+                  ps.groundY
+                );
+              }
+            }
           } else {
-            const spraySpd = (w.isRear ? 4.8 : 2.3) + spdRatio * (w.isRear ? 6.5 : 2.9);
-            this.particles.emitDust(
-              wx,
-              wy,
-              wz,
-              backX * spraySpd + rightX * (sideOut * (w.isRear ? 2.75 : 1.35)) + (Math.random() - 0.5) * 1.6,
-              (w.isRear ? 2.0 : 1.15) + Math.random() * (w.isRear ? 2.9 : 1.35) + (ps.offTrack ? 1.6 : 0),
-              backZ * spraySpd + rightZ * (sideOut * (w.isRear ? 2.75 : 1.35)) + (Math.random() - 0.5) * 1.6,
-              ps.offTrack ? 1.58 : w.isRear ? 1.28 : 0.85,
-              false,
-              ps.offTrack && w.isRear ? 'rooster' : 'wheel'
-            );
+            if (isWater) {
+              this.particles.emitWaterSplash(
+                wx,
+                ps.groundY,
+                wz,
+                backX * (3.5 + spdRatio * 4.5) + rightX * (sideOut * 3.4),
+                backZ * (3.5 + spdRatio * 4.5) + rightZ * (sideOut * 3.4),
+                ps.speedMs
+              );
+            } else {
+              const spraySpd = (w.isRear ? 4.8 : 2.3) + spdRatio * (w.isRear ? 6.5 : 2.9);
+              this.particles.emitDust(
+                wx,
+                wy,
+                wz,
+                backX * spraySpd + rightX * (sideOut * (w.isRear ? 2.75 : 1.35)) + (Math.random() - 0.5) * 1.6,
+                (w.isRear ? 2.0 : 1.15) + Math.random() * (w.isRear ? 2.9 : 1.35) + (ps.offTrack ? 1.6 : 0),
+                backZ * spraySpd + rightZ * (sideOut * (w.isRear ? 2.75 : 1.35)) + (Math.random() - 0.5) * 1.6,
+                ps.offTrack ? 1.58 : w.isRear ? 1.28 : 0.85,
+                false,
+                ps.offTrack && w.isRear ? 'rooster' : 'wheel'
+              );
+            }
           }
         }
       }
@@ -3996,8 +5427,7 @@ export class LunarGameEngine {
       // Opponent per-wheel rear dust plumes, exhaust smoke, damage smoke trails & scraping sparks!
       for (let i = 0; i < this.opponents.length; i++) {
         if (!this.rivalInView[i]) continue;
-        const op = this.opponents[i];
-        const st = op.getState();
+        const st = this.cachedBotStates[i];
         const oRx = Math.cos(st.yaw);
         const oRz = -Math.sin(st.yaw);
         const oBx = Math.sin(st.yaw);
@@ -4066,14 +5496,20 @@ export class LunarGameEngine {
       : 0;
     (this.playerCar as LodCapableRig).applyLod?.(pCamDist);
 
+    const bvp = this.botVisualPayload;
     for (let i = 0; i < this.opponents.length; i++) {
       if (!this.rivalInView[i]) continue;
-      const op = this.opponents[i];
-      const rig = this.opponentCars.get(op.id);
+      const rig = this.opponentRigList[i];
       if (!rig) continue;
-      const st = op.getState();
+      const st = this.cachedBotStates[i];
       const q = this.circuit.querySurface(st.position.x, st.position.z);
-      this.syncCarVisuals(rig, st.position, st.yaw, st.pitch, st.roll);
+      // Zero extra raycast: reuse grounded bot position directly (BotController already ran groundSampler!)
+      const botGroundRaw = st.airborne ? q.groundY : st.position.y + 0.01;
+      const botSlopePitch = st.airborne
+        ? st.pitch
+        : Math.atan2(q.tangent.y, Math.max(0.2, Math.hypot(q.tangent.x, q.tangent.z)));
+      const botSlopeRoll = st.airborne ? 0 : q.bankAngle;
+      this.syncCarVisuals(rig, st.position, st.yaw, st.pitch, st.roll, botSlopePitch, botSlopeRoll);
       const rCamDist = this.camera
         ? Math.hypot(
             st.position.x - this.camera.position.x,
@@ -4082,21 +5518,20 @@ export class LunarGameEngine {
           )
         : 0;
       (rig as LodCapableRig).applyLod?.(rCamDist);
-      rig.applyVisualState({
-        dt,
-        time: this.simTime,
-        speedMs: st.speedMs,
-        throttle: st.braking ? 0.0 : isPlaying ? 0.92 : 0.08,
-        braking: st.braking,
-        steerAngle: st.steerAngle,
-        wheelSpin: st.wheelSpin,
-        boosting: st.boosting,
-        airborne: st.airborne,
-        damageStage: st.damageStage,
-        suspensionCompression: st.braking ? 0.16 : 0,
-        groundYOffset: q.groundY - st.position.y,
-        dustIntensity: st.speedMs > 12 ? 0.72 : 0.25,
-      });
+      bvp.dt = dt;
+      bvp.time = this.simTime;
+      bvp.speedMs = st.speedMs;
+      bvp.throttle = st.braking ? 0.0 : isPlaying ? 0.92 : 0.08;
+      bvp.braking = st.braking;
+      bvp.steerAngle = st.steerAngle;
+      bvp.wheelSpin = st.wheelSpin;
+      bvp.boosting = st.boosting;
+      bvp.airborne = st.airborne;
+      bvp.damageStage = st.damageStage;
+      bvp.suspensionCompression = st.braking ? 0.14 : 0;
+      bvp.groundYOffset = botGroundRaw - st.position.y;
+      bvp.dustIntensity = st.speedMs > 12 ? 0.72 : 0.25;
+      rig.applyVisualState(bvp);
     }
   }
 
@@ -4211,9 +5646,34 @@ export class LunarGameEngine {
     this.camBlendLookHeight += (preset.lookHeight - this.camBlendLookHeight) * blendK;
     this.camBlendHood += (preset.hood - this.camBlendHood) * blendK;
 
-    // Detect rising edge of boost ignition for punchy pullback & FOV kick
+    // Detect rising edge of boost ignition for punchy pullback, FOV kick & sonic-boom shock ring!
     if (ps.boosting && !this.prevBoosting) {
       this.boostKick = 1.0;
+      this.energyPulse = Math.max(this.energyPulse, 0.72);
+      if (this.graphicsSettings.particles && this.graphicsSettings.particleQuality !== 'off') {
+        const bx = Math.sin(ps.yaw);
+        const bz = Math.cos(ps.yaw);
+        this.particles.emitSonicBurst(
+          ps.pos.x + bx * 2.55,
+          ps.pos.y + 0.62,
+          ps.pos.z + bz * 2.55,
+          -bx,
+          0.03,
+          -bz,
+          { colorHexA: 0x2bd6ff, colorHexB: 0xffffff, maxScale: 9.2, life: 0.38, strength: 1.15 }
+        );
+        this.particles.emitGlowBurst(
+          ps.pos.x + bx * 2.5,
+          ps.pos.y + 0.55,
+          ps.pos.z + bz * 2.5,
+          16,
+          bx * 1.1,
+          bz * 1.1,
+          14,
+          1,
+          ps.groundY
+        );
+      }
     }
     this.prevBoosting = ps.boosting;
     this.boostKick *= Math.exp(-3.4 * dt);
@@ -4290,7 +5750,12 @@ export class LunarGameEngine {
     this.camSmoothY += (this.camDesiredPos.y - this.camSmoothY) * kY;
     this.camera.position.x += (this.camDesiredPos.x - this.camera.position.x) * kXZ;
     this.camera.position.z += (this.camDesiredPos.z - this.camera.position.z) * kXZ;
-    const actualCamGround = this.circuit.terrainHeightAt(this.camera.position.x, this.camera.position.z);
+    const dxCam = this.camera.position.x - this.camDesiredPos.x;
+    const dzCam = this.camera.position.z - this.camDesiredPos.z;
+    const actualCamGround =
+      dxCam * dxCam + dzCam * dzCam < 0.01
+        ? camGround
+        : this.circuit.terrainHeightAt(this.camera.position.x, this.camera.position.z);
     this.camera.position.y = Math.max(Math.max(camGround, actualCamGround) + 1.35, this.camSmoothY);
     this.camCurrentLook.lerp(this.camLookAt, 1 - Math.exp(-lookK * dt));
 
@@ -4363,8 +5828,8 @@ export class LunarGameEngine {
         color: '#F2C200',
         isPlayer: true,
       },
-      ...this.opponents.map((op) => {
-        const st = op.getState();
+      ...this.opponents.map((op, i) => {
+        const st = this.cachedBotStates[i] ?? op.getState();
         return {
           id: op.id,
           name: op.name,
@@ -4385,8 +5850,9 @@ export class LunarGameEngine {
       const isNarrow = vw < 640;
       const maxMarkers = isNarrow ? 2 : 5;
       const candidates: HudSnapshot['rivalMarkers'] = [];
-      for (const op of this.opponents) {
-        const st = op.getState();
+      for (let i = 0; i < this.opponents.length; i++) {
+        const op = this.opponents[i];
+        const st = this.cachedBotStates[i] ?? op.getState();
         const dist = Math.hypot(st.position.x - ps.pos.x, st.position.z - ps.pos.z);
         if (dist < 4.5 || dist > 95) continue;
         this.tmpVec.set(st.position.x, st.position.y + 3.5, st.position.z);
@@ -4422,13 +5888,27 @@ export class LunarGameEngine {
     }
 
     void paint;
+    const effRatio = this.handle ? this.computeEffectivePixelRatio() : 1;
+    const dprBase = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const effectiveResPct = Math.round((effRatio / dprBase) * 100);
+    let nearestLandmark = '';
+    let nearestLandmarkDist = Infinity;
+    for (let i = 0; i < this.cachedPois.length; i++) {
+      const poi = this.cachedPois[i];
+      const d = Math.hypot(ps.pos.x - poi.x, ps.pos.z - poi.z);
+      if (d < nearestLandmarkDist) {
+        nearestLandmarkDist = d;
+        nearestLandmark = poi.label;
+      }
+    }
+    const headingDeg = (((-ps.yaw * 180) / Math.PI) % 360 + 360) % 360;
     this.callbacks.onHudUpdate({
       phase: this.phase,
       mapId: this.mapId,
       mapName: this.circuit.config.name,
       countdownValue: Math.max(0, Math.ceil(this.countdownTimer)),
       position: this.racersProgress.length > 0 ? getRacerPosition(this.racersProgress, 'player') : 1,
-      totalRacers: 6,
+      totalRacers: this.mpActive ? Math.max(2, this.racersProgress.length) : 6,
       lap: pProg ? Math.min(PHYSICS_CONSTANTS.totalLaps, pProg.lap) : 1,
       totalLaps: PHYSICS_CONSTANTS.totalLaps,
       raceTime: this.raceTime,
@@ -4444,10 +5924,10 @@ export class LunarGameEngine {
       shunts: this.shunts,
       airborne: ps.airborne,
       airTime: ps.airTime,
-      wrongWay: ps.wrongWay,
-      offTrack: ps.offTrack,
+      wrongWay: this.exploreMode ? false : ps.wrongWay,
+      offTrack: this.exploreMode ? false : ps.offTrack,
       damageStage: ps.damageStage,
-      finalLap: pProg ? pProg.lap === PHYSICS_CONSTANTS.totalLaps : false,
+      finalLap: !this.exploreMode && (pProg ? pProg.lap === PHYSICS_CONSTANTS.totalLaps : false),
       sectionLabel: this.circuit.getSectionLabel(surface.section),
       toastText: this.toastTimer > 0 ? this.toastText : '',
       rendererBackend: this.handle?.backend ?? 'webgl2',
@@ -4457,6 +5937,17 @@ export class LunarGameEngine {
       speedLinesEnabled: this.graphicsSettings.speedLines,
       cameraMode: this.cameraMode,
       fps: Math.round(this.currentFps),
+      frameTimeMs: Math.round(this.emaFrameMs * 10) / 10,
+      frameBoost: this.graphicsSettings.frameBoost ?? 'off',
+      drsScale: this.drsScale,
+      effectiveResPct,
+      exploreMode: this.exploreMode,
+      playerX: Math.round(ps.pos.x),
+      playerZ: Math.round(ps.pos.z),
+      headingDeg: Math.round(headingDeg),
+      altitudeM: Math.round(ps.pos.y),
+      nearestLandmark,
+      nearestLandmarkDist: Number.isFinite(nearestLandmarkDist) ? Math.round(nearestLandmarkDist) : 0,
       muted: this.audio.isMuted(),
       launchQuality: this.launchToastTimer > 0 ? this.launchQuality : '',
       impactFlash: this.impactFlash,
@@ -4484,6 +5975,21 @@ export class LunarGameEngine {
     snap.batchedCount = worldStats?.batchedCount ?? 0;
     snap.engineProfile = this.playerCarIsGlb ? 'rotary' : 'v8';
     snap.vehicleId = this.vehicleId;
+    snap.drsScale = this.drsScale;
+    snap.frameBoost = this.graphicsSettings.frameBoost ?? 'off';
+    const effRatio = this.handle ? this.computeEffectivePixelRatio() : 1;
+    const dprBase = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    snap.effectiveResPct = Math.round((effRatio / dprBase) * 100);
+    snap.exploreMode = this.exploreMode;
+    const drsStr = this.drsScale.toFixed(2);
+    if (this.lastDrsDataset !== drsStr) {
+      this.lastDrsDataset = drsStr;
+      document.body.dataset.drs = drsStr;
+    }
+    if (this.lastFrameBoostDataset !== snap.frameBoost) {
+      this.lastFrameBoostDataset = snap.frameBoost;
+      document.body.dataset.frameBoost = snap.frameBoost;
+    }
     (window as unknown as { __LUNAR_PERF__?: LunarPerfSnapshot }).__LUNAR_PERF__ = snap;
   }
 
@@ -4497,11 +6003,23 @@ export class LunarGameEngine {
     this.pendingStart = null;
     this.vehicleAbortController?.abort();
     this.vehicleAbortController = null;
+    this.pendingStartAfterMap = null;
+    this.mapSwapping = false;
+    this.pendingGraphicsApply = false;
+    if (this.graphicsApplyRaf) {
+      cancelAnimationFrame(this.graphicsApplyRaf);
+      this.graphicsApplyRaf = 0;
+    }
+    if (this.resizeRaf) {
+      cancelAnimationFrame(this.resizeRaf);
+      this.resizeRaf = 0;
+    }
     cancelAnimationFrame(this.rafId);
     window.clearTimeout(this.rafId);
     window.removeEventListener('keydown', this.onKeyDownBound);
     window.removeEventListener('keyup', this.onKeyUpBound);
     window.removeEventListener('blur', this.onBlurBound);
+    document.removeEventListener('visibilitychange', this.onVisibilityChangeBound);
     window.removeEventListener('resize', this.onResizeBound);
     if (this.motionMediaQuery && this.onMotionPrefChangeBound) {
       this.motionMediaQuery.removeEventListener('change', this.onMotionPrefChangeBound);
@@ -4577,6 +6095,7 @@ export class LunarGameEngine {
     this.tireTracks?.dispose();
     disposeCachedMdxTextures();
     this.textures?.dispose();
+    this.proceduralCarCache.clear();
     this.assetPipeline?.dispose();
     this.assetPipeline = null;
     disposeGlbCarCache();
@@ -4586,6 +6105,8 @@ export class LunarGameEngine {
       delete (window as unknown as Record<string, unknown>).__LUNAR_PERF__;
       delete (window as unknown as Record<string, unknown>).__LUNAR_BENCH__;
     }
+    this.pendingBotSwaps.length = 0;
+    this.handle?.detachContextListeners?.();
     if (this.handle?.renderer) {
       this.handle.renderer.dispose();
       const el = this.handle.renderer.domElement;
