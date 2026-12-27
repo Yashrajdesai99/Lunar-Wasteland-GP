@@ -110,16 +110,18 @@ export async function createAdaptiveRenderer(
       if (gl && typeof gl.fenceSync === 'function') {
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
+        let tries = 0;
         const poll = () => {
           const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.ALREADY_SIGNALED;
-          if (status === gl.UNSIGNALED) {
-            window.setTimeout(poll, 2);
+          if (status === gl.UNSIGNALED && tries++ < 60) {
+            // Back off to rAF / 8ms instead of hammering main thread every 2ms
+            window.setTimeout(poll, tries < 4 ? 8 : 16);
           } else {
             if (sync) gl.deleteSync(sync);
-            window.setTimeout(cb, 4);
+            requestAnimationFrame(cb);
           }
         };
-        return window.setTimeout(poll, 2);
+        return window.setTimeout(poll, 8);
       }
     } catch {
       // Fallback pause if fenceSync unavailable
