@@ -893,7 +893,8 @@ export function buildLunarWorld(
     })
   );
   const skyDome = new THREE.Mesh(skyDomeGeo, skyDomeMat);
-  skyDome.renderOrder = -20;
+  // Draw after opaque terrain/mountains/earth so hardware Early-Z skips occluded sky shader pixels
+  skyDome.renderOrder = 2;
   skyDome.frustumCulled = false;
   worldRoot.add(skyDome);
 
@@ -1025,7 +1026,7 @@ export function buildLunarWorld(
   heroStarInst.instanceMatrix.needsUpdate = true;
   if (heroStarInst.instanceColor) heroStarInst.instanceColor.needsUpdate = true;
   heroStarInst.frustumCulled = false;
-  heroStarInst.renderOrder = -14;
+  heroStarInst.renderOrder = 3;
   heroStarInst.visible = !isMars;
   worldRoot.add(heroStarInst);
 
