@@ -1,0 +1,15 @@
+node_modules
+dist
+build
+coverage
+.git
+.vercel
+.env
+.env.*
+!.env.example
+.aistudio
+.antigravity
+.system_generated
+.vscode
+3d models
+*.log
