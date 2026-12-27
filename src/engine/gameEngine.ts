@@ -790,7 +790,7 @@ export class LunarGameEngine {
     window.addEventListener('resize', this.onResizeBound);
 
     this.applyQualityTier(this.activeQuality);
-    this.prewarmSceneShaders();
+    this.scheduleAsyncShaderPrewarm();
     this.installBenchHook();
     this.initialized = true;
     this.emitBoot('GRID READY', 100, true);
@@ -1531,7 +1531,7 @@ export class LunarGameEngine {
       this.snapTitleCamera();
     }
     this.applyGraphicsSettings();
-    this.prewarmSceneShaders();
+    this.scheduleAsyncShaderPrewarm();
     this.triggerSwapPulse(this.circuit.config.accentHex);
     this.showToast(`TRACK: ${this.circuit.config.name}`);
     this.world.update(
@@ -1742,30 +1742,21 @@ export class LunarGameEngine {
     this.applyGraphicsSettings();
   }
 
-  private prewarmSceneShaders(): void {
-    if (!(this.handle?.renderer instanceof THREE.WebGLRenderer) || !this.scene || !this.camera) return;
-    const savedVis: THREE.Object3D[] = [];
-    this.scene.traverse((obj) => {
-      if (
-        !obj.visible &&
-        (obj instanceof THREE.Group ||
-          obj instanceof THREE.Mesh ||
-          obj instanceof THREE.Points ||
-          obj instanceof THREE.LineSegments)
-      ) {
-        savedVis.push(obj);
-        obj.visible = true;
-      }
+  private scheduleAsyncShaderPrewarm(): void {
+    if (this.destroyed || this.handle?.isSoftwareGl || this.handle?.backend !== 'webgl2') return;
+    const r = this.handle.renderer as THREE.WebGLRenderer & {
+      compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<unknown>;
+    };
+    if (typeof r.compileAsync !== 'function' || !this.scene || !this.camera) return;
+    const scene = this.scene;
+    const camera = this.camera;
+    // Defer one tick and compile off the critical path via KHR_parallel_shader_compile
+    void Promise.resolve().then(() => {
+      if (this.destroyed || this.contextLost || this.scene !== scene) return;
+      void r.compileAsync?.(scene, camera).catch(() => {
+        // Ignore driver compile rejections; shaders will compile on demand
+      });
     });
-    try {
-      this.handle.renderer.compile(this.scene, this.camera);
-    } catch {
-      // Safe fallback if driver rejects eager compile
-    } finally {
-      for (let i = 0; i < savedVis.length; i++) {
-        savedVis[i].visible = false;
-      }
-    }
   }
 
   private computeEffectivePixelRatio(): number {
