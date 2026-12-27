@@ -284,8 +284,6 @@ export class LunarGameEngine {
   private adaptiveQualityState: AdaptiveQualityState = { tier: 'high', lastSwitchMs: 0 };
   private frameSamples: number[] = [];
   private currentFps = 60;
-  private drsScale = 1.0;
-  private lastDrsUpdateMs = 0;
   private shadowTick = 0;
   private hudEmitTimer = 0;
   private dustEmitTimer = 0;
@@ -770,14 +768,7 @@ export class LunarGameEngine {
     window.addEventListener('resize', this.onResizeBound);
 
     this.applyQualityTier(this.activeQuality);
-    // Pre-compile all visible scene shaders before hiding the loading screen (eliminates first-frame launch hitch!)
-    if (this.handle.renderer instanceof THREE.WebGLRenderer) {
-      try {
-        this.handle.renderer.compile(this.scene, this.camera);
-      } catch {
-        // Safe fallback if driver rejects eager compile
-      }
-    }
+    this.prewarmSceneShaders();
     this.initialized = true;
     this.emitBoot('GRID READY', 100, true);
 
@@ -1393,13 +1384,7 @@ export class LunarGameEngine {
     if (this.phase === 'title') {
       this.snapTitleCamera();
     }
-    if (this.handle.renderer instanceof THREE.WebGLRenderer) {
-      try {
-        this.handle.renderer.compile(this.scene, this.camera);
-      } catch {
-        // Ignore eager compile failures
-      }
-    }
+    this.prewarmSceneShaders();
     this.triggerSwapPulse(this.circuit.config.accentHex);
     this.showToast(`TRACK: ${this.circuit.config.name}`);
     this.world.update(
@@ -1577,7 +1562,6 @@ export class LunarGameEngine {
   public setGraphicsSettings(graphics: GraphicsSettings, mode: GraphicsPresetMode = 'custom'): void {
     this.qualityMode = mode;
     this.graphicsSettings = { ...graphics };
-    this.drsScale = 1.0;
     if (mode !== 'auto' && mode !== 'custom') {
       this.activeQuality = mode;
     }
@@ -1599,6 +1583,32 @@ export class LunarGameEngine {
     this.applyGraphicsSettings();
   }
 
+  private prewarmSceneShaders(): void {
+    if (!(this.handle?.renderer instanceof THREE.WebGLRenderer) || !this.scene || !this.camera) return;
+    const savedVis: THREE.Object3D[] = [];
+    this.scene.traverse((obj) => {
+      if (
+        !obj.visible &&
+        (obj instanceof THREE.Group ||
+          obj instanceof THREE.Mesh ||
+          obj instanceof THREE.Points ||
+          obj instanceof THREE.LineSegments)
+      ) {
+        savedVis.push(obj);
+        obj.visible = true;
+      }
+    });
+    try {
+      this.handle.renderer.compile(this.scene, this.camera);
+    } catch {
+      // Safe fallback if driver rejects eager compile
+    } finally {
+      for (let i = 0; i < savedVis.length; i++) {
+        savedVis[i].visible = false;
+      }
+    }
+  }
+
   private computeEffectivePixelRatio(): number {
     const baseRatio = getCappedPixelRatio(
       this.activeQuality,
@@ -1608,10 +1618,11 @@ export class LunarGameEngine {
       this.graphicsSettings.resolutionScale
     );
     if (this.handle.isSoftwareGl) return baseRatio;
-    // Keep rendering razor-sharp on every preset (never crush to blurry 0.42 pixels!)
-    const floor = this.activeQuality === 'smooth' ? 0.7 : 0.85;
-    if (this.qualityMode !== 'auto') return Math.max(floor, baseRatio);
-    return Math.max(floor, Math.round(baseRatio * this.drsScale * 100) / 100);
+    // Crisp 1:1 native ceiling on integrated GPUs (no blurry 0.42 drop, no wasteful 1.35x oversampling stall!)
+    if (this.handle.isIntegratedGpu) {
+      return Math.max(this.activeQuality === 'smooth' ? 0.7 : 0.85, Math.min(1.0, baseRatio));
+    }
+    return baseRatio;
   }
 
   private applyGraphicsSettings(): void {
@@ -2125,32 +2136,13 @@ export class LunarGameEngine {
     // Clamp max frame step to 2x fixed ticks (33.4ms) so slow frames never spiral into 3x physics work
     const frameDt = Math.min(rawDt, 0.034);
 
-    // Track rolling FPS for auto quality tiers & 50+ FPS dynamic resolution scaling (zero stuck frames!)
+    // Track rolling FPS for auto quality tiers (ZERO mid-race setPixelRatio/render-target reallocations!)
     this.frameSamples.push(1 / Math.max(0.005, rawDt));
     if (this.frameSamples.length > 36) this.frameSamples.shift();
     if (this.frameSamples.length >= 12) {
       let sum = 0;
       for (const s of this.frameSamples) sum += s;
       this.currentFps = sum / this.frameSamples.length;
-
-      // Gentle Dynamic Resolution Scaling ONLY in AUTO mode (explicit HIGH/ULTRA/EXTREME stay razor sharp!)
-      if (this.qualityMode === 'auto' && !this.handle.isSoftwareGl && now - this.lastDrsUpdateMs >= 650) {
-        let nextDrs = this.drsScale;
-        if (this.currentFps < 48) {
-          nextDrs = Math.max(0.8, this.drsScale * 0.92);
-        } else if (this.currentFps > 57 && this.drsScale < 1.0 && now - this.lastDrsUpdateMs >= 1800) {
-          nextDrs = Math.min(1.0, this.drsScale + 0.04);
-        }
-        if (Math.abs(nextDrs - this.drsScale) > 0.015) {
-          this.drsScale = nextDrs;
-          this.lastDrsUpdateMs = now;
-          const effRatio = this.computeEffectivePixelRatio();
-          this.handle.renderer.setPixelRatio(effRatio);
-          this.postPipeline?.setPixelRatio(effRatio);
-        } else if (this.currentFps < 48) {
-          this.lastDrsUpdateMs = now;
-        }
-      }
 
       if (this.frameSamples.length >= 24 && this.qualityMode === 'auto' && !this.handle.isSoftwareGl) {
         const nextTier = computeAdaptiveQualityTier(
@@ -2171,15 +2163,14 @@ export class LunarGameEngine {
       }
     }
 
-    // Throttle shadow map updates on integrated GPUs (every 2nd-3rd frame) for zero stall spikes
+    // Smooth shadow refresh cadence on integrated GPUs (every 3rd frame) prevents frame-stuck stalls
     if (
       this.handle.isIntegratedGpu &&
       this.handle.renderer instanceof THREE.WebGLRenderer &&
       this.handle.renderer.shadowMap.enabled
     ) {
-      this.shadowTick = (this.shadowTick + 1) % 6;
-      const stride = this.currentFps < 50 ? 3 : 2;
-      this.handle.renderer.shadowMap.needsUpdate = this.shadowTick % stride === 0;
+      this.shadowTick = (this.shadowTick + 1) % 3;
+      this.handle.renderer.shadowMap.needsUpdate = this.shadowTick === 0;
     }
 
     this.simTime += frameDt;
@@ -2832,10 +2823,7 @@ export class LunarGameEngine {
         if (isShunt) {
           this.shunts += 1;
           this.playerPhysics.addBoost(28);
-          this.hitstopTimer = this.handle.isIntegratedGpu ? 0 : 0.014;
           this.showToast('SHUNT! +28 NITRO');
-        } else if (impactStrength > 9 && !this.handle.isIntegratedGpu) {
-          this.hitstopTimer = 0.008;
         }
       }
     }

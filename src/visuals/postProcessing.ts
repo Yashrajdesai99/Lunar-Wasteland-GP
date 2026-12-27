@@ -603,6 +603,7 @@ export function createCinematicPostPipeline(
 ): CinematicPostPipeline {
   const skipAo = isSoftwareGl || isIntegratedGpu;
   const initialPr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+  let currentRatio = initialPr;
   const initPW = Math.max(1, Math.floor(width * initialPr));
   const initPH = Math.max(1, Math.floor(height * initialPr));
 
@@ -1031,7 +1032,7 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
-      bloomPass.resolution.set(
+      bloomPass.setSize(
         Math.max(1, Math.floor(w * bloomScale)),
         Math.max(1, Math.floor(h * bloomScale))
       );
@@ -1039,13 +1040,15 @@ export function createCinematicPostPipeline(
       gradePass.uniforms.uResolution.value.set(w, h);
     },
     setPixelRatio(ratio: number) {
+      if (Math.abs(currentRatio - ratio) < 0.001) return;
+      currentRatio = ratio;
       composer.setPixelRatio(ratio);
       const pw = Math.max(1, composer.readBuffer.width);
       const ph = Math.max(1, composer.readBuffer.height);
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
-      bloomPass.resolution.set(
+      bloomPass.setSize(
         Math.max(1, Math.floor(pw * bloomScale)),
         Math.max(1, Math.floor(ph * bloomScale))
       );

@@ -96,7 +96,7 @@ export async function createAdaptiveRenderer(
   container.appendChild(webgl.domElement);
 
   const maxAnisotropy =
-    isSoftwareGl ? 1 : Math.min(8, webgl.capabilities.getMaxAnisotropy());
+    isSoftwareGl ? 1 : isIntegratedGpu ? 4 : Math.min(8, webgl.capabilities.getMaxAnisotropy());
 
   const afterDraw = (cb: () => void): number => {
     if (!isSoftwareGl) {
