@@ -250,6 +250,11 @@ export class LunarGameEngine {
   private camBlendHood = 0;
   private camSmoothY = 2.6;
   private camLookYaw = 0;
+  private benchPose: { sFrac: number; speedMs: number } | null = null;
+  private benchMode = false;
+  private benchDrawCalls = 0;
+  private benchTriangles = 0;
+  private benchWorkMs = 0;
   private reducedMotion = false;
   private motionMediaQuery: MediaQueryList | null = null;
   private onMotionPrefChangeBound: ((e: MediaQueryListEvent) => void) | null = null;
@@ -778,11 +783,108 @@ export class LunarGameEngine {
 
     this.applyQualityTier(this.activeQuality);
     this.prewarmSceneShaders();
+    this.installBenchHook();
     this.initialized = true;
     this.emitBoot('GRID READY', 100, true);
 
     this.lastTimeMs = performance.now();
     this.loop();
+  }
+
+  private installBenchHook(): void {
+    if (typeof window === 'undefined') return;
+    if (new URLSearchParams(window.location.search).get('bench') !== '1') return;
+    this.benchMode = true;
+    const engine = this;
+    (window as unknown as Record<string, unknown>).__LUNAR_BENCH__ = {
+      getInfo: () => {
+        const renderer = engine.handle?.renderer;
+        const info = renderer instanceof THREE.WebGLRenderer ? renderer.info : null;
+        let streamFrac: number | null = null;
+        const sc = engine.circuit.config.streamCrossing;
+        if (sc) {
+          const q = engine.circuit.querySurface(sc.x, sc.z);
+          streamFrac = q.s / Math.max(1, engine.circuit.totalLength);
+        }
+        return {
+          initialized: engine.initialized,
+          phase: engine.phase,
+          mapId: engine.mapId,
+          vehicleId: engine.vehicleId,
+          qualityTier: engine.activeQuality,
+          backend: engine.handle?.backend ?? 'webgl2',
+          gpuName: engine.handle?.gpuName ?? 'Unknown',
+          isSoftwareGl: engine.handle?.isSoftwareGl ?? false,
+          isIntegratedGpu: engine.handle?.isIntegratedGpu ?? false,
+          drawCalls: engine.benchDrawCalls || info?.render.calls || 0,
+          triangles: engine.benchTriangles || info?.render.triangles || 0,
+          workMs: Number(engine.benchWorkMs.toFixed(2)),
+          geometries: info?.memory.geometries ?? 0,
+          textures: info?.memory.textures ?? 0,
+          fps: Math.round(engine.currentFps),
+          totalLength: engine.circuit.totalLength,
+          streamFrac,
+        };
+      },
+      setQuality: (mode: GraphicsPresetMode) => engine.setQuality(mode),
+      setMap: (mapId: MapId) => engine.setMap(mapId),
+      setPaint: (paintId: PlayerPaintId) => engine.setPaint(paintId),
+      setVehicle: (vehicleId: PlayerVehicleId) => engine.setVehicle(vehicleId),
+      startRace: (skip = true) => engine.startRace(skip),
+      setBenchPose: (sFrac: number, speedMs = 38) => {
+        engine.benchPose = { sFrac: ((sFrac % 1) + 1) % 1, speedMs };
+        engine.applyBenchPose();
+      },
+      clearBenchPose: () => {
+        engine.benchPose = null;
+      },
+    };
+  }
+
+  private applyBenchPose(): void {
+    const bp = this.benchPose;
+    if (!bp) return;
+    const smp = this.circuit.getSampleAtS(bp.sFrac * this.circuit.totalLength);
+    const ps = this.playerPhysics.state;
+    ps.s = smp.s;
+    ps.sampleHint = this.circuit.querySurface(smp.position.x, smp.position.z).sampleIndex;
+    ps.pos.x = smp.position.x;
+    ps.pos.y = smp.position.y;
+    ps.pos.z = smp.position.z;
+    ps.groundY = smp.position.y;
+    ps.yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+    ps.pitch = Math.atan2(smp.tangent.y, Math.hypot(smp.tangent.x, smp.tangent.z));
+    ps.roll = smp.right.y;
+    ps.bankRoll = smp.right.y;
+    ps.vel.x = smp.tangent.x * bp.speedMs;
+    ps.vel.y = 0;
+    ps.vel.z = smp.tangent.z * bp.speedMs;
+    ps.speedMs = bp.speedMs;
+    ps.speedKmh = bp.speedMs * 3.6;
+    ps.airborne = false;
+    ps.offTrack = false;
+    ps.boosting = false;
+    ps.drifting = false;
+    const dist = 8.2;
+    const height = 2.58;
+    const bx = Math.sin(ps.yaw) * dist;
+    const bz = Math.cos(ps.yaw) * dist;
+    this.camera.position.set(ps.pos.x + bx, ps.pos.y + height, ps.pos.z + bz);
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(
+      ps.pos.x - Math.sin(ps.yaw) * 16.5,
+      ps.pos.y + 1.62,
+      ps.pos.z - Math.cos(ps.yaw) * 16.5
+    );
+    this.camera.fov = 63;
+    this.camera.updateProjectionMatrix();
+    this.camLookYaw = ps.yaw;
+    this.camSmoothY = this.camera.position.y;
+    this.camCurrentLook.set(
+      ps.pos.x - Math.sin(ps.yaw) * 16.5,
+      ps.pos.y + 1.62,
+      ps.pos.z - Math.cos(ps.yaw) * 16.5
+    );
   }
 
   private buildLunarEnvironment(renderer: THREE.WebGLRenderer): void {
@@ -2224,7 +2326,9 @@ export class LunarGameEngine {
     // Poll keyboard/gamepad/touch ONCE per frame instead of 3-5x inside substeps & audio
     this.cachedFrameInput = this.readInput();
 
-    if (this.hitstopTimer > 0) {
+    if (this.benchPose) {
+      this.applyBenchPose();
+    } else if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - frameDt);
     } else if (this.phase === 'countdown' || this.phase === 'playing') {
       this.accumulator += frameDt;
@@ -2236,7 +2340,9 @@ export class LunarGameEngine {
     }
 
     // Update camera FIRST so frustum culling for rivals, world & particles uses exact current-frame pose
-    this.updateCamera(frameDt);
+    if (!this.benchPose) {
+      this.updateCamera(frameDt);
+    }
     this.updateShowroomLights(frameDt);
 
     // Zero-GC frame camera frustum + crater-ridge occlusion culling for rivals, world & particles
@@ -2358,6 +2464,12 @@ export class LunarGameEngine {
     const needsPostPipeline = this.graphicsNeedsPostPipeline();
     const pipeline = needsPostPipeline ? this.ensurePostPipeline() : null;
 
+    const loopWorkT0 = this.benchMode ? performance.now() : 0;
+    const wr = this.benchMode && this.handle.renderer instanceof THREE.WebGLRenderer ? this.handle.renderer : null;
+    if (wr) {
+      wr.info.autoReset = false;
+      wr.info.reset();
+    }
     if (pipeline && needsPostPipeline) {
       // Zero-GC projection of active afterburner/exhaust heat-haze emitters & world horizon band
       let heatCount = 0;
@@ -2497,6 +2609,12 @@ export class LunarGameEngine {
       pipeline.composer.render();
     } else {
       this.handle.renderer.render(this.scene, this.camera);
+    }
+    if (wr) {
+      this.benchDrawCalls = wr.info.render.calls;
+      this.benchTriangles = wr.info.render.triangles;
+      wr.info.autoReset = true;
+      this.benchWorkMs = performance.now() - loopWorkT0;
     }
 
     // Throttled HUD updates (~12 Hz) and read-only perf diagnostics (~2 Hz)
@@ -3767,6 +3885,7 @@ export class LunarGameEngine {
     this.postPipeline = null;
     if (typeof window !== 'undefined') {
       delete (window as unknown as Record<string, unknown>).__LUNAR_PERF__;
+      delete (window as unknown as Record<string, unknown>).__LUNAR_BENCH__;
     }
     if (this.handle?.renderer) {
       this.handle.renderer.dispose();
