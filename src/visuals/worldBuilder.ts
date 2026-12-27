@@ -1218,7 +1218,7 @@ export function buildLunarWorld(
   sunGroup.add(sunFlareQuad);
   worldRoot.add(sunGroup);
 
-  // ── 3. Jaw-Dropping Crescent Earth (Night-Side City Lights + Cloud Shadows + Dusk Terminator + Orbital Wreckage Ring) ──
+  // ── 3. Jaw-Dropping Crescent Earth (skipped on Mars/Europa to avoid allocating & clearing 16k tris!) ──
   const earthGroup = new THREE.Group();
   earthGroup.position.set(
     EARTH_DIRECTION.x * 1650 + 60,
@@ -1226,6 +1226,9 @@ export function buildLunarWorld(
     EARTH_DIRECTION.z * 1650
   );
 
+  let earthMesh: THREE.Mesh | null = null;
+  let earthClouds: THREE.Mesh | null = null;
+  let orbitalSpinner: THREE.Group | null = null;
   const earthUniforms = {
     uEarthMap: { value: textures.earthMap },
     uCloudMap: { value: textures.earthCloudMap },
@@ -1233,6 +1236,7 @@ export function buildLunarWorld(
     uCloudDeltaU: { value: -0.7 / (Math.PI * 2) },
     uTime: { value: 0 },
   };
+  if (!isMars && !isEuropa) {
   const earthGeo = trackGeom(new THREE.SphereGeometry(325, isSoftwareGl ? 48 : 64, isSoftwareGl ? 36 : 48));
   const earthMat = trackMat(
     new THREE.ShaderMaterial({
@@ -1386,7 +1390,7 @@ export function buildLunarWorld(
       fog: false,
     })
   );
-  const earthMesh = new THREE.Mesh(earthGeo, earthMat);
+  earthMesh = new THREE.Mesh(earthGeo, earthMat);
   earthMesh.rotation.set(0.24, -1.3, -0.26);
   earthGroup.add(earthMesh);
 
@@ -1431,7 +1435,7 @@ export function buildLunarWorld(
       fog: false,
     })
   );
-  const earthClouds = new THREE.Mesh(cloudGeo, cloudMat);
+  earthClouds = new THREE.Mesh(cloudGeo, cloudMat);
   earthClouds.rotation.set(0.24, -0.6, -0.26);
   earthGroup.add(earthClouds);
 
@@ -1532,7 +1536,7 @@ export function buildLunarWorld(
   // Tilted Orbital Wreckage Ring (inner spinner rotates strictly inside its inclined orbital plane!)
   const orbitalRingGroup = new THREE.Group();
   orbitalRingGroup.rotation.set(0.32, 0.2, -0.44);
-  const orbitalSpinner = new THREE.Group();
+  orbitalSpinner = new THREE.Group();
   orbitalRingGroup.add(orbitalSpinner);
   const debrisRng = mulberry32(7751);
   const panelCount = isSoftwareGl ? 64 : 138;
@@ -1619,6 +1623,7 @@ export function buildLunarWorld(
   glintInst.computeBoundingSphere();
   orbitalSpinner.add(glintInst);
   earthGroup.add(orbitalRingGroup);
+  }
 
   // Swap hero celestial horizon body cleanly for Mars (Phobos + Deimos) and Europa (Colossal Jupiter + Io)!
   let jupiterMesh: THREE.Mesh | null = null;
@@ -2961,7 +2966,7 @@ export function buildLunarWorld(
     glowPool.position.y = 0.16;
     fg.add(glowPool);
 
-    parent.updateMatrixWorld(true);
+    if (parent !== worldRoot) parent.updateMatrixWorld(true);
     tmpWorldAnchor.set(x, y + flameY + 0.65 * scale, z).applyMatrix4(parent.matrixWorld);
     emberAnchors.push({ x: tmpWorldAnchor.x, y: tmpWorldAnchor.y, z: tmpWorldAnchor.z, scale });
 
@@ -4444,7 +4449,7 @@ export function buildLunarWorld(
   worldRoot.add(jumpBoard);
   for (const side of [-1, 1]) {
     const fz = lipSmp.position.z + side * (lipSmp.halfWidth + 1.4);
-    addBurningFlare(scene, lipSmp.position.x, lipSmp.position.y, fz, 1.4, true, true);
+    addBurningFlare(worldRoot, lipSmp.position.x, lipSmp.position.y, fz, 1.4, true, true);
     registerCollider(lipSmp.position.x, fz, 1.1, lipSmp.position.y - 1, lipSmp.position.y + 3.2, 'pillar', true);
   }
 
@@ -5689,11 +5694,11 @@ export function buildLunarWorld(
       } else {
         const earthRotY = -1.3 + time * 0.0038;
         const cloudRotY = -0.6 + time * 0.0062;
-        earthMesh.rotation.y = earthRotY;
-        earthClouds.rotation.y = cloudRotY;
+        if (earthMesh) earthMesh.rotation.y = earthRotY;
+        if (earthClouds) earthClouds.rotation.y = cloudRotY;
         earthUniforms.uCloudDeltaU.value = (cloudRotY - earthRotY) / (Math.PI * 2);
         earthUniforms.uTime.value = time;
-        orbitalSpinner.rotation.y = time * 0.018;
+        if (orbitalSpinner) orbitalSpinner.rotation.y = time * 0.018;
       }
 
       // Spatial landmark & 4-quadrant boulder culling (95m shadow proximity guard!)
