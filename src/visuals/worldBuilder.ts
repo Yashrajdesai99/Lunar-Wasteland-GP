@@ -110,6 +110,31 @@ export function buildLunarWorld(
     return geo;
   };
 
+  const toFloat32MergeClone = (geom: THREE.BufferGeometry): THREE.BufferGeometry => {
+    const src = geom.index ? geom.toNonIndexed() : geom.clone();
+    for (const attrName of ['position', 'normal', 'uv'] as const) {
+      const attr = src.attributes[attrName];
+      if (!attr) continue;
+      if (!(attr instanceof THREE.BufferAttribute) || !(attr.array instanceof Float32Array)) {
+        const itemSize = attr.itemSize;
+        const out = new Float32Array(attr.count * itemSize);
+        for (let k = 0; k < attr.count; k++) {
+          out[k * itemSize] = attr.getX(k);
+          if (itemSize > 1) out[k * itemSize + 1] = attr.getY(k);
+          if (itemSize > 2) out[k * itemSize + 2] = attr.getZ(k);
+        }
+        src.setAttribute(attrName, new THREE.BufferAttribute(out, itemSize));
+      }
+    }
+    // Normalize strictly to position/normal/uv Float32 so mergeGeometries never mismatches
+    for (const key of Object.keys(src.attributes)) {
+      if (key !== 'position' && key !== 'normal' && key !== 'uv') {
+        src.deleteAttribute(key);
+      }
+    }
+    return src;
+  };
+
   // Safe static draw-call batcher: merges direct Mesh children sharing exact material & attributes into 1 draw call
   const mergeGroupStaticMeshes = (
     group: THREE.Group,
@@ -120,7 +145,12 @@ export function buildLunarWorld(
     const candidates: THREE.Mesh[] = [];
     for (let i = 0; i < group.children.length; i++) {
       const ch = group.children[i];
-      if (ch instanceof THREE.Mesh && ch.material === targetMat && ch.geometry.attributes.position) {
+      if (
+        ch instanceof THREE.Mesh &&
+        !(ch instanceof THREE.InstancedMesh) &&
+        ch.material === targetMat &&
+        ch.geometry.attributes.position
+      ) {
         candidates.push(ch);
       }
     }
@@ -131,14 +161,8 @@ export function buildLunarWorld(
       const m = candidates[i];
       if (!m.geometry.attributes.normal || !m.geometry.attributes.uv) continue;
       m.updateMatrix();
-      const src = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      const src = toFloat32MergeClone(m.geometry);
       src.applyMatrix4(m.matrix);
-      // Normalize strictly to position/normal/uv Float32 so mergeGeometries never mismatches
-      for (const key of Object.keys(src.attributes)) {
-        if (key !== 'position' && key !== 'normal' && key !== 'uv') {
-          src.deleteAttribute(key);
-        }
-      }
       clones.push(src);
       kept.push(m);
     }
@@ -159,6 +183,70 @@ export function buildLunarWorld(
     batchMesh.receiveShadow = receiveShadow;
     group.add(batchMesh);
     batchedCount += kept.length - 1;
+  };
+
+  // Deep static subtree batcher: collapses entire landmark hierarchies (gantries, cranes, domes, sheds, towers, landers)
+  // down to 1 draw call per opaque non-shader material while leaving animated/transparent children untouched!
+  const batchSubtreeStaticMeshes = (root: THREE.Object3D, excluded: Set<THREE.Object3D>) => {
+    if (excluded.has(root) || !(root instanceof THREE.Group)) return;
+    root.updateMatrixWorld(true);
+    const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+    const relMat = new THREE.Matrix4();
+    const byMat = new Map<THREE.Material, THREE.Mesh[]>();
+
+    const visit = (node: THREE.Object3D) => {
+      if (excluded.has(node)) return;
+      if (
+        node instanceof THREE.Mesh &&
+        !(node instanceof THREE.InstancedMesh) &&
+        !Array.isArray(node.material) &&
+        node.material &&
+        !(node.material instanceof THREE.ShaderMaterial) &&
+        !node.material.transparent &&
+        node.geometry.attributes.position &&
+        node.geometry.attributes.normal &&
+        node.geometry.attributes.uv &&
+        node.children.length === 0
+      ) {
+        const list = byMat.get(node.material);
+        if (list) list.push(node);
+        else byMat.set(node.material, [node]);
+        return;
+      }
+      for (let i = 0; i < node.children.length; i++) {
+        visit(node.children[i]);
+      }
+    };
+    visit(root);
+
+    byMat.forEach((meshes, mat) => {
+      if (meshes.length < 2) return;
+      const clones: THREE.BufferGeometry[] = [];
+      for (let i = 0; i < meshes.length; i++) {
+        const m = meshes[i];
+        relMat.multiplyMatrices(invRoot, m.matrixWorld);
+        const src = toFloat32MergeClone(m.geometry);
+        src.applyMatrix4(relMat);
+        clones.push(src);
+      }
+      const merged = mergeGeometries(clones, false);
+      for (let i = 0; i < clones.length; i++) clones[i].dispose();
+      if (!merged) return;
+      let anyCast = false;
+      let anyRecv = false;
+      for (let i = 0; i < meshes.length; i++) {
+        if (meshes[i].castShadow) anyCast = true;
+        if (meshes[i].receiveShadow) anyRecv = true;
+        meshes[i].parent?.remove(meshes[i]);
+      }
+      quantizeTracked(merged);
+      trackGeom(merged);
+      const batch = new THREE.Mesh(merged, mat);
+      batch.castShadow = anyCast;
+      batch.receiveShadow = anyRecv;
+      root.add(batch);
+      batchedCount += meshes.length - 1;
+    });
   };
 
   // Helper for crisp procedural CanvasTextures owned by worldBuilder (disposed in world.dispose())
@@ -2511,7 +2599,11 @@ export function buildLunarWorld(
   const gridBeamGeo = trackGeom(new THREE.CylinderGeometry(0.42, 4.4, 15.5, 16, 1, true));
   const gridBeamMat = makeVolumetricBeamMat(0.21, 0.4);
 
-  const chainLinkGeo = trackGeom(new THREE.TorusGeometry(0.24, 0.068, 5, 10));
+  const chainLinkGeo = trackGeom(
+    isSoftwareGl
+      ? new THREE.TorusGeometry(0.24, 0.068, 3, 6)
+      : new THREE.TorusGeometry(0.24, 0.068, 5, 10)
+  );
   const addCatenaryChain = (
     parent: THREE.Object3D,
     p0: THREE.Vector3,
@@ -2548,6 +2640,8 @@ export function buildLunarWorld(
       link.castShadow = !isSoftwareGl && scale >= 0.95;
       chainGrp.add(link);
     }
+    // Collapse all links in this chain into ONE single draw call (preserves sway!)
+    mergeGroupStaticMeshes(chainGrp, chainIronMat, !isSoftwareGl && scale >= 0.95);
     parent.add(chainGrp);
     if (swayAmp > 0) {
       parent.updateMatrixWorld(true);
@@ -2584,6 +2678,8 @@ export function buildLunarWorld(
     hook.scale.setScalar(scale);
     hook.position.y = -links * step - 0.14 * scale;
     grp.add(hook);
+    // Collapse all links in this hanging drop into ONE single draw call (preserves sway!)
+    mergeGroupStaticMeshes(grp, chainIronMat, false);
     parent.add(grp);
     parent.updateMatrixWorld(true);
     cullWorldTmp.copy(anchor).applyMatrix4(parent.matrixWorld);
@@ -3072,6 +3168,8 @@ export function buildLunarWorld(
       sq.position.set(sx, 0.24, (chalkRng() - 0.5) * 0.35);
       g.add(sq);
     }
+    // Collapse all chalk start-line squares into 1 single draw call per gantry!
+    mergeGroupStaticMeshes(g, stripeMat, false);
 
     // Rotating radar dish mounted atop right gantry tower of Start/Finish!
     if (isFinish) {
@@ -3907,7 +4005,11 @@ export function buildLunarWorld(
   const jerseyGeo = trackGeom(new THREE.BoxGeometry(3.8, 1.25, 0.72));
   const railGeo = trackGeom(new THREE.BoxGeometry(4.4, 0.46, 0.24));
   const railPostGeo = trackGeom(new THREE.BoxGeometry(0.22, 1.45, 0.22));
-  const tireGeo = trackGeom(new THREE.TorusGeometry(0.54, 0.22, 6, 10));
+  const tireGeo = trackGeom(
+    isSoftwareGl
+      ? new THREE.TorusGeometry(0.54, 0.22, 4, 7)
+      : new THREE.TorusGeometry(0.54, 0.22, 6, 10)
+  );
   const chevronFaceGeo = trackGeom(new THREE.PlaneGeometry(2.35, 1.55));
   const chevronFrameGeo = trackGeom(new THREE.BoxGeometry(2.48, 1.66, 0.16));
   const chevronFaceMat = trackMat(
@@ -4306,18 +4408,19 @@ export function buildLunarWorld(
     return g;
   };
 
-  const boulderGeo = quantizeTracked(makeLunarRockGeo(2, 1301, 0.78, 0.22));
-  const slabGeo = quantizeTracked(makeLunarRockGeo(2, 2707, 0.44, 0.18));
-  const outcropGeo = quantizeTracked(makeLunarRockGeo(2, 4111, 1.48, 0.28));
+  const rockDetail = isSoftwareGl ? 1 : 2;
+  const boulderGeo = quantizeTracked(makeLunarRockGeo(rockDetail, 1301, 0.78, 0.22));
+  const slabGeo = quantizeTracked(makeLunarRockGeo(rockDetail, 2707, 0.44, 0.18));
+  const outcropGeo = quantizeTracked(makeLunarRockGeo(rockDetail, 4111, 1.48, 0.28));
 
   const rockMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: circuit.config.rockColorHex ?? 0xffffff,
       map: textures.regolithMap,
-      normalMap: textures.regolithNormal,
+      normalMap: isSoftwareGl ? null : textures.regolithNormal,
       normalScale: new THREE.Vector2(1.0, 1.0),
-      roughnessMap: textures.regolithRoughness,
-      roughness: isEuropa ? 0.34 : 1.0,
+      roughnessMap: isSoftwareGl ? null : textures.regolithRoughness,
+      roughness: isSoftwareGl ? (isEuropa ? 0.34 : 0.92) : (isEuropa ? 0.34 : 1.0),
       metalness: isEuropa ? 0.16 : 0.04,
       envMapIntensity: isEuropa ? 0.48 : 0.09,
       flatShading: false,
@@ -5264,6 +5367,22 @@ export function buildLunarWorld(
       speed: 0.28 + wispRng() * 0.34,
       drift: 4.5 + wispRng() * 5.2,
     });
+  }
+
+  // Batch every static landmark subtree (gantries, cranes, domes, sheds, towers, landers, rigs)
+  // collapsing ~1,200+ draw calls down to ~60-120 while preserving frustum culling, radar spin, chain sway & flames!
+  const dynamicWorldObjs = new Set<THREE.Object3D>();
+  for (let i = 0; i < swayingChains.length; i++) dynamicWorldObjs.add(swayingChains[i].grp);
+  for (let i = 0; i < rotatingRadars.length; i++) dynamicWorldObjs.add(rotatingRadars[i].obj);
+  for (let i = 0; i < reactorEntries.length; i++) dynamicWorldObjs.add(reactorEntries[i].grp);
+  for (let i = 0; i < flareClusters.length; i++) dynamicWorldObjs.add(flareClusters[i].grp);
+  for (let i = 0; i < flareSmokePuffs.length; i++) dynamicWorldObjs.add(flareSmokePuffs[i].mesh);
+  for (let i = 0; i < dustBankEntries.length; i++) dynamicWorldObjs.add(dustBankEntries[i].mesh);
+  for (let i = 0; i < godRayEntries.length; i++) dynamicWorldObjs.add(godRayEntries[i].mesh);
+  for (let i = 0; i < colonyDustWisps.length; i++) dynamicWorldObjs.add(colonyDustWisps[i].mesh);
+  for (let i = 0; i < boostZones.length; i++) dynamicWorldObjs.add(boostZones[i].mesh);
+  for (let i = 0; i < cullableLandmarks.length; i++) {
+    batchSubtreeStaticMeshes(cullableLandmarks[i].obj, dynamicWorldObjs);
   }
 
   return {

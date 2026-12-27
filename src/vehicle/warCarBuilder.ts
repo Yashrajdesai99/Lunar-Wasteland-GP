@@ -417,6 +417,87 @@ function createRivetCollector(): RivetCollector {
  * deep-dish forged barrel, 6 sculpted spokes, beadlock ring + instanced hex bolts,
  * spiked hub cap, and a separate glowing slotted brake rotor!
  */
+function mergeStaticSubtreeByMaterial(
+  root: THREE.Group,
+  excluded?: Set<THREE.Object3D>
+): void {
+  root.updateMatrixWorld(true);
+  const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const relMat = new THREE.Matrix4();
+  const staticByMat = new Map<THREE.Material, THREE.Mesh[]>();
+
+  const visit = (node: THREE.Object3D) => {
+    if (excluded && excluded.has(node)) return;
+    if (
+      node instanceof THREE.Mesh &&
+      !(node instanceof THREE.InstancedMesh) &&
+      !Array.isArray(node.material) &&
+      node.material &&
+      !(node.material instanceof THREE.ShaderMaterial) &&
+      !node.material.transparent &&
+      node.children.length === 0 &&
+      node.geometry.attributes.position &&
+      node.geometry.attributes.normal &&
+      node.geometry.attributes.uv
+    ) {
+      const list = staticByMat.get(node.material);
+      if (list) list.push(node);
+      else staticByMat.set(node.material, [node]);
+      return;
+    }
+    for (let i = 0; i < node.children.length; i++) {
+      visit(node.children[i]);
+    }
+  };
+  visit(root);
+
+  staticByMat.forEach((meshes, mat) => {
+    if (meshes.length < 2) return;
+    const geos: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < meshes.length; i++) {
+      const m = meshes[i];
+      relMat.multiplyMatrices(invRoot, m.matrixWorld);
+      const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      for (const attrName of ['position', 'normal', 'uv'] as const) {
+        const attr = g.attributes[attrName];
+        if (!attr) continue;
+        if (!(attr instanceof THREE.BufferAttribute) || !(attr.array instanceof Float32Array)) {
+          const itemSize = attr.itemSize;
+          const out = new Float32Array(attr.count * itemSize);
+          for (let k = 0; k < attr.count; k++) {
+            out[k * itemSize] = attr.getX(k);
+            if (itemSize > 1) out[k * itemSize + 1] = attr.getY(k);
+            if (itemSize > 2) out[k * itemSize + 2] = attr.getZ(k);
+          }
+          g.setAttribute(attrName, new THREE.BufferAttribute(out, itemSize));
+        }
+      }
+      g.applyMatrix4(relMat);
+      for (const key of Object.keys(g.attributes)) {
+        if (key !== 'position' && key !== 'normal' && key !== 'uv') {
+          g.deleteAttribute(key);
+        }
+      }
+      geos.push(g);
+    }
+    const merged = mergeGeometries(geos, false);
+    for (let i = 0; i < geos.length; i++) geos[i].dispose();
+    if (!merged) return;
+    let anyCast = false;
+    let anyRecv = false;
+    for (let i = 0; i < meshes.length; i++) {
+      if (meshes[i].castShadow) anyCast = true;
+      if (meshes[i].receiveShadow) anyRecv = true;
+      meshes[i].parent?.remove(meshes[i]);
+    }
+    quantizeCarGeometry(merged);
+    const batch = new THREE.Mesh(merged, mat);
+    batch.castShadow = anyCast;
+    batch.receiveShadow = anyRecv;
+    root.add(batch);
+  });
+}
+
 function mergeStaticGroupByMaterial(
   group: THREE.Group,
   excluded?: Set<THREE.Object3D>
@@ -2380,25 +2461,27 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
       pod.add(throatDisc);
       thrusterFlames.push(throatDisc);
 
-      // Translucent heat-haze distortion sheath cone trailing past the Mach-diamond throat
-      const hazeConeGeo = new THREE.CylinderGeometry(0.14, 0.34, 3.65, 14, 8, true);
-      hazeConeGeo.translate(0, 1.825, 0);
-      const hazeMat = createHeatHazeConeMaterial();
-      hazeMat.uniforms.uPhase.value = side * 2.4;
-      heatHazeMats.push(hazeMat);
-      const hazeCone = new THREE.Mesh(hazeConeGeo, hazeMat);
-      hazeCone.position.y = 0.56;
-      hazeCone.renderOrder = 4;
-      pod.add(hazeCone);
+      if (!lightweight) {
+        // Translucent heat-haze distortion sheath cone trailing past the Mach-diamond throat
+        const hazeConeGeo = new THREE.CylinderGeometry(0.14, 0.34, 3.65, 14, 8, true);
+        hazeConeGeo.translate(0, 1.825, 0);
+        const hazeMat = createHeatHazeConeMaterial();
+        hazeMat.uniforms.uPhase.value = side * 2.4;
+        heatHazeMats.push(hazeMat);
+        const hazeCone = new THREE.Mesh(hazeConeGeo, hazeMat);
+        hazeCone.position.y = 0.56;
+        hazeCone.renderOrder = 4;
+        pod.add(hazeCone);
 
-      // Blistering jet afterburner heat shimmer planes trailing aft
-      const jetShimA = createHeatShimmer(0.82, 2.5, 0.45);
-      jetShimA.position.set(0, 1.65, 0);
-      pod.add(jetShimA);
-      const jetShimB = createHeatShimmer(0.82, 2.5, 0.45);
-      jetShimB.position.set(0, 1.65, 0);
-      jetShimB.rotation.y = Math.PI / 2;
-      pod.add(jetShimB);
+        // Blistering jet afterburner heat shimmer planes trailing aft
+        const jetShimA = createHeatShimmer(0.82, 2.5, 0.45);
+        jetShimA.position.set(0, 1.65, 0);
+        pod.add(jetShimA);
+        const jetShimB = createHeatShimmer(0.82, 2.5, 0.45);
+        jetShimB.position.set(0, 1.65, 0);
+        jetShimB.rotation.y = Math.PI / 2;
+        pod.add(jetShimB);
+      }
 
       chassis.add(pod);
     }
@@ -2684,31 +2767,33 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     lod1AndUp.push(clampBar);
   }
 
-  // Glossy oil seepage decals
-  const rearOil = new THREE.Mesh(new THREE.PlaneGeometry(0.75, 0.72), oilDecalMat);
-  rearOil.position.set(-0.42, bodyLift + 0.44, hullL * 0.5 + 0.105);
-  chassis.add(rearOil);
-  lod0Only.push(rearOil);
+  if (!lightweight) {
+    // Glossy oil seepage decals
+    const rearOil = new THREE.Mesh(new THREE.PlaneGeometry(0.75, 0.72), oilDecalMat);
+    rearOil.position.set(-0.42, bodyLift + 0.44, hullL * 0.5 + 0.105);
+    chassis.add(rearOil);
+    lod0Only.push(rearOil);
 
-  const hoodOil = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 0.85), oilDecalMat);
-  hoodOil.rotation.x = -Math.PI / 2;
-  hoodOil.position.set(0, bodyLift + (archetype === 'clean_killer' ? 0.74 : 0.78), -0.68);
-  chassis.add(hoodOil);
-  lod0Only.push(hoodOil);
+    const hoodOil = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 0.85), oilDecalMat);
+    hoodOil.rotation.x = -Math.PI / 2;
+    hoodOil.position.set(0, bodyLift + (archetype === 'clean_killer' ? 0.74 : 0.78), -0.68);
+    chassis.add(hoodOil);
+    lod0Only.push(hoodOil);
 
-  for (const side of [-1, 1]) {
-    const sillOil = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.36), oilDecalMat);
-    sillOil.rotation.y = side * (Math.PI / 2);
-    sillOil.position.set(side * (hullW * 0.5 + 0.245), bodyLift + 0.22, 0.32);
-    chassis.add(sillOil);
-    lod0Only.push(sillOil);
+    for (const side of [-1, 1]) {
+      const sillOil = new THREE.Mesh(new THREE.PlaneGeometry(0.92, 0.36), oilDecalMat);
+      sillOil.rotation.y = side * (Math.PI / 2);
+      sillOil.position.set(side * (hullW * 0.5 + 0.245), bodyLift + 0.22, 0.32);
+      chassis.add(sillOil);
+      lod0Only.push(sillOil);
+    }
+
+    // Coiled spring whip antenna
+    const antSpring = new THREE.Mesh(getHelicalSpringGeometry(0.055, 0.24, 5, 0.015), chromeMat);
+    antSpring.position.set(-hullW * 0.46, bodyLift + 0.92, 2.14);
+    chassis.add(antSpring);
+    lod0Only.push(antSpring);
   }
-
-  // Coiled spring whip antenna + pole + high-tessellation tattered battle flag!
-  const antSpring = new THREE.Mesh(getHelicalSpringGeometry(0.055, 0.24, 5, 0.015), chromeMat);
-  antSpring.position.set(-hullW * 0.46, bodyLift + 0.92, 2.14);
-  chassis.add(antSpring);
-  lod0Only.push(antSpring);
   const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.038, 3.05, 6), darkIronMat);
   pole.position.set(-hullW * 0.46, bodyLift + 2.18, 2.14);
   chassis.add(pole);
@@ -2879,10 +2964,12 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
-  const coneDustPoints = new THREE.Points(moteGeo, moteMat);
-  coneDustPoints.frustumCulled = false;
-  chassis.add(coneDustPoints);
-  lod0Only.push(coneDustPoints);
+  if (!lightweight) {
+    const coneDustPoints = new THREE.Points(moteGeo, moteMat);
+    coneDustPoints.frustumCulled = false;
+    chassis.add(coneDustPoints);
+    lod0Only.push(coneDustPoints);
+  }
 
   // Crisp continuous recessed rear LED brake bar housing + 4 HDR blazing segments!
   const ledHousing = new THREE.Mesh(new THREE.BoxGeometry(hullW * 0.88, 0.2, 0.06), darkIronMat);
@@ -2896,11 +2983,13 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     brakeLights.push(bl);
   }
 
-  // Finalize single InstancedMesh draw calls for all body hex rivets/bolt studs!
-  const crInst = chromeRivets.build(chassis, rivetChromeMat);
-  if (crInst) lod0Only.push(crInst);
-  const drInst = darkRivets.build(chassis, rivetDarkMat);
-  if (drInst) lod0Only.push(drInst);
+  // Finalize single InstancedMesh draw calls for all body hex rivets/bolt studs (skip tiny rivets on lightweight GPUs)!
+  if (!lightweight) {
+    const crInst = chromeRivets.build(chassis, rivetChromeMat);
+    if (crInst) lod0Only.push(crInst);
+    const drInst = darkRivets.build(chassis, rivetDarkMat);
+    if (drInst) lod0Only.push(drInst);
+  }
 
   // ── 13. Steerable Front Wheels & Oversized Deep-Tread Rear Wheels + Stationary Calipers! ──
   const frontCaliperGeo = new THREE.BoxGeometry(0.12, 0.19, 0.14);
@@ -2944,8 +3033,8 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   for (let i = 0; i < scoopFlaps.length; i++) lod1AndUp.push(scoopFlaps[i]);
   for (let i = 0; i < pulleys.length; i++) lod1AndUp.push(pulleys[i]);
 
-  // Safe static mesh batcher: merges direct static Mesh children of chassis sharing exact material
-  // (collapses ~700 car draw calls across 6 rigs down to ~180 while preserving every animated/LOD part!)
+  // Safe recursive static mesh batcher: merges ALL static opaque meshes inside chassis & nested sub-groups.
+  // On lightweight GPUs, also merges static lod0Only/lod1AndUp bars/tubes/seats (leaving only animated parts!)
   const dynamicOrLodMeshes = new Set<THREE.Object3D>([
     flagMesh,
     goodHeadlight,
@@ -2957,12 +3046,36 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     ...thrusterFlames,
     ...brakeLights,
     ...looseArmor,
-    ...lod0Only,
-    ...lod1AndUp,
+    ...coilSprings,
   ]);
+  if (!lightweight) {
+    for (let i = 0; i < lod0Only.length; i++) dynamicOrLodMeshes.add(lod0Only[i]);
+    for (let i = 0; i < lod1AndUp.length; i++) dynamicOrLodMeshes.add(lod1AndUp[i]);
+  }
+  for (let i = 0; i < engineGroups.length; i++) dynamicOrLodMeshes.add(engineGroups[i].group);
+  for (let i = 0; i < artArms.length; i++) dynamicOrLodMeshes.add(artArms[i].pivot);
   if (hoodArmorPanel) dynamicOrLodMeshes.add(hoodArmorPanel);
 
-  mergeStaticGroupByMaterial(chassis, dynamicOrLodMeshes);
+  // Batch static sub-parts inside each vibrating engine blower group & articulated A-arm
+  const engineExclude = lightweight
+    ? new Set<THREE.Object3D>([...scoopFlaps, ...pulleys])
+    : new Set<THREE.Object3D>([...scoopFlaps, ...pulleys, ...lod0Only, ...lod1AndUp]);
+  for (let i = 0; i < engineGroups.length; i++) {
+    mergeStaticSubtreeByMaterial(engineGroups[i].group, engineExclude);
+  }
+  for (let i = 0; i < artArms.length; i++) {
+    mergeStaticSubtreeByMaterial(artArms[i].pivot);
+  }
+  mergeStaticSubtreeByMaterial(chassis, dynamicOrLodMeshes);
+  if (lightweight) {
+    // Clear already-merged static refs so applyLod won't hide the merged chassis batch!
+    const keptLod0 = lod0Only.filter((o) => o.parent !== null);
+    const keptLod1 = lod1AndUp.filter((o) => o.parent !== null);
+    lod0Only.length = 0;
+    lod1AndUp.length = 0;
+    lod0Only.push(...keptLod0);
+    lod1AndUp.push(...keptLod1);
+  }
 
   // ── 14. Zero-GC Stateful Animation Closure ──
   let rattlePhase = 0;

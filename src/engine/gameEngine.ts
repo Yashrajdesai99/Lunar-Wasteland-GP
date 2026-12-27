@@ -765,6 +765,14 @@ export class LunarGameEngine {
     window.addEventListener('resize', this.onResizeBound);
 
     this.applyQualityTier(this.activeQuality);
+    // Pre-compile all visible scene shaders before hiding the loading screen (eliminates first-frame launch hitch!)
+    if (this.handle.renderer instanceof THREE.WebGLRenderer) {
+      try {
+        this.handle.renderer.compile(this.scene, this.camera);
+      } catch {
+        // Safe fallback if driver rejects eager compile
+      }
+    }
     this.initialized = true;
     this.emitBoot('GRID READY', 100, true);
 
