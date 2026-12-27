@@ -129,6 +129,11 @@ export default function App() {
       onBootProgress: (progress) => {
         setBoot(progress);
       },
+      onResolvedQuality: (_tier, resolvedGraphics) => {
+        setSettings((prev) =>
+          prev.quality === 'auto' ? { ...prev, graphics: resolvedGraphics } : prev
+        );
+      },
       onBestRecord: (raceTime, lapTime, finishedMapId) => {
         setSettings((prev) => {
           const prevRec = prev.bestRecordsByMap?.[finishedMapId] ?? { raceTime: null, bestLap: null };
@@ -210,7 +215,13 @@ export default function App() {
   const updateGraphics = (partial: Partial<GraphicsSettings>) => {
     setSettings((prev) => {
       const nextGraphics: GraphicsSettings = { ...prev.graphics, ...partial };
-      const matched = matchGraphicsPreset(nextGraphics);
+      const keys = Object.keys(partial);
+      const prefOnly =
+        keys.length > 0 && keys.every((k) => k === 'showFps' || k === 'fpsCap');
+      const matched =
+        prefOnly && prev.quality === 'auto'
+          ? 'auto'
+          : matchGraphicsPreset(nextGraphics);
       const next: PersistedSettings = {
         ...prev,
         graphics: nextGraphics,

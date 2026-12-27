@@ -598,8 +598,10 @@ export function createCinematicPostPipeline(
   camera: THREE.Camera,
   width: number,
   height: number,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  isIntegratedGpu = false
 ): CinematicPostPipeline {
+  const skipAo = isSoftwareGl || isIntegratedGpu;
   const initialPr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
   const initPW = Math.max(1, Math.floor(width * initialPr));
   const initPH = Math.max(1, Math.floor(height * initialPr));
@@ -614,7 +616,7 @@ export function createCinematicPostPipeline(
   composer.setSize(width, height);
 
   const ensureDepthTextures = (pw: number, ph: number) => {
-    if (isSoftwareGl) return;
+    if (skipAo) return;
     const dw = Math.max(1, pw);
     const dh = Math.max(1, ph);
     const dt1 = composer.renderTarget1.depthTexture;
@@ -635,15 +637,15 @@ export function createCinematicPostPipeline(
   // 1. Base linear HDR render pass (writes scene color + hardware DepthTexture in one pass)
   composer.addPass(new RenderPass(scene, camera));
 
-  // 2. Single-pass half-res depth-aware Micro-Contact AO (hardware WebGL2 only; 0 cost when disabled)
+  // 2. Single-pass half-res depth-aware Micro-Contact AO (discrete WebGL2 only; skipped on integrated/software GPUs)
   const microAoPass = new MicroContactAOPass(camera, composer.readBuffer.width, composer.readBuffer.height);
-  microAoPass.enabled = !isSoftwareGl;
-  microAoPass.strength = isSoftwareGl ? 0 : POST_PROCESS_DEFAULTS.aoStrength;
+  microAoPass.enabled = !skipAo;
+  microAoPass.strength = skipAo ? 0 : POST_PROCESS_DEFAULTS.aoStrength;
   composer.addPass(microAoPass);
 
-  // 3. Calibrated high-threshold HDR bloom (zero double-tonemapping, terrain & headlights stay crisp)
+  // 3. Quarter-res high-threshold HDR bloom (4x fewer bloom pixels, identical soft glow)
   const bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5))),
+    new THREE.Vector2(Math.max(1, Math.floor(width * 0.25)), Math.max(1, Math.floor(height * 0.25))),
     POST_PROCESS_DEFAULTS.bloomStrength,
     POST_PROCESS_DEFAULTS.bloomRadius,
     POST_PROCESS_DEFAULTS.bloomThreshold
@@ -974,9 +976,9 @@ export function createCinematicPostPipeline(
       colorGradingEnabled = true,
       contrast = POST_PROCESS_DEFAULTS.contrast,
     }) {
-      const targetAo = isSoftwareGl ? 0 : (aoStrength ?? POST_PROCESS_DEFAULTS.aoStrength);
+      const targetAo = skipAo ? 0 : (aoStrength ?? POST_PROCESS_DEFAULTS.aoStrength);
       microAoPass.strength = targetAo;
-      microAoPass.enabled = !isSoftwareGl && targetAo > 0.01;
+      microAoPass.enabled = !skipAo && targetAo > 0.01;
 
       bloomPass.enabled = bloomEnabled && bloomStrength > 0.005;
       bloomPass.strength = bloomEnabled ? Math.max(0, bloomStrength) : 0;
@@ -984,6 +986,9 @@ export function createCinematicPostPipeline(
       anamorphicPass.enabled = anamorphicEnabled;
       anamorphicPass.boost = boostFactor;
 
+      const needsMotionHeat =
+        blurStrength >= 0.006 || impactFlash >= 0.015 || heatStrength >= 0.005;
+      motionHeatShockPass.enabled = needsMotionHeat;
       motionHeatShockPass.uniforms.uTime.value = time;
       motionHeatShockPass.uniforms.uStrength.value = blurStrength;
       motionHeatShockPass.uniforms.uImpact.value = impactFlash;
@@ -1022,7 +1027,7 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
-      bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
+      bloomPass.resolution.set(Math.max(1, Math.floor(w * 0.25)), Math.max(1, Math.floor(h * 0.25)));
       motionHeatShockPass.uniforms.uResolution.value.set(w, h);
       gradePass.uniforms.uResolution.value.set(w, h);
     },
@@ -1033,7 +1038,7 @@ export function createCinematicPostPipeline(
       ensureDepthTextures(pw, ph);
       microAoPass.setSize(pw, ph);
       anamorphicPass.setSize(pw, ph);
-      bloomPass.resolution.set(Math.max(1, Math.floor(pw * 0.5)), Math.max(1, Math.floor(ph * 0.5)));
+      bloomPass.resolution.set(Math.max(1, Math.floor(pw * 0.25)), Math.max(1, Math.floor(ph * 0.25)));
       motionHeatShockPass.uniforms.uResolution.value.set(pw, ph);
       gradePass.uniforms.uResolution.value.set(pw, ph);
     },

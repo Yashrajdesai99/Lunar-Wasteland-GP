@@ -83,6 +83,7 @@ export function buildLunarWorld(
   let batchedCount = 0;
   let culledFrustumCount = 0;
   let culledOcclusionCount = 0;
+  let lastBeaconUpdate = -1;
   const worldStats = {
     culledFrustum: 0,
     culledOcclusion: 0,
@@ -768,11 +769,11 @@ export function buildLunarWorld(
     worldRoot.add(pts);
   };
 
-  buildStarLayer(isSoftwareGl ? 2000 : 4400, isSoftwareGl ? 2.4 : 2.1, 0.24, 0.48, 1969, 0.24);
-  buildStarLayer(isSoftwareGl ? 320 : 760, isSoftwareGl ? 3.8 : 3.4, 0.65, 0.55, 1972, 0.42);
+  buildStarLayer(isSoftwareGl ? 900 : 4000, isSoftwareGl ? 2.5 : 2.1, 0.24, 0.48, 1969, 0.24);
+  buildStarLayer(isSoftwareGl ? 160 : 700, isSoftwareGl ? 3.8 : 3.4, 0.65, 0.55, 1972, 0.42);
 
   // Crisp InstancedMesh hero diamond stars (1 draw call)
-  const heroStarCount = isSoftwareGl ? 220 : 520;
+  const heroStarCount = isSoftwareGl ? 120 : 480;
   const heroStarGeo = trackGeom(new THREE.OctahedronGeometry(2.6, 0));
   const heroStarMat = trackMat(
     new THREE.MeshBasicMaterial({
@@ -913,7 +914,9 @@ export function buildLunarWorld(
   sunGroup.add(sunDisc);
 
   // Camera-facing HDR radial corona, subtle Webb/Panavision diffraction spikes & horizontal anamorphic streak
-  const sunFlareGeo = trackGeom(new THREE.PlaneGeometry(1650, 920));
+  const sunFlareGeo = trackGeom(
+    new THREE.PlaneGeometry(isSoftwareGl ? 1180 : 1650, isSoftwareGl ? 680 : 920)
+  );
   const sunFlareMat = trackMat(
     new THREE.ShaderMaterial({
       uniforms: {
@@ -926,7 +929,22 @@ export function buildLunarWorld(
           gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }
       `,
-      fragmentShader: `
+      fragmentShader: isSoftwareGl
+        ? `
+        varying vec2 vUv;
+        void main() {
+          vec2 p = vUv - 0.5;
+          vec2 pa = vec2(p.x * 1.735, p.y);
+          float r = length(pa);
+          float core = exp(-r * r * 1200.0) * 2.2;
+          float corona = exp(-r * 13.5) * 0.82 + exp(-r * 5.0) * 0.18;
+          float anam = exp(-abs(pa.y) * 52.0) * exp(-abs(pa.x) * 2.2) * 0.68;
+          vec3 col = vec3(1.0, 0.96, 0.86) * core + vec3(1.0, 0.78, 0.44) * corona + vec3(0.95, 0.66, 0.34) * anam;
+          float edgeFade = smoothstep(0.5, 0.34, abs(p.x)) * smoothstep(0.5, 0.28, abs(p.y));
+          gl_FragColor = vec4(col * edgeFade, 1.0);
+        }
+      `
+        : `
         uniform float uTime;
         varying vec2 vUv;
         void main() {
@@ -1019,7 +1037,38 @@ export function buildLunarWorld(
           gl_Position = projectionMatrix * viewMatrix * wp;
         }
       `,
-      fragmentShader: `
+      fragmentShader: isSoftwareGl
+        ? `
+        uniform sampler2D uEarthMap;
+        uniform sampler2D uCloudMap;
+        uniform vec3 uSunDir;
+        uniform float uCloudDeltaU;
+        varying vec2 vUv;
+        varying vec3 vNormalW;
+        varying vec3 vViewDirW;
+        void main() {
+          vec3 n = normalize(vNormalW);
+          vec3 v = normalize(vViewDirW);
+          vec3 s = normalize(uSunDir);
+          vec3 albedo = texture2D(uEarthMap, vUv).rgb;
+          float ndl = dot(n, s);
+          float cloudShadow = texture2D(uCloudMap, vec2(fract(vUv.x - uCloudDeltaU + 0.0085), clamp(vUv.y + 0.003, 0.001, 0.999))).a;
+          float dayMask = smoothstep(-0.08, 0.24, ndl);
+          float blueExcess = albedo.b - max(albedo.r * 1.35, albedo.g * 1.05);
+          float oceanMask = smoothstep(0.004, 0.036, blueExcess);
+          vec3 hVec = normalize(s + v);
+          float spec = pow(max(0.0, dot(n, hVec)), 36.0) * oceanMask * (1.0 - cloudShadow * 0.5) * dayMask;
+          float terminator = exp(-pow((ndl + 0.02) / 0.10, 2.0));
+          vec3 duskTint = vec3(1.0, 0.44, 0.16) * terminator * 0.18;
+          vec3 nightBase = mix(albedo * vec3(0.068, 0.118, 0.22), vec3(0.010, 0.028, 0.072), oceanMask * 0.62);
+          vec3 dayCol = albedo * (0.06 + 1.18 * pow(max(0.0, ndl), 0.85)) * (1.0 - cloudShadow * 0.52);
+          dayCol += vec3(0.75, 0.88, 1.0) * spec * 0.6;
+          float limb = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.2);
+          vec3 limbBlue = vec3(0.28, 0.62, 1.0) * limb * (0.28 + 0.72 * dayMask);
+          gl_FragColor = vec4(mix(nightBase, dayCol, dayMask) + duskTint * (1.0 - oceanMask * 0.35) + limbBlue, 1.0);
+        }
+      `
+        : `
         uniform sampler2D uEarthMap;
         uniform sampler2D uCloudMap;
         uniform vec3 uSunDir;
@@ -1604,7 +1653,7 @@ export function buildLunarWorld(
   const terrainCx = circuit.terrainCenterX;
   const terrainCz = circuit.terrainCenterZ;
   const terrainSize = Math.max(1920, Math.ceil((mapSpan + 1150) / 160) * 160);
-  const terrainSegs = isSoftwareGl ? 108 : 164;
+  const terrainSegs = isSoftwareGl ? 76 : 148;
   const terrainGeo = trackGeom(new THREE.PlaneGeometry(terrainSize, terrainSize, terrainSegs, terrainSegs));
   terrainGeo.rotateX(-Math.PI / 2);
   const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
@@ -2022,8 +2071,8 @@ export function buildLunarWorld(
   worldRoot.add(terrainMesh);
 
   // ── 4b. Distant 360° Lunar Mountain Range Ring (Sharp Hadley-Apennine massifs framing Earthrise!) ──
-  const mtnRadSegs = isSoftwareGl ? 180 : 256;
-  const mtnRingSegs = isSoftwareGl ? 18 : 24;
+  const mtnRadSegs = isSoftwareGl ? 120 : 256;
+  const mtnRingSegs = isSoftwareGl ? 12 : 24;
   const mtnInnerR = Math.max(840, mapSpan * 0.68);
   const mtnOuterR = mtnInnerR + 780;
   const mtnCx = terrainCx;
@@ -2445,7 +2494,7 @@ export function buildLunarWorld(
             // Smooth axial falloff from flood lamp lens (uv.y = 1) to sand floor (uv.y = 0)
             float axial = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.88, vUv.y);
             // Drifting suspended lunar dust motes shimmering slowly inside beam
-            float dust = 0.72 + 0.28 * sin(vUv.y * 18.0 - uTime * 1.4 + uPhase + sin(vUv.x * 12.566 + uTime * 0.6));
+            float dust = ${isSoftwareGl ? '0.82 + 0.18 * sin(vUv.y * 14.0 - uTime * 1.2 + uPhase)' : '0.72 + 0.28 * sin(vUv.y * 18.0 - uTime * 1.4 + uPhase + sin(vUv.x * 12.566 + uTime * 0.6))'};
             float alpha = edge * axial * dust * uIntensity;
             gl_FragColor = vec4(uColor * alpha * 1.65, alpha);
           }
@@ -2692,7 +2741,7 @@ export function buildLunarWorld(
     const puffsStart = flareSmokePuffs.length;
     let puffsCount = 0;
     if (withSmoke) {
-      puffsCount = isSoftwareGl ? 2 : 3;
+      puffsCount = isSoftwareGl ? 1 : 2;
       for (let p = 0; p < puffsCount; p++) {
         const puff = new THREE.Mesh(flareSmokeGeo, flareSmokeMat);
         puff.position.copy(tmpWorldAnchor);
@@ -4879,8 +4928,8 @@ export function buildLunarWorld(
           if (edgeMask < 0.01) discard;
 
           vec2 flowUv = vWorldPos.xz * 0.019 + vec2(uTime * 0.032, -uTime * 0.018);
-          float nA = dbFbm(flowUv);
-          float nB = dbFbm(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025));
+          float nA = ${isSoftwareGl ? 'dbNoise(flowUv)' : 'dbFbm(flowUv)'};
+          float nB = ${isSoftwareGl ? 'dbNoise(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025))' : 'dbFbm(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025))'};
           float billow = smoothstep(0.32, 0.80, nA * 0.6 + nB * 0.48);
 
           // Grazing Apollo-sun Mie forward scattering (golden-bone backlit crest vs obsidian underside!)
@@ -4921,7 +4970,7 @@ export function buildLunarWorld(
   placeDustBank(circuit.craterCenter.x - 5, circuit.craterCenter.y - 4, circuit.craterCenter.z - 5, 320, 290, 0.25, 0);
   placeDustBank(circuit.craterCenter.x - 30, circuit.craterCenter.y + 2, circuit.craterCenter.z + 20, 240, 220, -0.4, 0.02);
   // Low drifting haze across Scrap Colony start & flanks
-  const bankColonyCount = isSoftwareGl ? 3 : 6;
+  const bankColonyCount = isSoftwareGl ? 2 : 6;
   for (let i = 0; i < bankColonyCount; i++) {
     const sPos = (i / bankColonyCount) * 185 - 20;
     const smp = circuit.getSampleAtS(((sPos % circuit.totalLength) + circuit.totalLength) % circuit.totalLength);
@@ -4939,7 +4988,7 @@ export function buildLunarWorld(
   const jumpGapSmp = circuit.samples[(circuit.jumpLipIndex + 5) % circuit.samples.length];
   placeDustBank(jumpGapSmp.position.x, jumpGapSmp.position.y - 4.2, jumpGapSmp.position.z, 92, 68, 0.1);
   placeDustBank(jumpGapSmp.position.x - 10, jumpGapSmp.position.y - 1.5, jumpGapSmp.position.z, 68, 52, 0.8);
-  const bpLowCount = isSoftwareGl ? 3 : 6;
+  const bpLowCount = isSoftwareGl ? 2 : 6;
   for (let i = 0; i < bpLowCount; i++) {
     const smp = boneSpireSamples[Math.floor((i / bpLowCount) * boneSpireSamples.length)];
     if (!smp) continue;
@@ -5002,8 +5051,8 @@ export function buildLunarWorld(
   const bowlRaySmp = circuit.getSampleAtS(circuit.totalLength * 0.25);
   const startSign = circuit.config.sunOffset.x >= 0 ? -1 : 1;
   placeGodRay(startSign * 14, 14, -8, 28, 38, 0.28 * -startSign, 0.58 * startSign);
-  placeGodRay(bpEntry.position.x, bpEntry.position.y + 18, bpEntry.position.z, 34, 48, Math.atan2(-bpEntry.right.z, bpEntry.right.x), 0.64 * startSign);
   if (!isSoftwareGl) {
+    placeGodRay(bpEntry.position.x, bpEntry.position.y + 18, bpEntry.position.z, 34, 48, Math.atan2(-bpEntry.right.z, bpEntry.right.x), 0.64 * startSign);
     placeGodRay(circuit.craterCenter.x + startSign * 110, 34, circuit.craterCenter.z - 60, 62, 74, 0.35, 0.62 * startSign);
     placeGodRay(bowlRaySmp.position.x, bowlRaySmp.position.y + 30, bowlRaySmp.position.z, 76, 86, -0.22, 0.60 * startSign);
   }
@@ -5194,7 +5243,7 @@ export function buildLunarWorld(
     })
   );
   const wispRng = mulberry32(4409);
-  const wispCount = isSoftwareGl ? 10 : 18;
+  const wispCount = isSoftwareGl ? 5 : 14;
   for (let i = 0; i < wispCount; i++) {
     const sPos = (i / wispCount) * 145 - 12;
     const smp = circuit.getSampleAtS(((sPos % circuit.totalLength) + circuit.totalLength) % circuit.totalLength);
@@ -5359,27 +5408,26 @@ export function buildLunarWorld(
         }
       }
 
-      // Blinking red aviation warning beacons (crisp pinpoint strobe dots, zero-GC!)
-      let beaconChanged = false;
-      for (let i = 0; i < beaconPositions.length; i++) {
-        const bp = beaconPositions[i];
-        const blink = Math.pow(0.5 + 0.5 * Math.sin(time * 3.4 + bp.phase), 6.0);
-        const sCore = bp.size * (0.34 + blink * 0.54);
-        dummy.position.set(bp.x, bp.y, bp.z);
-        dummy.rotation.set(0, 0, 0);
-        dummy.scale.setScalar(sCore);
-        dummy.updateMatrix();
-        beaconCoreInst.setMatrixAt(i, dummy.matrix);
+      // Blinking red aviation warning beacons (throttled to ~16 Hz to avoid per-frame GPU buffer uploads)
+      if (beaconPositions.length > 0 && (lastBeaconUpdate < 0 || time - lastBeaconUpdate >= 0.06)) {
+        lastBeaconUpdate = time;
+        for (let i = 0; i < beaconPositions.length; i++) {
+          const bp = beaconPositions[i];
+          const blink = Math.pow(0.5 + 0.5 * Math.sin(time * 3.4 + bp.phase), 6.0);
+          const sCore = bp.size * (0.34 + blink * 0.54);
+          dummy.position.set(bp.x, bp.y, bp.z);
+          dummy.rotation.set(0, 0, 0);
+          dummy.scale.setScalar(sCore);
+          dummy.updateMatrix();
+          beaconCoreInst.setMatrixAt(i, dummy.matrix);
 
-        if (cameraPos) {
-          dummy.lookAt(cameraPos.x, cameraPos.y, cameraPos.z);
+          if (cameraPos) {
+            dummy.lookAt(cameraPos.x, cameraPos.y, cameraPos.z);
+          }
+          dummy.scale.setScalar(bp.size * (0.18 + blink * 0.72));
+          dummy.updateMatrix();
+          beaconHaloInst.setMatrixAt(i, dummy.matrix);
         }
-        dummy.scale.setScalar(bp.size * (0.18 + blink * 0.72));
-        dummy.updateMatrix();
-        beaconHaloInst.setMatrixAt(i, dummy.matrix);
-        beaconChanged = true;
-      }
-      if (beaconChanged) {
         beaconCoreInst.instanceMatrix.needsUpdate = true;
         beaconHaloInst.instanceMatrix.needsUpdate = true;
       }

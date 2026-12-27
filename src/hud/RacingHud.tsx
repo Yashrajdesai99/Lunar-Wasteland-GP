@@ -262,7 +262,7 @@ export function RacingHud({
             style={{ left: `${m.sx.toFixed(1)}px`, top: `${m.sy.toFixed(1)}px` }}
           >
             <div
-              className={`bg-[#0D0A08]/88 backdrop-blur-[2px] px-1.5 py-0.5 flex items-center gap-1.5 whitespace-nowrap border ${
+              className={`bg-[#0D0A08]/92 px-1.5 py-0.5 flex items-center gap-1.5 whitespace-nowrap border ${
                 m.revenge ? 'border-[#C75B21] revenge-pulse' : 'border-[#EFE6D4]/28'
               }`}
             >
@@ -289,7 +289,7 @@ export function RacingHud({
 
       {/* ── TOP ROW: Position / Lap / Sector (Left) & Clock / Utility Controls (Right) ── */}
       <div className="flex items-start justify-between gap-4">
-        <div className="flex items-center gap-3.5 sm:gap-5 bg-[#0D0A08]/62 backdrop-blur-[6px] border border-[#EFE6D4]/18 px-3 sm:px-4 py-1.5 corner-ticks-subtle">
+        <div className="flex items-center gap-3.5 sm:gap-5 bg-[#0D0A08]/84 border border-[#EFE6D4]/18 px-3 sm:px-4 py-1.5 corner-ticks-subtle">
           <div className="flex flex-col">
             <span className="text-[10px] font-mono-hud tracking-[0.22em] text-[#EFE6D4]/70 leading-none">
               POS
@@ -337,7 +337,7 @@ export function RacingHud({
         {/* Right: FPS Counter (optional) + Race Clock + Crisp Single-Stroke Utility Buttons */}
         <div className="flex items-start gap-2.5 sm:gap-4">
           {hud.showFps && (
-            <div className="flex flex-col items-end bg-[#0D0A08]/72 backdrop-blur-[6px] border border-[#F2C200]/35 px-2.5 py-1.5">
+            <div className="flex flex-col items-end bg-[#0D0A08]/86 border border-[#F2C200]/35 px-2.5 py-1.5">
               <span className="text-[9px] font-mono-hud tracking-[0.2em] text-[#EFE6D4]/68 leading-none">
                 {hud.qualityTier.toUpperCase()}
               </span>
@@ -349,7 +349,7 @@ export function RacingHud({
               </div>
             </div>
           )}
-          <div className="hidden sm:flex flex-col items-end bg-[#0D0A08]/62 backdrop-blur-[6px] border border-[#EFE6D4]/18 px-3 py-1.5">
+          <div className="hidden sm:flex flex-col items-end bg-[#0D0A08]/84 border border-[#EFE6D4]/18 px-3 py-1.5">
             <div className="flex items-baseline gap-2">
               <span className="text-[10px] font-mono-hud tracking-[0.18em] text-[#EFE6D4]/68">RACE</span>
               <span className="font-mono-hud text-lg font-bold text-[#EFE6D4] tabular-nums leading-none">
@@ -375,10 +375,10 @@ export function RacingHud({
               aria-label="Toggle tactical map (Tab)"
               aria-pressed={mapOpen}
               title="Tactical Map [TAB]"
-              className={`wasteland-btn w-9 h-9 border flex items-center justify-center backdrop-blur-sm ${
+              className={`wasteland-btn w-9 h-9 border flex items-center justify-center ${
                 mapOpen
                   ? 'bg-[#F2C200] border-[#F2C200] text-[#0D0A08]'
-                  : 'bg-[#0D0A08]/80 border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200]'
+                  : 'bg-[#0D0A08]/88 border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200]'
               }`}
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-current" strokeWidth="2" aria-hidden="true">
@@ -396,7 +396,7 @@ export function RacingHud({
               }}
               aria-label="Cycle camera view (C)"
               title="Camera [C]"
-              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/80 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center backdrop-blur-sm"
+              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/88 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center"
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-current" strokeWidth="2" aria-hidden="true">
                 <path d="M23 7l-7 5 7 5V7z" />
@@ -412,7 +412,7 @@ export function RacingHud({
               }}
               aria-label="Reset car to track (R)"
               title="Reset [R]"
-              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/80 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center backdrop-blur-sm"
+              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/88 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center"
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-current" strokeWidth="2" aria-hidden="true">
                 <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
@@ -428,7 +428,7 @@ export function RacingHud({
               }}
               aria-label={hud.muted ? 'Unmute audio (M)' : 'Mute audio (M)'}
               title="Mute [M]"
-              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/80 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center backdrop-blur-sm"
+              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/88 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center"
             >
               {hud.muted ? (
                 <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-[#C75B21]" strokeWidth="2" aria-hidden="true">
@@ -452,7 +452,7 @@ export function RacingHud({
               }}
               aria-label="Pause race (P)"
               title="Pause [P]"
-              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/80 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center backdrop-blur-sm"
+              className="wasteland-btn w-9 h-9 bg-[#0D0A08]/88 border border-[#EFE6D4]/28 hover:border-[#F2C200] text-[#EFE6D4] hover:text-[#F2C200] flex items-center justify-center"
             >
               <svg viewBox="0 0 24 24" className="w-4 h-4 fill-current" aria-hidden="true">
                 <rect x="6" y="4" width="4" height="16" />
@@ -761,7 +761,7 @@ export function RacingHud({
       {/* Expandable Apollo Tactical Full-Map Overlay (Tab or click minimap/map button) */}
       {mapOpen && circuit && (
         <div
-          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center p-4 sm:p-8 bg-[#0D0A08]/72 backdrop-blur-[5px]"
+          className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center p-4 sm:p-8 bg-[#0D0A08]/84"
           role="dialog"
           aria-modal="false"
           aria-label={`${activeMapMeta.name} tactical track map`}

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BotArchetype } from '../game/types';
 import type { ProceduralTexturePack } from '../visuals/textures';
 
@@ -44,6 +45,8 @@ export interface WarCarOptions {
   archetype?: BotArchetype | 'player';
   textures: ProceduralTexturePack;
   isPlayer?: boolean;
+  enableBoostLight?: boolean;
+  lightweightShaders?: boolean;
 }
 
 // ── Shared module-level caches (zero leaked geometries/textures across paint swaps) ──
@@ -290,7 +293,7 @@ function getTireLatheGeometry(radius: number, width: number): THREE.LatheGeometr
     new THREE.Vector2(rRim + 0.03, hw * 0.9),
     new THREE.Vector2(rRim, hw * 0.78),
   ];
-  const geo = new THREE.LatheGeometry(pts, 36);
+  const geo = new THREE.LatheGeometry(pts, 22);
   geo.rotateZ(Math.PI / 2);
   geo.computeVertexNormals();
   quantizeCarGeometry(geo);
@@ -414,6 +417,75 @@ function createRivetCollector(): RivetCollector {
  * deep-dish forged barrel, 6 sculpted spokes, beadlock ring + instanced hex bolts,
  * spiked hub cap, and a separate glowing slotted brake rotor!
  */
+function mergeStaticGroupByMaterial(
+  group: THREE.Group,
+  excluded?: Set<THREE.Object3D>
+): void {
+  const staticByMat = new Map<THREE.Material, THREE.Mesh[]>();
+  for (let i = 0; i < group.children.length; i++) {
+    const ch = group.children[i];
+    if (
+      ch instanceof THREE.Mesh &&
+      !(ch instanceof THREE.InstancedMesh) &&
+      !Array.isArray(ch.material) &&
+      (!excluded || !excluded.has(ch)) &&
+      ch.children.length === 0 &&
+      ch.geometry.attributes.position &&
+      ch.geometry.attributes.normal &&
+      ch.geometry.attributes.uv
+    ) {
+      const list = staticByMat.get(ch.material);
+      if (list) list.push(ch);
+      else staticByMat.set(ch.material, [ch]);
+    }
+  }
+  staticByMat.forEach((meshes, mat) => {
+    if (meshes.length < 2) return;
+    const geos: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < meshes.length; i++) {
+      const m = meshes[i];
+      m.updateMatrix();
+      const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      for (const attrName of ['position', 'normal', 'uv'] as const) {
+        const attr = g.attributes[attrName];
+        if (!attr) continue;
+        if (!(attr instanceof THREE.BufferAttribute) || !(attr.array instanceof Float32Array)) {
+          const itemSize = attr.itemSize;
+          const out = new Float32Array(attr.count * itemSize);
+          for (let k = 0; k < attr.count; k++) {
+            out[k * itemSize] = attr.getX(k);
+            if (itemSize > 1) out[k * itemSize + 1] = attr.getY(k);
+            if (itemSize > 2) out[k * itemSize + 2] = attr.getZ(k);
+          }
+          g.setAttribute(attrName, new THREE.BufferAttribute(out, itemSize));
+        }
+      }
+      g.applyMatrix4(m.matrix);
+      for (const key of Object.keys(g.attributes)) {
+        if (key !== 'position' && key !== 'normal' && key !== 'uv') {
+          g.deleteAttribute(key);
+        }
+      }
+      geos.push(g);
+    }
+    const merged = mergeGeometries(geos, false);
+    for (let i = 0; i < geos.length; i++) geos[i].dispose();
+    if (!merged) return;
+    let anyCast = false;
+    let anyRecv = false;
+    for (let i = 0; i < meshes.length; i++) {
+      if (meshes[i].castShadow) anyCast = true;
+      if (meshes[i].receiveShadow) anyRecv = true;
+      group.remove(meshes[i]);
+    }
+    quantizeCarGeometry(merged);
+    const batch = new THREE.Mesh(merged, mat);
+    batch.castShadow = anyCast;
+    batch.receiveShadow = anyRecv;
+    group.add(batch);
+  });
+}
+
 function createHeroWheel(
   radius: number,
   width: number,
@@ -427,7 +499,8 @@ function createHeroWheel(
     iron: THREE.Material;
     rotor: THREE.Material;
   },
-  lod0Out?: THREE.Object3D[]
+  lod0Out?: THREE.Object3D[],
+  lightweight = false
 ): THREE.Group {
   const g = new THREE.Group();
 
@@ -493,7 +566,9 @@ function createHeroWheel(
   const spokeGeo = new THREE.BoxGeometry(0.058, radius * 0.88, radius * 0.125);
   const beadGeo = new THREE.TorusGeometry(radius * 0.535, radius * 0.058, 7, 18);
   const boltCount = 10;
-  const beadBolts = new THREE.InstancedMesh(sharedLugBoltGeo, mats.chrome, boltCount * 2);
+  const beadBolts = lightweight
+    ? null
+    : new THREE.InstancedMesh(sharedLugBoltGeo, mats.chrome, boltCount * 2);
   let bi = 0;
   for (const side of [-1, 1]) {
     const faceX = side * (width * 0.34);
@@ -509,22 +584,26 @@ function createHeroWheel(
     bead.position.x = side * (width * 0.44);
     g.add(bead);
 
-    for (let b = 0; b < boltCount; b++) {
-      const ba = (b / boltCount) * Math.PI * 2;
-      _tmpPos.set(
-        side * (width * 0.49),
-        Math.sin(ba) * radius * 0.535,
-        Math.cos(ba) * radius * 0.535
-      );
-      _tmpQuat.identity();
-      _tmpScale.setScalar(isRear ? 1.1 : 0.82);
-      _tmpMat.compose(_tmpPos, _tmpQuat, _tmpScale);
-      beadBolts.setMatrixAt(bi++, _tmpMat);
+    if (beadBolts) {
+      for (let b = 0; b < boltCount; b++) {
+        const ba = (b / boltCount) * Math.PI * 2;
+        _tmpPos.set(
+          side * (width * 0.49),
+          Math.sin(ba) * radius * 0.535,
+          Math.cos(ba) * radius * 0.535
+        );
+        _tmpQuat.identity();
+        _tmpScale.setScalar(isRear ? 1.1 : 0.82);
+        _tmpMat.compose(_tmpPos, _tmpQuat, _tmpScale);
+        beadBolts.setMatrixAt(bi++, _tmpMat);
+      }
     }
   }
-  beadBolts.instanceMatrix.needsUpdate = true;
-  g.add(beadBolts);
-  if (lod0Out) lod0Out.push(beadBolts);
+  if (beadBolts) {
+    beadBolts.instanceMatrix.needsUpdate = true;
+    g.add(beadBolts);
+    if (lod0Out) lod0Out.push(beadBolts);
+  }
 
   // Spiked axle center hub cap
   const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.145, radius * 0.21, width + 0.16, 8), mats.rim);
@@ -537,6 +616,9 @@ function createHeroWheel(
     capSpike.position.x = side * (width * 0.5 + 0.165);
     g.add(capSpike);
   }
+
+  // Merge barrel+rotorHat, 6 spokes+hub, 2 beads, and 2 capSpikes into 1 draw call per material (~220 fewer draw calls across 6 cars!)
+  mergeStaticGroupByMaterial(g);
 
   return g;
 }
@@ -1060,6 +1142,7 @@ function createZoomieFlameMaterial(): THREE.ShaderMaterial {
 
 export function buildWarCar(opts: WarCarOptions): WarCarRig {
   const { bodyHex, accentHex, number, textures } = opts;
+  const lightweight = Boolean(opts.lightweightShaders);
   const archetype = opts.archetype ?? 'player';
 
   const root = new THREE.Group();
@@ -1119,53 +1202,80 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   const [ccAmt, ccRough, flakeAmt] = clearcoatByArch[archetype];
   const isDarkPaint = bodyHex.toLowerCase() === '#26211e' || bodyHex.toLowerCase() === '#413834';
 
-  const bodyMat = new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(bodyHex),
-    map: textures.paintWearMap,
-    normalMap: textures.paintWearNormal,
-    normalScale: new THREE.Vector2(0.42, 0.42),
-    roughnessMap: textures.paintWearRoughness,
-    roughness: 1.0,
-    metalnessMap: textures.paintWearMetalness,
-    metalness: 1.0,
-    aoMap: textures.paintWearAO,
-    aoMapIntensity: 0.68,
-    clearcoat: ccAmt,
-    clearcoatRoughness: ccRough,
-    specularIntensity: 0.56,
-    specularColor: new THREE.Color(0xefe2cc),
-    envMapIntensity: 0.58,
-  });
-  applyWeatheringShader(bodyMat, {
-    dustAmt: 0.38,
-    aoAmt: 0.44,
-    flakeAmt,
-    edgeWearAmt: archetype === 'clean_killer' ? 0.55 : 0.92,
-    rimAmt: isDarkPaint ? 0.36 : 0.28,
-    wellAoAmt: 0.56,
-    splatterAmt: 0.85,
-    frontAxleZ: archFrontAxleZ,
-    rearAxleZ: archRearAxleZ,
-    isChassisSpace: true,
-  });
+  const bodyMat = lightweight
+    ? new THREE.MeshStandardMaterial({
+        color: new THREE.Color(bodyHex),
+        map: textures.paintWearMap,
+        normalMap: textures.paintWearNormal,
+        normalScale: new THREE.Vector2(0.42, 0.42),
+        roughnessMap: textures.paintWearRoughness,
+        roughness: 1.0,
+        metalnessMap: textures.paintWearMetalness,
+        metalness: 1.0,
+        aoMap: textures.paintWearAO,
+        aoMapIntensity: 0.68,
+        envMapIntensity: 0.58,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: new THREE.Color(bodyHex),
+        map: textures.paintWearMap,
+        normalMap: textures.paintWearNormal,
+        normalScale: new THREE.Vector2(0.42, 0.42),
+        roughnessMap: textures.paintWearRoughness,
+        roughness: 1.0,
+        metalnessMap: textures.paintWearMetalness,
+        metalness: 1.0,
+        aoMap: textures.paintWearAO,
+        aoMapIntensity: 0.68,
+        clearcoat: ccAmt,
+        clearcoatRoughness: ccRough,
+        specularIntensity: 0.56,
+        specularColor: new THREE.Color(0xefe2cc),
+        envMapIntensity: 0.58,
+      });
+  if (!lightweight) {
+    applyWeatheringShader(bodyMat, {
+      dustAmt: 0.38,
+      aoAmt: 0.44,
+      flakeAmt,
+      edgeWearAmt: archetype === 'clean_killer' ? 0.55 : 0.92,
+      rimAmt: isDarkPaint ? 0.36 : 0.28,
+      wellAoAmt: 0.56,
+      splatterAmt: 0.85,
+      frontAxleZ: archFrontAxleZ,
+      rearAxleZ: archRearAxleZ,
+      isChassisSpace: true,
+    });
+  }
 
-  const accentMat = new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(accentHex),
-    map: textures.paintWearMap,
-    roughnessMap: textures.paintWearRoughness,
-    roughness: 0.9,
-    metalness: 0.18,
-    clearcoat: 0.22,
-    clearcoatRoughness: 0.5,
-    envMapIntensity: 0.58,
-  });
-  applyWeatheringShader(accentMat, {
-    dustAmt: 0.24,
-    aoAmt: 0.32,
-    edgeWearAmt: 0.72,
-    rimAmt: 0.24,
-    isChassisSpace: true,
-  });
+  const accentMat = lightweight
+    ? new THREE.MeshStandardMaterial({
+        color: new THREE.Color(accentHex),
+        map: textures.paintWearMap,
+        roughnessMap: textures.paintWearRoughness,
+        roughness: 0.9,
+        metalness: 0.2,
+        envMapIntensity: 0.58,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: new THREE.Color(accentHex),
+        map: textures.paintWearMap,
+        roughnessMap: textures.paintWearRoughness,
+        roughness: 0.9,
+        metalness: 0.18,
+        clearcoat: 0.22,
+        clearcoatRoughness: 0.5,
+        envMapIntensity: 0.58,
+      });
+  if (!lightweight) {
+    applyWeatheringShader(accentMat, {
+      dustAmt: 0.24,
+      aoAmt: 0.32,
+      edgeWearAmt: 0.72,
+      rimAmt: 0.24,
+      isChassisSpace: true,
+    });
+  }
 
   const armorMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -1180,17 +1290,19 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     aoMapIntensity: 0.88,
     envMapIntensity: 0.52,
   });
-  applyWeatheringShader(armorMat, {
-    dustAmt: 0.36,
-    aoAmt: 0.46,
-    edgeWearAmt: 1.05,
-    rimAmt: 0.3,
-    wellAoAmt: 0.48,
-    splatterAmt: 0.78,
-    frontAxleZ: archFrontAxleZ,
-    rearAxleZ: archRearAxleZ,
-    isChassisSpace: true,
-  });
+  if (!lightweight) {
+    applyWeatheringShader(armorMat, {
+      dustAmt: 0.36,
+      aoAmt: 0.46,
+      edgeWearAmt: 1.05,
+      rimAmt: 0.3,
+      wellAoAmt: 0.48,
+      splatterAmt: 0.78,
+      frontAxleZ: archFrontAxleZ,
+      rearAxleZ: archRearAxleZ,
+      isChassisSpace: true,
+    });
+  }
 
   // Per-car heat-reactive exhaust manifold & zoomie-pipe material (dull steel -> cherry -> molten orange!)
   const exhaustHeatMat = new THREE.MeshStandardMaterial({
@@ -1206,13 +1318,15 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     emissiveIntensity: 0,
     envMapIntensity: 0.68,
   });
-  applyWeatheringShader(exhaustHeatMat, {
-    dustAmt: 0.08,
-    aoAmt: 0.14,
-    edgeWearAmt: 0.35,
-    rimAmt: 0.26,
-    isChassisSpace: false,
-  });
+  if (!lightweight) {
+    applyWeatheringShader(exhaustHeatMat, {
+      dustAmt: 0.08,
+      aoAmt: 0.14,
+      edgeWearAmt: 0.35,
+      rimAmt: 0.26,
+      isChassisSpace: false,
+    });
+  }
 
   // Per-car glowing carbon soot exhaust rim material
   const sootRingMat = new THREE.MeshStandardMaterial({
@@ -1273,14 +1387,16 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     metalness: 0.84,
     envMapIntensity: 0.58,
   });
-  applyWeatheringShader(darkIronMat, {
-    dustAmt: 0.26,
-    aoAmt: 0.42,
-    edgeWearAmt: 0.85,
-    rimAmt: 0.34,
-    splatterAmt: 0.5,
-    isChassisSpace: true,
-  });
+  if (!lightweight) {
+    applyWeatheringShader(darkIronMat, {
+      dustAmt: 0.26,
+      aoAmt: 0.42,
+      edgeWearAmt: 0.85,
+      rimAmt: 0.34,
+      splatterAmt: 0.5,
+      isChassisSpace: true,
+    });
+  }
 
   const rivetChromeMat = new THREE.MeshStandardMaterial({
     color: 0xc8beb2,
@@ -1307,27 +1423,45 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     envMapIntensity: 0.65,
   });
 
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0b1016,
-    map: getWindshieldGrimeTexture(),
-    transparent: true,
-    opacity: 0.46,
-    depthWrite: false,
-    roughness: 0.28,
-    metalness: 0.12,
-    clearcoat: 0.28,
-    clearcoatRoughness: 0.36,
-    envMapIntensity: 0.58,
-  });
+  const glassMat = lightweight
+    ? new THREE.MeshStandardMaterial({
+        color: 0x0b1016,
+        map: getWindshieldGrimeTexture(),
+        transparent: true,
+        opacity: 0.48,
+        depthWrite: false,
+        roughness: 0.28,
+        metalness: 0.18,
+        envMapIntensity: 0.58,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: 0x0b1016,
+        map: getWindshieldGrimeTexture(),
+        transparent: true,
+        opacity: 0.46,
+        depthWrite: false,
+        roughness: 0.28,
+        metalness: 0.12,
+        clearcoat: 0.28,
+        clearcoatRoughness: 0.36,
+        envMapIntensity: 0.58,
+      });
 
-  const sideGlassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0c1116,
-    roughness: 0.28,
-    metalness: 0.26,
-    clearcoat: 0.26,
-    clearcoatRoughness: 0.36,
-    envMapIntensity: 0.58,
-  });
+  const sideGlassMat = lightweight
+    ? new THREE.MeshStandardMaterial({
+        color: 0x0c1116,
+        roughness: 0.28,
+        metalness: 0.32,
+        envMapIntensity: 0.58,
+      })
+    : new THREE.MeshPhysicalMaterial({
+        color: 0x0c1116,
+        roughness: 0.28,
+        metalness: 0.26,
+        clearcoat: 0.26,
+        clearcoatRoughness: 0.36,
+        envMapIntensity: 0.58,
+      });
 
   const numDecalTex = textures.carNumberDecal(number, bodyHex, accentHex);
   const decalMat = new THREE.MeshStandardMaterial({
@@ -1372,27 +1506,29 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     iron: darkIronMat,
     rotor: brakeRotorMat,
   };
-  applyWeatheringShader(wheelMats.tire, {
-    dustAmt: 0.0,
-    aoAmt: 0.14,
-    edgeWearAmt: 0.0,
-    rimAmt: 0.2,
-    isChassisSpace: false,
-  });
-  applyWeatheringShader(wheelMats.rim, {
-    dustAmt: 0.0,
-    aoAmt: 0.12,
-    edgeWearAmt: 0.52,
-    rimAmt: 0.26,
-    isChassisSpace: false,
-  });
-  applyWeatheringShader(wheelMats.bead, {
-    dustAmt: 0.0,
-    aoAmt: 0.08,
-    edgeWearAmt: 0.58,
-    rimAmt: 0.24,
-    isChassisSpace: false,
-  });
+  if (!lightweight) {
+    applyWeatheringShader(wheelMats.tire, {
+      dustAmt: 0.0,
+      aoAmt: 0.14,
+      edgeWearAmt: 0.0,
+      rimAmt: 0.2,
+      isChassisSpace: false,
+    });
+    applyWeatheringShader(wheelMats.rim, {
+      dustAmt: 0.0,
+      aoAmt: 0.12,
+      edgeWearAmt: 0.52,
+      rimAmt: 0.26,
+      isChassisSpace: false,
+    });
+    applyWeatheringShader(wheelMats.bead, {
+      dustAmt: 0.0,
+      aoAmt: 0.08,
+      edgeWearAmt: 0.58,
+      rimAmt: 0.24,
+      isChassisSpace: false,
+    });
+  }
 
   // Helper to attach a riveted armor panel whose raised studs batch into the single car InstancedMesh
   const makeRivetedPlate = (
@@ -1618,13 +1754,19 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     }
 
     // NITRO ADDICT signature: exposed TWIN oversized gold/cadmium NOS bottles + anodized blue valves & lines!
-    const nosBodyMat = new THREE.MeshPhysicalMaterial({
-      color: 0xe6b400,
-      roughness: 0.22,
-      metalness: 0.86,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.1,
-    });
+    const nosBodyMat = lightweight
+      ? new THREE.MeshStandardMaterial({
+          color: 0xe6b400,
+          roughness: 0.22,
+          metalness: 0.86,
+        })
+      : new THREE.MeshPhysicalMaterial({
+          color: 0xe6b400,
+          roughness: 0.22,
+          metalness: 0.86,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.1,
+        });
     const valveMat = new THREE.MeshStandardMaterial({ color: 0x1c78e6, roughness: 0.3, metalness: 0.85 });
     const nosGeo = new THREE.CylinderGeometry(0.24, 0.24, 1.48, 14);
     const domeGeo = new THREE.SphereGeometry(0.24, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2);
@@ -2263,7 +2405,10 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   };
   buildRearThrusters();
 
-  const boostLight = opts.isPlayer ? new THREE.PointLight(0x3ba8ff, 0, 24, 1.55) : null;
+  const boostLight =
+    opts.isPlayer && opts.enableBoostLight !== false
+      ? new THREE.PointLight(0x3ba8ff, 0, 24, 1.55)
+      : null;
   if (boostLight) {
     boostLight.position.set(0, bodyLift + 1.05, hullL * 0.5 + 1.45);
     chassis.add(boostLight);
@@ -2528,7 +2673,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
     chassis.add(jGrp);
   }
   if (archetype !== 'blocker' && archetype !== 'nitro_addict') {
-    const spare = createHeroWheel(0.42, 0.24, false, wheelMats, lod0Only);
+    const spare = createHeroWheel(0.42, 0.24, false, wheelMats, lod0Only, lightweight);
     spare.rotation.set(0.32, 0, Math.PI / 2);
     spare.position.set(0.32, bodyLift + 0.94, 2.02);
     chassis.add(spare);
@@ -2767,7 +2912,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   for (const side of [-1, 1]) {
     const pivot = new THREE.Group();
     pivot.position.set(side * frontTrack, frontRadius, frontAxleZ);
-    const wheel = createHeroWheel(frontRadius, 0.38, false, wheelMats, lod0Only);
+    const wheel = createHeroWheel(frontRadius, 0.38, false, wheelMats, lod0Only, lightweight);
     wheel.name = 'spinMesh';
     pivot.add(wheel);
     // Stationary brake caliper straddling the glowing rotor inside rim
@@ -2783,7 +2928,7 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   const rearZPositions = archetype === 'blocker' ? [0.98, 2.52] : [rearAxleZ];
   for (const rz of rearZPositions) {
     for (const side of [-1, 1]) {
-      const rGroup = createHeroWheel(rearRadius, 0.84, true, wheelMats, lod0Only);
+      const rGroup = createHeroWheel(rearRadius, 0.84, true, wheelMats, lod0Only, lightweight);
       rGroup.position.set(side * rearTrack, rearRadius, rz);
       root.add(rGroup);
       rearWheels.push(rGroup);
@@ -2798,6 +2943,26 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   // Register close-up blower/pulley/flap micro-detail for LOD 2 hiding (>105m)
   for (let i = 0; i < scoopFlaps.length; i++) lod1AndUp.push(scoopFlaps[i]);
   for (let i = 0; i < pulleys.length; i++) lod1AndUp.push(pulleys[i]);
+
+  // Safe static mesh batcher: merges direct static Mesh children of chassis sharing exact material
+  // (collapses ~700 car draw calls across 6 rigs down to ~180 while preserving every animated/LOD part!)
+  const dynamicOrLodMeshes = new Set<THREE.Object3D>([
+    flagMesh,
+    goodHeadlight,
+    goodCone,
+    dimCone,
+    ...scoopFlaps,
+    ...pulleys,
+    ...exhaustFlames,
+    ...thrusterFlames,
+    ...brakeLights,
+    ...looseArmor,
+    ...lod0Only,
+    ...lod1AndUp,
+  ]);
+  if (hoodArmorPanel) dynamicOrLodMeshes.add(hoodArmorPanel);
+
+  mergeStaticGroupByMaterial(chassis, dynamicOrLodMeshes);
 
   // ── 14. Zero-GC Stateful Animation Closure ──
   let rattlePhase = 0;
@@ -3007,18 +3172,20 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         boostLight.intensity = boostPower > 0.02 ? (18 + Math.sin(time * 48) * 5) * boostPower : 0;
       }
 
-      // Upgraded tattered battle-flag wave (primary traveling wave + secondary whip harmonic!)
-      const waveSpeed = 8.2 + speedMs * 0.48 + (airborne ? 6.0 : 0);
-      const waveAmp = 0.058 + Math.min(0.19, speedMs * 0.0046);
-      for (let i = 0; i < flagPosAttr.count; i++) {
-        const dist = flagBaseX[i];
-        const vy = flagBaseY[i];
-        const primary = Math.sin(time * waveSpeed - dist * 4.1) * waveAmp;
-        const secondary = Math.sin(time * (waveSpeed * 2.15) - dist * 8.6 + vy * 3.4) * waveAmp * 0.34;
-        const tipWhip = Math.cos(time * (waveSpeed * 1.4) + vy * 2.2) * 0.022 * dist * dist;
-        flagPosAttr.setZ(i, (primary + secondary) * dist + tipWhip);
+      // Upgraded tattered battle-flag wave (skip CPU vertex upload beyond 48m LOD0!)
+      if (lastLodTier <= 0) {
+        const waveSpeed = 8.2 + speedMs * 0.48 + (airborne ? 6.0 : 0);
+        const waveAmp = 0.058 + Math.min(0.19, speedMs * 0.0046);
+        for (let i = 0; i < flagPosAttr.count; i++) {
+          const dist = flagBaseX[i];
+          const vy = flagBaseY[i];
+          const primary = Math.sin(time * waveSpeed - dist * 4.1) * waveAmp;
+          const secondary = Math.sin(time * (waveSpeed * 2.15) - dist * 8.6 + vy * 3.4) * waveAmp * 0.34;
+          const tipWhip = Math.cos(time * (waveSpeed * 1.4) + vy * 2.2) * 0.022 * dist * dist;
+          flagPosAttr.setZ(i, (primary + secondary) * dist + tipWhip);
+        }
+        flagPosAttr.needsUpdate = true;
       }
-      flagPosAttr.needsUpdate = true;
 
       // Crisp rear HDR LED brake bar pop (calibrated to avoid tail-panel washout!)
       for (let i = 0; i < brakeLights.length; i++) {

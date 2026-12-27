@@ -62,6 +62,7 @@ export interface GameEngineCallbacks {
   onBestRecord: (raceTime: number | null, lapTime: number | null, mapId: MapId) => void;
   onVehicleStatus?: (status: { loading: boolean; progress: number; error: string | null }) => void;
   onBootProgress?: (p: BootProgress) => void;
+  onResolvedQuality?: (tier: QualityTier, graphics: GraphicsSettings) => void;
 }
 
 type WorldUpdateWithCamera = (
@@ -287,6 +288,14 @@ export class LunarGameEngine {
   // Input state (keyboard + mobile touch)
   private keys = new Set<string>();
   private lastSteerDir: -1 | 0 | 1 = 0;
+  private cachedFrameInput: InputState = {
+    throttle: 0,
+    brake: 0,
+    steer: 0,
+    drift: false,
+    boost: false,
+    resetPressed: false,
+  };
   private padPrevPause = false;
   private padPrevCam = false;
   private padPrevReset = false;
@@ -453,6 +462,7 @@ export class LunarGameEngine {
         showFps: this.graphicsSettings.showFps,
         fpsCap: this.graphicsSettings.fpsCap,
       };
+      this.callbacks.onResolvedQuality?.(autoTier, { ...this.graphicsSettings });
     }
 
     this.scene = new THREE.Scene();
@@ -480,8 +490,9 @@ export class LunarGameEngine {
     this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
-    this.sunLight.shadow.mapSize.width = 2048;
-    this.sunLight.shadow.mapSize.height = 2048;
+    const baseShadowSize = this.handle.isIntegratedGpu || this.isAndroid ? 1024 : 2048;
+    this.sunLight.shadow.mapSize.width = baseShadowSize;
+    this.sunLight.shadow.mapSize.height = baseShadowSize;
     const d = 96;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
@@ -501,27 +512,30 @@ export class LunarGameEngine {
     this.earthRimLight = earthRim;
     this.scene.add(earthRim);
 
-    // Garage showcase key/rim rig (smoothly fades to zero & disables outside 'title' / 'select')
-    this.showroomKey = new THREE.SpotLight(0xffd8ad, 0, 26, Math.PI / 4.8, 0.84, 1.7);
-    this.showroomKey.castShadow = false;
-    this.showroomKey.visible = false;
-    this.scene.add(this.showroomKey);
-    this.scene.add(this.showroomKey.target);
+    // Garage showcase key/rim rig (discrete GPUs only — keeps 0 dynamic Point/SpotLights on integrated GPUs
+    // so every PBR material compiles leaner and avoids race-start shader stalls!)
+    if (!this.handle.isSoftwareGl && !this.handle.isIntegratedGpu) {
+      this.showroomKey = new THREE.SpotLight(0xffd8ad, 0, 26, Math.PI / 4.8, 0.84, 1.7);
+      this.showroomKey.castShadow = false;
+      this.showroomKey.visible = false;
+      this.scene.add(this.showroomKey);
+      this.scene.add(this.showroomKey.target);
 
-    this.showroomRim = new THREE.PointLight(0xe66d2e, 0, 19, 1.9);
-    this.showroomRim.castShadow = false;
-    this.showroomRim.visible = false;
-    this.scene.add(this.showroomRim);
+      this.showroomRim = new THREE.PointLight(0xe66d2e, 0, 19, 1.9);
+      this.showroomRim.castShadow = false;
+      this.showroomRim.visible = false;
+      this.scene.add(this.showroomRim);
 
-    this.showroomCoolFill = new THREE.PointLight(0x6ea6f0, 0, 22, 1.8);
-    this.showroomCoolFill.castShadow = false;
-    this.showroomCoolFill.visible = false;
-    this.scene.add(this.showroomCoolFill);
+      this.showroomCoolFill = new THREE.PointLight(0x6ea6f0, 0, 22, 1.8);
+      this.showroomCoolFill.castShadow = false;
+      this.showroomCoolFill.visible = false;
+      this.scene.add(this.showroomCoolFill);
 
-    this.showroomAccent = new THREE.PointLight(0xf2c200, 0, 16, 1.95);
-    this.showroomAccent.castShadow = false;
-    this.showroomAccent.visible = false;
-    this.scene.add(this.showroomAccent);
+      this.showroomAccent = new THREE.PointLight(0xf2c200, 0, 16, 1.95);
+      this.showroomAccent.castShadow = false;
+      this.showroomAccent.visible = false;
+      this.scene.add(this.showroomAccent);
+    }
 
     // KTX2Loader + MeshoptDecoder runtime pipeline (detects ASTC / BC7 / ETC2 / DXT)
     if (this.handle.backend === 'webgl2' && this.handle.renderer instanceof THREE.WebGLRenderer) {
@@ -587,7 +601,7 @@ export class LunarGameEngine {
             }
           },
           parent: this.scene,
-          shadowMapSize: this.isAndroid ? 1024 : 2048,
+          shadowMapSize: this.isAndroid ? 1024 : 1024,
           lightDirection: lightDir,
           lightIntensity: mapPal.sunIntensity,
           camera: this.camera,
@@ -756,12 +770,6 @@ export class LunarGameEngine {
 
     this.lastTimeMs = performance.now();
     this.loop();
-
-    // Defer Rapier3D WASM physics initialization until after the Title/Garage frame is live!
-    const allIds = ['player', ...this.opponents.map((o) => o.id)];
-    window.setTimeout(() => {
-      if (!this.destroyed) void this.rapier.init(allIds);
-    }, 300);
   }
 
   private buildLunarEnvironment(renderer: THREE.WebGLRenderer): void {
@@ -1156,6 +1164,8 @@ export class LunarGameEngine {
       archetype: useOpt.archetype ?? 'player',
       textures: this.textures,
       isPlayer: true,
+      enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
+      lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
     });
     this.swapPlayerCarRig(next, false);
   }
@@ -1210,6 +1220,7 @@ export class LunarGameEngine {
         number: profile.number,
         archetype: profile.archetype,
         textures: this.textures,
+        lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
       });
       this.opponentCars.set(bot.id, rig);
       this.scene.add(rig.root);
@@ -1403,6 +1414,8 @@ export class LunarGameEngine {
         archetype: opt.archetype ?? 'player',
         textures: this.textures,
         isPlayer: true,
+        enableBoostLight: !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu,
+        lightweightShaders: this.handle.isSoftwareGl || this.handle.isIntegratedGpu,
       });
       this.swapPlayerCarRig(next, false);
       this.triggerSwapPulse(paint.accentHex);
@@ -1492,7 +1505,8 @@ export class LunarGameEngine {
         this.camera,
         w,
         h,
-        this.handle.isSoftwareGl
+        this.handle.isSoftwareGl,
+        this.handle.isIntegratedGpu
       );
       const ratio = getCappedPixelRatio(
         this.activeQuality,
@@ -1559,6 +1573,7 @@ export class LunarGameEngine {
         showFps: this.graphicsSettings.showFps,
         fpsCap: this.graphicsSettings.fpsCap,
       };
+      this.callbacks.onResolvedQuality?.(tier, { ...this.graphicsSettings });
     }
     this.applyGraphicsSettings();
   }
@@ -1591,7 +1606,7 @@ export class LunarGameEngine {
         g.shadowQuality === 'ultra'
           ? this.csm.lights.length
           : g.shadowQuality === 'high'
-            ? this.csm.lights.length
+            ? Math.min(this.csm.lights.length, 2)
             : g.shadowQuality === 'medium'
               ? Math.min(this.csm.lights.length, 2)
               : g.shadowQuality === 'low'
@@ -2104,6 +2119,9 @@ export class LunarGameEngine {
     if (this.launchToastTimer > 0) this.launchToastTimer = Math.max(0, this.launchToastTimer - frameDt);
     if (this.impactFlash > 0) this.impactFlash = Math.max(0, this.impactFlash - frameDt * 2.8);
 
+    // Poll keyboard/gamepad/touch ONCE per frame instead of 3-5x inside substeps & audio
+    this.cachedFrameInput = this.readInput();
+
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - frameDt);
     } else if (this.phase === 'countdown' || this.phase === 'playing') {
@@ -2187,12 +2205,17 @@ export class LunarGameEngine {
       ps.pos.z + this.sunOffset.z
     );
     this.sunLight.target.position.set(ps.pos.x, ps.pos.y, ps.pos.z);
-    if (this.csm && this.graphicsSettings.shadows && this.graphicsSettings.shadowQuality !== 'off') {
+    if (
+      this.phase !== 'paused' &&
+      this.csm &&
+      this.graphicsSettings.shadows &&
+      this.graphicsSettings.shadowQuality !== 'off'
+    ) {
       this.csm.update();
     }
 
     // Audio synthesizer update (helmet radio, rattle, revenge static & vacuum silence!)
-    const input = this.readInput();
+    const input = this.cachedFrameInput;
     let closestDist = 999;
     let revengeNearby = false;
     for (const op of this.opponents) {
@@ -2421,7 +2444,7 @@ export class LunarGameEngine {
   }
 
   private stepSimulation(dt: number): void {
-    const input = this.readInput();
+    const input = this.cachedFrameInput;
 
     // War-start countdown sequence
     if (this.phase === 'countdown') {
@@ -2603,15 +2626,7 @@ export class LunarGameEngine {
       });
     }
 
-    // 3. Vehicle-to-vehicle contact & ramming impulses + Rapier3D sync
-    this.rapier.syncAndStep([
-      { id: 'player', x: ps.pos.x, y: ps.pos.y, z: ps.pos.z, yaw: ps.yaw },
-      ...this.opponents.map((op) => {
-        const st = op.getState();
-        return { id: op.id, x: st.position.x, y: st.position.y, z: st.position.z, yaw: st.yaw };
-      }),
-    ]);
-
+    // 3. Vehicle-to-vehicle contact & ramming impulses (deterministic resolveCollisions handles 100% of contacts)
     this.resolveCollisions(dt);
 
     // 4. Update sequential checkpoint progression & standings
@@ -2806,7 +2821,7 @@ export class LunarGameEngine {
   }
 
   private updateCarRigsAndDust(dt: number): void {
-    const input = this.readInput();
+    const input = this.cachedFrameInput;
     const ps = this.playerPhysics.state;
     const isPlaying = this.phase === 'playing';
 
@@ -2875,9 +2890,10 @@ export class LunarGameEngine {
       );
     }
 
-    // Aerodynamic curl-noise dust wake advection behind speeding player & nearby rivals (if supported by pool)
+    // Aerodynamic curl-noise dust wake advection behind speeding player & nearby rivals (only when particles are active!)
+    const particlesOn = this.graphicsSettings.particles && this.graphicsSettings.particleQuality !== 'off';
     const wakePool = this.particles as WakeAdvectCapable;
-    if (this.phase !== 'paused' && typeof wakePool.advectWake === 'function') {
+    if (particlesOn && this.phase !== 'paused' && typeof wakePool.advectWake === 'function') {
       if (ps.speedMs > 8) {
         const pBx = Math.sin(ps.yaw);
         const pBz = Math.cos(ps.yaw);

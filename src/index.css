@@ -99,11 +99,9 @@
   clip-path: polygon(0 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%);
 }
 
-/* Obsidian frosted glass surface with crisp Apollo registration hairlines */
+/* Obsidian frosted glass surface (zero full-canvas backdrop-blur readback for silky 60fps integrated GPUs) */
 .obsidian-glass {
-  background: linear-gradient(165deg, rgba(18, 14, 12, 0.9) 0%, rgba(13, 10, 8, 0.94) 100%);
-  backdrop-filter: blur(12px) saturate(1.15);
-  -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  background: linear-gradient(165deg, rgba(16, 13, 11, 0.94) 0%, rgba(11, 9, 7, 0.96) 100%);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(239, 230, 212, 0.08);
 }
 

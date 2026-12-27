@@ -337,10 +337,10 @@ export function TitleOverlay({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSelectMap(m.id)}
-                className={`wasteland-btn group flex flex-col items-stretch gap-1 px-2 py-1.5 border backdrop-blur-sm text-left ${
+                className={`wasteland-btn group flex flex-col items-stretch gap-1 px-2 py-1.5 border text-left ${
                   active
-                    ? 'bg-[#2A2320]/95 border-[#F2C200] text-[#EFE6D4] shadow-[0_0_0_1px_rgba(242,194,0,0.35)]'
-                    : 'bg-[#0D0A08]/76 border-[#EFE6D4]/22 text-[#EFE6D4]/78 hover:border-[#EFE6D4]/60 hover:text-[#EFE6D4]'
+                    ? 'bg-[#2A2320]/96 border-[#F2C200] text-[#EFE6D4] shadow-[0_0_0_1px_rgba(242,194,0,0.35)]'
+                    : 'bg-[#0D0A08]/88 border-[#EFE6D4]/22 text-[#EFE6D4]/78 hover:border-[#EFE6D4]/60 hover:text-[#EFE6D4]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1">
@@ -379,7 +379,7 @@ export function TitleOverlay({
           <button
             type="button"
             onClick={() => onOpenSelect('circuit')}
-            className="wasteland-btn px-7 py-3.5 bg-[#0D0A08]/80 hover:bg-[#2A2320]/90 hover:border-[#F2C200] text-[#EFE6D4] font-display font-bold text-xl leading-none tracking-[0.15em] border border-[#EFE6D4]/40 flex items-center justify-center gap-2.5 whitespace-nowrap backdrop-blur-sm"
+            className="wasteland-btn px-7 py-3.5 bg-[#0D0A08]/90 hover:bg-[#2A2320]/95 hover:border-[#F2C200] text-[#EFE6D4] font-display font-bold text-xl leading-none tracking-[0.15em] border border-[#EFE6D4]/40 flex items-center justify-center gap-2.5 whitespace-nowrap"
           >
             <IconGrid className="w-4 h-4 text-[#F2C200]" />
             GRID SETUP
@@ -513,7 +513,7 @@ export function SelectOverlay({
       />
 
       {/* Interactive 360° orbit hint positioned safely away from the rail */}
-      <div className="pointer-events-none fixed top-4 left-4 md:top-auto md:bottom-6 md:left-6 flex items-center gap-2.5 px-3 py-1.5 bg-[#0D0A08]/72 border border-[#EFE6D4]/25 backdrop-blur-sm">
+      <div className="pointer-events-none fixed top-4 left-4 md:top-auto md:bottom-6 md:left-6 flex items-center gap-2.5 px-3 py-1.5 bg-[#0D0A08]/86 border border-[#EFE6D4]/25">
         <span className="orbit-hint-drift text-[#F2C200] flex items-center">
           <IconOrbit360 className="w-4 h-4" />
         </span>
@@ -940,7 +940,7 @@ interface ModalFrameProps {
 function ModalFrame({ title, subtitle, onClose, children }: ModalFrameProps) {
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/70 backdrop-blur-[4px]"
+      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/84"
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -1224,7 +1224,7 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-[#0D0A08]/76 backdrop-blur-[5px]"
+      className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-[#0D0A08]/86"
       role="dialog"
       aria-modal="true"
       aria-label="Settings"
@@ -1700,7 +1700,7 @@ export function PauseModal({
 }: PauseModalProps) {
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/68 backdrop-blur-[5px]"
+      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/84"
       role="dialog"
       aria-modal="true"
       aria-label="Game paused"
@@ -1798,7 +1798,7 @@ export function ResultsModal({ results, onRestart, onNextMap, nextMapName, onMen
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/76 backdrop-blur-[6px]"
+      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/88"
       role="dialog"
       aria-modal="true"
       aria-label="Race results"

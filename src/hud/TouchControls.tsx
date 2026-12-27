@@ -188,7 +188,7 @@ export function TouchControls({ onControl }: TouchControlsProps) {
           <button
             type="button"
             aria-label="Accelerate"
-            className="touch-btn w-20 h-16 bg-[#C75B21]/68 backdrop-blur-sm border border-[#F2C200]/55 text-[#EFE6D4] flex flex-col items-center justify-center gap-1"
+            className="touch-btn w-20 h-16 bg-[#C75B21]/82 border border-[#F2C200]/55 text-[#EFE6D4] flex flex-col items-center justify-center gap-1"
             {...bindBtn(
               'gas',
               () => onControl('throttle', 1),
