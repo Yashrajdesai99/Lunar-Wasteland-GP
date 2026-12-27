@@ -858,6 +858,7 @@ export class WastelandParticlePool {
     isSmoke = false,
     kind: DustKind = isSmoke ? 'hoodSmoke' : 'wheel'
   ): void {
+    if (this.densityScale <= 0.01) return;
     const slot = this.dustSlots[this.dustCursor];
     const idx = this.dustCursor;
     this.dustCursor = (this.dustCursor + 1) % this.maxDust;
@@ -958,6 +959,7 @@ export class WastelandParticlePool {
   }
 
   public emitLandingExplosion(x: number, y: number, z: number, count = 34, impactStrength = 1.0): void {
+    if (this.densityScale <= 0.01) return;
     const scale = Math.max(0.6, Math.min(1.75, impactStrength));
     const sw = this.shockwaves[this.shockwaveCursor];
     const swIdx = this.shockwaveCursor;
@@ -1030,6 +1032,7 @@ export class WastelandParticlePool {
     count = 8,
     groundY = y - 0.55
   ): void {
+    if (this.densityScale <= 0.01) return;
     const n = Math.min(count, this.maxDebris);
     for (let i = 0; i < n; i++) {
       const s = this.debrisSlots[this.debrisCursor];
@@ -1066,6 +1069,7 @@ export class WastelandParticlePool {
     dirZ = 0,
     groundY = y - 0.8
   ): void {
+    if (this.densityScale <= 0.01) return;
     for (let i = 0; i < count; i++) {
       const slot = this.sparkSlots[this.sparkCursor];
       this.sparkCursor = (this.sparkCursor + 1) % this.maxSparks;
@@ -1091,6 +1095,17 @@ export class WastelandParticlePool {
 
   public update(dt: number, camera?: THREE.Camera): void {
     this.elapsed += dt;
+    if (this.densityScale <= 0.01) {
+      this.dustPoints.visible = false;
+      this.sparkLines.visible = false;
+      this.ambientPoints.visible = false;
+      this.debrisMesh.visible = false;
+      for (let i = 0; i < this.maxShockwaves; i++) {
+        this.innerWaveMeshes[i].visible = false;
+        this.outerWaveMeshes[i].visible = false;
+      }
+      return;
+    }
     this.ambientMat.uniforms.uTime.value = this.elapsed;
 
     let activeFrustum: THREE.Frustum | null = this.externalFrustum;
@@ -1455,10 +1470,11 @@ export class WastelandParticlePool {
     const enabled = clamped > 0.01;
     this.dustMat.uniforms.uDensity.value = Math.min(1.25, clamped);
     this.ambientMat.uniforms.uDensity.value = Math.min(1.25, clamped);
-    this.dustPoints.visible = enabled;
     this.ambientPoints.visible = enabled;
-    this.sparkLines.visible = enabled;
     if (!enabled) {
+      this.dustPoints.visible = false;
+      this.sparkLines.visible = false;
+      this.debrisMesh.visible = false;
       for (let i = 0; i < this.maxShockwaves; i++) {
         this.innerWaveMeshes[i].visible = false;
         this.outerWaveMeshes[i].visible = false;
