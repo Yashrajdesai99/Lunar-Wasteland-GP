@@ -5267,18 +5267,21 @@ export function buildLunarWorld(
           float edgeMask = smoothstep(1.0, 0.28, r);
           if (edgeMask < 0.01) discard;
 
+          // Reject fragments outside fade range before running 2x 3-octave dbFbm (24 hashes/px)
+          vec3 toFrag = vWorldPos - uCamPos;
+          float camDist = length(toFrag);
+          float nearFade = smoothstep(5.0, 22.0, camDist);
+          float farFade = 1.0 - smoothstep(uMaxDist * 0.55, uMaxDist, camDist);
+          if (nearFade * farFade < 0.005) discard;
+
           vec2 flowUv = vWorldPos.xz * 0.019 + vec2(uTime * 0.032, -uTime * 0.018);
           float nA = ${isSoftwareGl ? 'dbNoise(flowUv)' : 'dbFbm(flowUv)'};
           float nB = ${isSoftwareGl ? 'dbNoise(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025))' : 'dbFbm(flowUv * 1.9 - vec2(uTime * 0.02, uTime * 0.025))'};
           float billow = smoothstep(0.32, 0.80, nA * 0.6 + nB * 0.48);
 
           // Grazing Apollo-sun Mie forward scattering (golden-bone backlit crest vs obsidian underside!)
-          vec3 toFrag = vWorldPos - uCamPos;
-          float camDist = length(toFrag);
           vec3 viewDir = toFrag / max(0.001, camDist);
           float mie = pow(max(0.0, dot(viewDir, normalize(uSunDir))), 3.5);
-          float nearFade = smoothstep(5.0, 22.0, camDist);
-          float farFade = 1.0 - smoothstep(uMaxDist * 0.55, uMaxDist, camDist);
 
           vec3 shadowCol = vec3(${pal.dustBankShadowRgb[0].toFixed(2)}, ${pal.dustBankShadowRgb[1].toFixed(2)}, ${pal.dustBankShadowRgb[2].toFixed(2)});
           vec3 litCol = vec3(${pal.dustBankLitRgb[0].toFixed(2)}, ${pal.dustBankLitRgb[1].toFixed(2)}, ${pal.dustBankLitRgb[2].toFixed(2)});
