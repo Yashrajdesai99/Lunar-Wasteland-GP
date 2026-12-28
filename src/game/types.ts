@@ -797,6 +797,7 @@ export interface HudSnapshot {
   nearestLandmarkDist?: number;
   muted: boolean;
   launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL';
+  launchRpm?: number; // 0..1 live rev needle during countdown sweet-spot launch
   impactFlash: number; // 0..1 red-rust ram flash
   rivalMarkers: Array<{ id: string; label: string; color: string; sx: number; sy: number; dist: number; revenge?: boolean }>;
   minimapRacers: Array<{ id: string; name?: string; x: number; z: number; yaw: number; s?: number; color: string; isPlayer: boolean }>;

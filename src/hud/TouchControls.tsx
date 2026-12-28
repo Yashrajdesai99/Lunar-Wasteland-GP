@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { InputState } from '../game/types';
 import { useIsTouchDevice } from './useIsTouchDevice';
 
-export type TouchSteerMode = 'arrows' | 'slider' | 'tilt';
+export type TouchSteerMode = 'arrows' | 'wheel' | 'tilt';
 
 const STEER_MODE_KEY = 'az_touch_steer_mode';
 const AUTO_GAS_KEY = 'az_touch_auto_gas';
@@ -20,7 +20,7 @@ function pulseHaptic(ms = 7): void {
 export function loadTouchSteerMode(): TouchSteerMode {
   try {
     const v = window.localStorage.getItem(STEER_MODE_KEY);
-    if (v === 'arrows' || v === 'slider' || v === 'tilt') return v;
+    if (v === 'arrows' || v === 'wheel' || v === 'tilt') return v;
   } catch {
     // Ignore storage errors
   }
@@ -207,15 +207,16 @@ export function TouchControls({
     'data-active': active[dir] ? 'true' : 'false',
   });
 
-  const applySliderPointer = (el: HTMLElement, clientX: number) => {
+  const applyWheelPointer = (el: HTMLElement, clientX: number, clientY: number) => {
     const rect = el.getBoundingClientRect();
-    const normRaw = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
-    const clamped = Math.max(-1, Math.min(1, normRaw));
-    const dead = 0.05;
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    const ang = Math.atan2(clientX - cx, -(clientY - cy)); // 0° = straight UP, +right, -left
+    const maxRad = (115 * Math.PI) / 180;
+    const norm = Math.max(-1, Math.min(1, ang / maxRad));
+    const dead = 0.04;
     const val =
-      Math.abs(clamped) < dead
-        ? 0
-        : Math.sign(clamped) * Math.min(1, (Math.abs(clamped) - dead) / (1 - dead));
+      Math.abs(norm) < dead ? 0 : Math.sign(norm) * Math.min(1, (Math.abs(norm) - dead) / (1 - dead));
     setSliderPos(val);
     emitSteer(val);
   };
@@ -277,9 +278,14 @@ export function TouchControls({
           </div>
         )}
 
-        {steerMode === 'slider' && (
+        {steerMode === 'wheel' && (
           <div
-            className="cx-pedal relative w-[166px] h-[68px] rounded-full flex items-center touch-none overflow-hidden"
+            role="slider"
+            aria-label="Steering wheel"
+            aria-valuemin={-100}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(sliderPos * 100)}
+            className="cx-circle-btn relative w-[112px] h-[112px] rounded-full flex items-center justify-center touch-none"
             onPointerDown={(e) => {
               e.preventDefault();
               if (sliderPointerId.current !== null) return;
@@ -290,12 +296,12 @@ export function TouchControls({
                 // Ignore capture fallback
               }
               pulseHaptic(6);
-              applySliderPointer(e.currentTarget, e.clientX);
+              applyWheelPointer(e.currentTarget, e.clientX, e.clientY);
             }}
             onPointerMove={(e) => {
               if (sliderPointerId.current !== e.pointerId) return;
               e.preventDefault();
-              applySliderPointer(e.currentTarget, e.clientX);
+              applyWheelPointer(e.currentTarget, e.clientX, e.clientY);
             }}
             onPointerUp={(e) => {
               if (sliderPointerId.current !== e.pointerId) return;
@@ -310,14 +316,23 @@ export function TouchControls({
               emitSteer(0);
             }}
           >
-            <div className="absolute inset-x-5 h-[2px] bg-white/28 rounded-full pointer-events-none" />
-            <div className="absolute left-1/2 -translate-x-1/2 w-[1.5px] h-4 bg-white/44 pointer-events-none" />
-            <div
-              className="w-[46px] h-[46px] rounded-full border-[1.8px] border-white/92 bg-white/18 flex items-center justify-center absolute left-1/2 pointer-events-none transition-transform duration-75 ease-out"
-              style={{ transform: `translate(calc(-50% + ${(sliderPos * 52).toFixed(1)}px), 0)` }}
+            <svg
+              viewBox="0 0 100 100"
+              className="w-[100px] h-[100px] pointer-events-none transition-transform duration-75 ease-out"
+              style={{ transform: `rotate(${(sliderPos * 105).toFixed(1)}deg)` }}
+              aria-hidden="true"
             >
-              <div className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.85)]" />
-            </div>
+              {/* Outer translucent steering wheel rim */}
+              <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,0.68)" strokeWidth="6.5" />
+              {/* Top 12-o'clock motorsport center alignment marker */}
+              <rect x="46" y="4.5" width="8" height="7" rx="1.5" fill="#F2C200" />
+              {/* Sculpted 3 spokes */}
+              <line x1="12" y1="53" x2="88" y2="53" stroke="rgba(255,255,255,0.62)" strokeWidth="6" strokeLinecap="round" />
+              <line x1="50" y1="53" x2="50" y2="90" stroke="rgba(255,255,255,0.58)" strokeWidth="6.5" strokeLinecap="round" />
+              {/* Center hub */}
+              <circle cx="50" cy="50" r="10.5" fill="rgba(16,20,26,0.78)" stroke="rgba(255,255,255,0.72)" strokeWidth="2.2" />
+              <circle cx="50" cy="50" r="3" fill="#62D2D0" />
+            </svg>
           </div>
         )}
 

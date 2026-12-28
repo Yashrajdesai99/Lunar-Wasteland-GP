@@ -22,24 +22,24 @@ export const WASTELAND_PALETTE_RGB = {
 } as const;
 
 export const POST_PROCESS_DEFAULTS = {
-  /** High HDR threshold so car paint, headlights & terrain stay razor sharp while plasma, sun & sparks accent cleanly. */
-  bloomThreshold: 1.65,
-  bloomStrength: 0.15,
-  bloomRadius: 0.32,
-  /** Luminance-strict Panavision horizontal anamorphic streak flare threshold & subtle gain. */
-  anamorphicThreshold: 2.85,
-  anamorphicStrength: 0.042,
+  /** High HDR threshold so car paint, headlights, explosions & terrain stay razor sharp while sun/plasma accent cleanly. */
+  bloomThreshold: 1.95,
+  bloomStrength: 0.11,
+  bloomRadius: 0.22,
+  /** Luminance-strict Panavision horizontal anamorphic streak flare threshold & restrained gain. */
+  anamorphicThreshold: 3.4,
+  anamorphicStrength: 0.022,
   /** Half-res single-pass depth-aware micro-contact AO strength (hardware WebGL2 only). */
   aoStrength: 0.68,
   /** Optical edge vignette anchored in obsidian (#0D0A08). */
-  vignetteStrength: 0.38,
-  /** Animated silver-halide monochrome film grain amplitude (attenuated in pure black sky). */
-  grainStrength: 0.028,
-  /** Slight quadratic radial chromatic aberration (razor-sharp center, subtle lens fringe at corners). */
-  chromaticAberration: 0.00135,
-  chromaticBoostBonus: 0.00245,
+  vignetteStrength: 0.28,
+  /** Subtle silver-halide monochrome film grain (attenuated in pure black sky). */
+  grainStrength: 0.014,
+  /** Slight quadratic radial chromatic aberration (razor-sharp center & car, ultra-clean lens). */
+  chromaticAberration: 0.00065,
+  chromaticBoostBonus: 0.00135,
   /** Filmic mid-contrast S-curve strength. */
-  contrast: 1.055,
+  contrast: 1.06,
 } as const;
 
 function clamp01(x: number): number {
@@ -1002,7 +1002,7 @@ export function createCinematicPostPipeline(
           float rd = (distA - ringRadius) / 0.105;
           float env = exp(-rd * rd);
           float wave = sin((distA - ringRadius) * 42.0);
-          float amp = wave * env * 0.0125 * smoothstep(0.06, 0.55, uImpact) * uImpact;
+          float amp = wave * env * 0.0042 * smoothstep(0.08, 0.55, uImpact) * uImpact;
           vec2 dirA = dA / max(distA, 0.0001);
           uv = clamp(uv + vec2(dirA.x / aspect, dirA.y) * amp, 0.001, 0.999);
         }
@@ -1014,8 +1014,8 @@ export function createCinematicPostPipeline(
 
         vec2 dir = uv - uCenter;
         float dist = length(dir);
-        float edgeMask = smoothstep(0.28, 0.80, dist);
-        vec2 stepVec = dir * (uStrength * edgeMask * 0.015);
+        float edgeMask = smoothstep(0.42, 0.90, dist);
+        vec2 stepVec = dir * (uStrength * edgeMask * 0.010);
         vec4 acc = texture2D(tDiffuse, uv) * 0.20;
         acc += texture2D(tDiffuse, clamp(uv - stepVec * 0.24, 0.001, 0.999)) * 0.17;
         acc += texture2D(tDiffuse, clamp(uv - stepVec * 0.52, 0.001, 0.999)) * 0.15;
@@ -1123,7 +1123,7 @@ export function createCinematicPostPipeline(
         float r2 = dot(centered, centered);
 
         float breathe = 1.0 + uBoost * 0.14 * sin(uTime * 12.5);
-        vec2 caOffset = centered * (uChroma * breathe * (0.38 + 4.35 * r2) * (1.0 + uImpact * 2.15 + uEnergyPulse * 1.45));
+        vec2 caOffset = centered * (uChroma * breathe * (0.30 + 3.6 * r2) * (1.0 + uImpact * 0.55 + uEnergyPulse * 0.85));
         float rCh = texture2D(tDiffuse, clamp(vUv + caOffset, 0.001, 0.999)).r;
         float gCh = texture2D(tDiffuse, vUv).g;
         float bCh = texture2D(tDiffuse, clamp(vUv - caOffset, 0.001, 0.999)).b;

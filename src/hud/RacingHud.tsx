@@ -78,6 +78,13 @@ const DIAL_MINOR_TICKS = Array.from({ length: 51 })
   });
 
 const DIAL_RED_ARC = describeArc(DIAL_CX, DIAL_CY, DIAL_R - 2, DIAL_START_DEG + DIAL_SPAN_DEG * 0.8, DIAL_END_DEG);
+const DIAL_SWEET_ARC = describeArc(
+  DIAL_CX,
+  DIAL_CY,
+  DIAL_R - 11.5,
+  DIAL_START_DEG + DIAL_SPAN_DEG * 0.52,
+  DIAL_START_DEG + DIAL_SPAN_DEG * 0.8
+);
 const DIAL_FULL_ARC = describeArc(DIAL_CX, DIAL_CY, DIAL_R - 11.5, DIAL_START_DEG, DIAL_END_DEG);
 const DIAL_FULL_LEN = (DIAL_R - 11.5) * ((DIAL_SPAN_DEG * Math.PI) / 180);
 
@@ -162,6 +169,7 @@ const StreetTachometer = memo(function StreetTachometer({
   drifting,
   boostPct,
   odoNum,
+  launchRpm,
   compact = false,
 }: {
   speedKmh: number;
@@ -170,14 +178,18 @@ const StreetTachometer = memo(function StreetTachometer({
   drifting: boolean;
   boostPct: number;
   odoNum: number;
+  launchRpm?: number;
   compact?: boolean;
 }) {
+  const isLaunchMode = launchRpm !== undefined;
   const rpmNorm = useMemo(() => {
+    if (launchRpm !== undefined) return Math.max(0.06, Math.min(0.99, launchRpm));
     if (gear === 'R') return Math.min(1, speedKmh / 54);
     const g = Number(gear) || 1;
     const blend = ((speedKmh % 44) / 44) * 0.56 + (g / 6) * 0.36 + (boosting ? 0.22 : 0);
     return Math.max(0.05, Math.min(0.99, speedKmh < 2 ? 0.08 : blend));
-  }, [speedKmh, gear, boosting]);
+  }, [speedKmh, gear, boosting, launchRpm]);
+  const inSweetSpot = isLaunchMode && rpmNorm >= 0.5 && rpmNorm <= 0.82;
 
   const isRedline = rpmNorm >= 0.86;
   const needleRotDeg = DIAL_START_DEG + rpmNorm * DIAL_SPAN_DEG - 270; // needle drawn pointing straight UP (270°)
@@ -251,6 +263,18 @@ const StreetTachometer = memo(function StreetTachometer({
           </defs>
 
           <TachStaticFace />
+
+          {/* Countdown launch sweet-spot arc (5.2 - 8.0 RPM) */}
+          {isLaunchMode && (
+            <path
+              d={DIAL_SWEET_ARC}
+              fill="none"
+              stroke={inSweetSpot ? '#48E596' : '#F2C200'}
+              strokeWidth="6.4"
+              strokeLinecap="butt"
+              strokeOpacity={inSweetSpot ? '0.96' : '0.68'}
+            />
+          )}
 
           {/* Sweeping live RPM progress arc gliding smoothly behind needle */}
           <path
@@ -401,7 +425,7 @@ export function RacingHud({
   const isExplore = Boolean(hud.exploreMode);
 
   const cycleSteerMode = async () => {
-    const order: TouchSteerMode[] = ['arrows', 'slider', 'tilt'];
+    const order: TouchSteerMode[] = ['arrows', 'wheel', 'tilt'];
     let next = order[(order.indexOf(steerMode) + 1) % order.length];
     if (next === 'tilt') {
       const doe = window.DeviceOrientationEvent as unknown as {
@@ -526,37 +550,39 @@ export function RacingHud({
         />
       )}
 
-      {/* Floating rival markers (clean minimal Street tag) */}
+      {/* Minimal translucent rival markers (NO dark pills — fades & shrinks cleanly beyond 40m!) */}
       <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
-        {hud.rivalMarkers.map((m) => (
-          <div
-            key={m.id}
-            className="absolute flex flex-col items-center -translate-x-1/2 -translate-y-full"
-            style={{ left: `${m.sx.toFixed(1)}px`, top: `${m.sy.toFixed(1)}px` }}
-          >
+        {hud.rivalMarkers.map((m) => {
+          const distFade = m.dist <= 40 ? 1 : Math.max(0.18, 1 - (m.dist - 40) / 55);
+          const distScale = m.dist <= 40 ? 1 : Math.max(0.72, 1 - (m.dist - 40) / 140);
+          return (
             <div
-              className={`px-1.5 py-[2px] flex items-center gap-1.5 whitespace-nowrap rounded-full ${
-                m.revenge
-                  ? 'bg-[#D93829]/92 text-white revenge-pulse border border-white/60'
-                  : 'bg-[#08090C]/68 text-white border border-white/32'
-              }`}
+              key={m.id}
+              className="absolute flex flex-col items-center -translate-x-1/2 -translate-y-full cx-text-shadow"
+              style={{
+                left: `${m.sx.toFixed(1)}px`,
+                top: `${m.sy.toFixed(1)}px`,
+                opacity: distFade,
+                transform: `translate(-50%, -100%) scale(${distScale.toFixed(2)})`,
+              }}
             >
               <span
-                className="w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ backgroundColor: m.revenge ? '#F2C200' : m.color }}
-              />
-              <span className="font-mono-hud text-[8.5px] font-bold tracking-[0.06em]">
+                className={`font-mono-hud text-[9.5px] font-extrabold tracking-[0.12em] uppercase whitespace-nowrap ${
+                  m.revenge ? 'text-[#FF5A4E] revenge-pulse' : 'text-white/92'
+                }`}
+              >
                 {m.label}
               </span>
-              <span className="font-mono-hud text-[8px] opacity-75 tabular-nums">
-                {m.dist}m
-              </span>
+              <svg viewBox="0 0 12 7" className="w-2.5 h-1.5 mt-[1px]" aria-hidden="true">
+                <polygon
+                  points="6,7 0.5,0.5 11.5,0.5"
+                  fill={m.revenge ? '#FF4B3D' : m.color || '#FFFFFF'}
+                  fillOpacity="0.92"
+                />
+              </svg>
             </div>
-            <svg viewBox="0 0 10 6" className="w-2 h-1 mt-[1px]" aria-hidden="true">
-              <polygon points="5,6 0,0 10,0" fill={m.revenge ? '#D93829' : 'rgba(255,255,255,0.65)'} />
-            </svg>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* ── TOP ROW (Clean Smoked-Glass Street Layout) ── */}
@@ -593,7 +619,7 @@ export function RacingHud({
                     aria-label={`Steering mode ${steerMode}`}
                     className="cx-chip-subtle h-5 px-1.5 rounded-full font-mono-hud text-[7.5px] font-bold tracking-[0.08em] uppercase"
                   >
-                    {steerMode === 'arrows' ? '<>' : steerMode === 'slider' ? 'SLD' : 'TLT'}
+                    {steerMode === 'arrows' ? '<>' : steerMode === 'wheel' ? 'WHL' : 'TLT'}
                   </button>
                   <button
                     type="button"
@@ -754,6 +780,7 @@ export function RacingHud({
             drifting={hud.drifting}
             boostPct={boostPct}
             odoNum={odoNum}
+            launchRpm={hud.phase === 'countdown' ? hud.launchRpm : undefined}
             compact={isTouch}
           />
         </div>
@@ -785,27 +812,39 @@ export function RacingHud({
         )}
 
         {!hud.wrongWay && hud.launchQuality === 'PERFECT' && (
-          <div className="toast-enter rounded-full bg-[#62D2D0]/92 text-[#08090C] px-4 py-1 font-mono-hud text-xs font-bold tracking-[0.14em]">
+          <div className="toast-enter font-display font-black text-2xl sm:text-3xl tracking-[0.16em] text-[#6EE7A8] cx-text-shadow">
             PERFECT LAUNCH
           </div>
         )}
 
+        {!hud.wrongWay && hud.launchQuality === 'BURNOUT' && (
+          <div className="toast-enter font-display font-black text-xl sm:text-2xl tracking-[0.16em] text-[#F2C200] cx-text-shadow">
+            LAUNCH SURGE
+          </div>
+        )}
+
+        {!hud.wrongWay && hud.drafting && (
+          <div className="font-mono-hud text-[10px] font-bold tracking-[0.22em] text-[#62D2D0] cx-text-shadow">
+            SLIPSTREAM
+          </div>
+        )}
+
         {!hud.wrongWay && hud.airborne && hud.airTime > 0.35 && (
-          <div className="rounded-full bg-white/90 text-[#08090C] px-3.5 py-0.5 font-mono-hud text-[11px] font-bold tracking-[0.14em] tabular-nums">
+          <div className="font-mono-hud text-[11px] font-bold tracking-[0.18em] text-white cx-text-shadow tabular-nums">
             AIRTIME · {hud.airTime.toFixed(1)}S
           </div>
         )}
 
         {!hud.wrongWay && hud.drifting && hud.driftCharge >= 0.4 && (
-          <div className="rounded-full bg-[#08090C]/72 border border-[#F2C200]/75 text-[#F2C200] px-3 py-0.5 font-mono-hud text-[10px] font-bold tracking-[0.14em]">
-            {hud.driftCharge >= 0.72 ? 'SLINGSHOT READY' : 'DRIFT BOOST'}
+          <div className="font-mono-hud text-[10.5px] font-bold tracking-[0.18em] text-[#F2C200] cx-text-shadow">
+            {hud.driftCharge >= 0.72 ? 'SLINGSHOT READY' : 'DRIFT CHARGE'}
           </div>
         )}
 
         {!hud.wrongWay && hud.toastText && (
           <div
             key={hud.toastText}
-            className="toast-enter rounded-full bg-[#08090C]/76 border border-white/35 px-4 py-1 font-mono-hud text-[11px] font-bold tracking-[0.14em] text-white"
+            className="toast-enter font-display font-extrabold text-xl sm:text-2xl tracking-[0.16em] text-white cx-text-shadow"
           >
             {hud.toastText}
           </div>
@@ -814,7 +853,7 @@ export function RacingHud({
         {!hud.wrongWay && !hud.toastText && sectorPill && (
           <div
             key={sectorPill}
-            className="toast-enter rounded-full bg-[#08090C]/62 border border-white/25 px-3 py-0.5 font-mono-hud text-[10px] font-semibold tracking-[0.16em] text-white/90"
+            className="toast-enter font-mono-hud text-[10px] font-semibold tracking-[0.2em] text-white/86 cx-text-shadow"
           >
             {sectorPill}
           </div>

@@ -62,7 +62,7 @@ test('lunar HDRI keeps zenith obsidian black while packing blazing sun & sapphir
   // Environment map Earthshine lobe must be strongly sapphire blue
   const [eu, ev] = dirToEquirectUv(earth.x, earth.y, earth.z);
   sampleHdriSkyRadiance(eu, ev, { environment: 'lunar', sunDir: sun, earthDir: earth, mode: 'environment' }, rgb);
-  assert.ok(rgb[2] > rgb[0] * 3 && rgb[2] > 1.5, `Expected sapphire Earthshine IBL, got ${rgb}`);
+  assert.ok(rgb[2] > rgb[0] * 3 && rgb[2] > 1.1, `Expected sapphire Earthshine IBL, got ${rgb}`);
 });
 
 test('atmospheric HDRI skies (mars, europa, mdx, frontier) produce physically distinct peaks', () => {

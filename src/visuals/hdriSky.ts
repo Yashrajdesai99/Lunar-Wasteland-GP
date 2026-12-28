@@ -161,43 +161,43 @@ function evalHdriDirection(
     }
 
     if (isEnv) {
-      // Blazing HDR Apollo sun disc + tight diffraction corona
+      // Crisp HDR Apollo sun disc + tight corona (strong highlights without blowing out terrain!)
       const sunCore = smoothstep(0.9966, 0.9988, cosSun);
-      const sunInner = Math.pow(Math.max(0, cosSun), 160);
-      const sunOuter = Math.pow(Math.max(0, cosSun), 28);
-      r += sunCore * 28.0 + sunInner * 5.8 + sunOuter * 1.05;
-      g += sunCore * 25.0 + sunInner * 4.7 + sunOuter * 0.84;
-      b += sunCore * 20.2 + sunInner * 3.4 + sunOuter * 0.58;
+      const sunInner = Math.pow(Math.max(0, cosSun), 180);
+      const sunOuter = Math.pow(Math.max(0, cosSun), 32);
+      r += sunCore * 16.5 + sunInner * 3.4 + sunOuter * 0.65;
+      g += sunCore * 14.8 + sunInner * 2.8 + sunOuter * 0.52;
+      b += sunCore * 12.0 + sunInner * 2.1 + sunOuter * 0.36;
 
-      // Cloud-swirled Sapphire-Blue Earthshine hemisphere fill aligned with EARTH_DIRECTION
-      const eWide = Math.pow(Math.max(0, cosEarth), 5.5) * 0.40;
-      const eHalo = smoothstep(0.91, 0.985, cosEarth) * 1.65;
+      // Subtle cloud-swirled Sapphire-Blue Earthshine fill (clean cool rim without flooding road glare!)
+      const eWide = Math.pow(Math.max(0, cosEarth), 6.0) * 0.18;
+      const eHalo = smoothstep(0.92, 0.985, cosEarth) * 0.62;
       const eDisc = smoothstep(0.968, 0.976, cosEarth);
       if (eDisc > 0.001) {
         const cloudSwirl = smoothstep(0.42, 0.72, fbm4(phi * 9.0 + 1.1, dy * 14.0 - 2.3));
         const sunSideE = smoothstep(-0.3, 0.8, (dx - ex) * sx + (dy - ey) * sy + (dz - ez) * sz);
-        const litE = 0.45 + 0.75 * sunSideE;
-        r += eDisc * mix(0.32, 1.55, cloudSwirl) * litE;
-        g += eDisc * mix(1.12, 1.98, cloudSwirl) * litE;
-        b += eDisc * mix(3.40, 2.85, cloudSwirl) * litE;
+        const litE = 0.45 + 0.65 * sunSideE;
+        r += eDisc * mix(0.16, 0.68, cloudSwirl) * litE;
+        g += eDisc * mix(0.52, 0.86, cloudSwirl) * litE;
+        b += eDisc * mix(1.38, 1.18, cloudSwirl) * litE;
       }
-      r += eWide * 0.14 + eHalo * 0.24;
-      g += eWide * 0.38 + eHalo * 0.66;
-      b += eWide * 0.98 + eHalo * 1.85;
+      r += eWide * 0.12 + eHalo * 0.18;
+      g += eWide * 0.32 + eHalo * 0.44;
+      b += eWide * 0.78 + eHalo * 0.98;
 
-      // Warm-ash regolith albedo bounce + subtle sodium colony horizon ribbon
+      // Warm-ash regolith albedo bounce + restrained sodium colony horizon ribbon
       if (dy < 0.03) {
         const gMask = smoothstep(0.03, -0.22, dy);
-        const sunBounce = 0.68 + 0.62 * Math.max(0, cosSun);
-        r = mix(r, 0.22 * sunBounce, gMask);
-        g = mix(g, 0.185 * sunBounce, gMask);
-        b = mix(b, 0.155 * sunBounce, gMask);
+        const sunBounce = 0.62 + 0.48 * Math.max(0, cosSun);
+        r = mix(r, 0.16 * sunBounce, gMask);
+        g = mix(g, 0.135 * sunBounce, gMask);
+        b = mix(b, 0.115 * sunBounce, gMask);
       }
       const colonyBand = Math.exp(-Math.pow((dy + 0.04) / 0.052, 2));
       const floodAz = Math.pow(Math.max(0, -dz * 0.85 - dx * 0.52), 5.0);
-      r += colonyBand * floodAz * 0.62;
-      g += colonyBand * floodAz * 0.27;
-      b += colonyBand * floodAz * 0.09;
+      r += colonyBand * floodAz * 0.22;
+      g += colonyBand * floodAz * 0.10;
+      b += colonyBand * floodAz * 0.035;
     } else if (dy < 0.0) {
       const gFade = smoothstep(0.0, -0.18, dy);
       r = mix(r, 0.011, gFade);
@@ -370,19 +370,19 @@ function evalHdriDirection(
       const cX = cuvX * 1.52 + 1.8;
       const cZ = cuvZ * 1.52 - 0.9;
       const cn = fbm4(cX, cZ);
-      const dens = smoothstep(0.45, 0.67, cn) * highFade * 0.76;
+      const dens = smoothstep(0.42, 0.65, cn) * highFade * 0.84;
       if (dens > 0.005) {
         let occ = 0;
         for (let k = 1; k <= 3; k++) {
-          const step = k * 0.12;
+          const step = k * 0.13;
           const sn = fbm4(cX + sx * step, cZ + sz * step);
-          occ += Math.max(0, sn - 0.43) * 1.4;
+          occ += Math.max(0, sn - 0.41) * 1.55;
         }
-        const trans = Math.exp(-occ * 1.35);
-        const silverRim = (1 - dens * 0.85) * Math.pow(Math.max(0, cosSun), 4.0) * 0.95;
-        const cR = mix(0.24, mix(0.96, 1.48, sunSide), trans) + silverRim * 1.25;
-        const cG = mix(0.18, mix(0.64, 0.96, sunSide), trans) + silverRim * 0.78;
-        const cB = mix(0.28, mix(0.46, 0.54, sunSide), trans) + silverRim * 0.40;
+        const trans = Math.exp(-occ * 1.48);
+        const silverRim = (1 - dens * 0.82) * Math.pow(Math.max(0, cosSun), 3.6) * 1.15;
+        const cR = mix(0.20, mix(0.98, 1.56, sunSide), trans) + silverRim * 1.32;
+        const cG = mix(0.15, mix(0.64, 0.99, sunSide), trans) + silverRim * 0.82;
+        const cB = mix(0.26, mix(0.48, 0.56, sunSide), trans) + silverRim * 0.42;
         r = mix(r, cR, dens);
         g = mix(g, cG, dens);
         b = mix(b, cB, dens);
@@ -591,8 +591,8 @@ export function createHdriSkyBundle(
 ): HdriSkyBundle {
   const envW = isLight ? 384 : 768;
   const envH = isLight ? 192 : 384;
-  const bgW = isLight ? 512 : 1024;
-  const bgH = isLight ? 256 : 512;
+  const bgW = isLight ? 768 : 1024;
+  const bgH = isLight ? 384 : 512;
   const envTexture = createHdriSkyTexture({
     ...opts,
     mode: 'environment',

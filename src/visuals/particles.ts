@@ -556,11 +556,11 @@ export class WastelandParticlePool {
           col += rimBright * rimMask * (backlit * 1.15 + vMie * 1.65) * thinScatter;
           col += mix(sssDeep, rimBright * 0.62, vMie) * vMie * (0.55 + 0.55 * (1.0 - sphereZ * 0.52));
 
-          // High-energy warm ember / fireball under-glow when soot or ejecta sweeps past boost flames or shunts
+          // Physically restrained combustion fire-lit smoke glow (never washes out the car silhouette!)
           if (vHeat > 0.004) {
-            float bellyMask = clamp(0.55 - c.y * 0.95 + (0.5 - r) * 0.9, 0.22, 1.0);
-            vec3 emberCol = mix(vec3(1.35, 0.36, 0.05), vec3(2.2, 1.25, 0.32), clamp(vHeat * 1.05, 0.0, 1.0));
-            col += emberCol * (vHeat * bellyMask * (0.62 + 0.85 * vSmoke) * (0.55 + 0.45 * tex.a));
+            float bellyMask = clamp(0.48 - c.y * 0.90 + (0.5 - r) * 0.72, 0.14, 0.92);
+            vec3 emberCol = mix(vec3(0.72, 0.16, 0.025), vec3(1.18, 0.44, 0.08), clamp(vHeat * 0.85, 0.0, 1.0));
+            col += emberCol * (vHeat * bellyMask * (0.42 + 0.52 * vSmoke) * (0.45 + 0.55 * tex.a));
           }
 
           gl_FragColor = vec4(col * (0.76 + 0.24 * tex.rgb), alpha);
@@ -661,9 +661,9 @@ export class WastelandParticlePool {
             float corePeak = exp(-cd * cd);
             float ld = (rw - 0.72) / 0.14;
             float innerLip = exp(-ld * ld) * (1.0 - uProgress);
-            float a = (corePeak * 0.92 + innerLip * 0.35) * uAlpha;
+            float a = (corePeak * 0.72 + innerLip * 0.26) * uAlpha;
             if (a < 0.008) discard;
-            vec3 col = mix(uCoreColor * 1.15, uWarmColor * 1.25, innerLip * 0.65);
+            vec3 col = mix(uCoreColor * 0.78, uWarmColor * 0.88, innerLip * 0.72);
             gl_FragColor = vec4(col, a);
           }
         `,
@@ -722,8 +722,8 @@ export class WastelandParticlePool {
 
             vec2 dir2 = normalize(p + vec2(0.0001));
             float sunFacing = clamp(dot(dir2, normalize(uSunDir.xz)) * 0.5 + 0.5, 0.0, 1.0);
-            vec3 col = mix(uShadowColor, uLitColor, 0.28 + sunFacing * 0.72);
-            gl_FragColor = vec4(col, min(0.46, a));
+            vec3 col = mix(uShadowColor, uLitColor, 0.26 + sunFacing * 0.74);
+            gl_FragColor = vec4(col, min(0.36, a));
           }
         `,
         transparent: true,
@@ -998,21 +998,29 @@ export class WastelandParticlePool {
           vec2 p = gl_PointCoord - 0.5;
           float r = length(p);
           if (r > 0.5) discard;
-          // Crisp incandescent star core + silky exponential bloom halo + chromatic plasma ring shimmer!
+          // Realistic turbulent combustion fire-tongues (mode 0) vs plasma (mode 1) & water (mode 2)!
           float isWater = step(1.5, vMode);
-          float core = exp(-r * r * mix(52.0, 24.0, isWater));
-          float halo = pow(clamp(1.0 - r * 2.0, 0.0, 1.0), mix(1.85, 1.55, isWater));
+          float isPlasma = step(0.5, vMode) * (1.0 - isWater);
+          float isFire = 1.0 - step(0.5, vMode);
+          float ang = atan(p.y, p.x);
+          float flameTurb = 1.0 + isFire * (0.28 * sin(ang * 5.0 + r * 9.0) + 0.16 * cos(ang * 9.0 - r * 14.0));
+          float rf = r * mix(1.0, flameTurb, 0.72);
+          float core = exp(-rf * rf * mix(44.0, 22.0, isWater));
+          float halo = pow(clamp(1.0 - rf * 2.0, 0.0, 1.0), mix(2.25, 1.6, isWater));
           float ringDist = (r - 0.24) / 0.055;
-          float shockRing = (1.0 - isWater) * exp(-ringDist * ringDist) * 0.22;
-          // Cinema horizontal anamorphic micro-glint + sharp cross flare on hot plasma & sparks
-          float crossGlint = (vMode < 1.5)
-            ? exp(-abs(p.x) * 32.0) * exp(-abs(p.y) * 8.0) * 0.58
-            + exp(-abs(p.y) * 40.0) * exp(-abs(p.x) * 3.8) * 0.82
-            : 0.0;
-          float energy = core * 1.05 + halo * 0.34 + crossGlint * 0.22 + shockRing * 0.45;
-          float a = clamp(energy * vAlpha * uDensity, 0.0, 0.72);
+          float shockRing = isPlasma * exp(-ringDist * ringDist) * 0.18;
+          // Restrict cross-flare strictly to electric plasma sparks so fire explosions never blind the camera
+          float crossGlint = isPlasma * (
+            exp(-abs(p.x) * 32.0) * exp(-abs(p.y) * 8.0) * 0.42
+            + exp(-abs(p.y) * 40.0) * exp(-abs(p.x) * 3.8) * 0.56
+          );
+          float energy = core * mix(0.82, 0.96, isPlasma) + halo * mix(0.24, 0.30, isWater) + crossGlint * 0.20 + shockRing * 0.35;
+          float maxAlpha = mix(0.42, 0.56, max(isPlasma, isWater));
+          float a = clamp(energy * vAlpha * uDensity, 0.0, maxAlpha);
           if (a < 0.008) discard;
-          vec3 col = vColor * (0.72 + core * 1.15 + shockRing * 0.4);
+          // Deepen outer fire edges toward smoky ember crimson while keeping small core molten gold
+          vec3 fireCol = mix(vColor * vec3(0.72, 0.36, 0.16), vColor, clamp(core * 1.45, 0.0, 1.0));
+          vec3 col = mix(vColor * (0.68 + core * 0.72), fireCol * (0.65 + core * 0.65), isFire);
           gl_FragColor = vec4(col, a);
         }
       `,
@@ -1079,10 +1087,10 @@ export class WastelandParticlePool {
             float fr = (rw - 0.91) / 0.045;
             float outerFringe = exp(-fr * fr) * 0.72;
             float spike = pow(max(0.0, sin(ang * 18.0 + uSeed * 2.1)), 6.0) * mainRing * 0.45;
-            float a = (mainRing * 0.82 + innerEcho * 0.42 + outerFringe * 0.38 + spike * 0.65) * uAlpha;
+            float a = (mainRing * 0.68 + innerEcho * 0.28 + outerFringe * 0.24 + spike * 0.42) * uAlpha;
             if (a < 0.008) discard;
-            vec3 col = mix(uColorA, uColorB, clamp(mainRing * 0.95 + (1.0 - uProgress) * 0.48, 0.0, 1.0)) * 1.35;
-            col += vec3(0.24, 0.95, 1.55) * outerFringe * 0.42;
+            vec3 col = mix(uColorA, uColorB, clamp(mainRing * 0.78 + (1.0 - uProgress) * 0.32, 0.0, 1.0)) * 0.86;
+            col += vec3(0.18, 0.62, 1.05) * outerFringe * 0.24;
             gl_FragColor = vec4(col, a);
           }
         `,
@@ -1502,47 +1510,49 @@ export class WastelandParticlePool {
 
     for (let i = 0; i < count; i++) {
       const a = (i / count) * Math.PI * 2 + Math.random() * 0.35;
-      const spd = (11 + Math.random() * 19) * scale;
+      const spd = (12 + Math.random() * 20) * scale;
+      // Push ejecta clear of the chassis silhouette (2.8m ring) so the car stays sharp & visible!
       this.emitDust(
-        x + Math.cos(a) * 2.0,
-        y + 0.44,
-        z + Math.sin(a) * 2.0,
+        x + Math.cos(a) * 2.8,
+        y + 0.36,
+        z + Math.sin(a) * 2.8,
         Math.cos(a) * spd,
-        (3.4 + Math.random() * 6.8) * scale,
+        (2.8 + Math.random() * 5.6) * scale,
         Math.sin(a) * spd,
-        1.15 + Math.random() * 0.9,
+        1.0 + Math.random() * 0.75,
         false,
         'ejecta'
       );
-      if (scale > 0.78 && i % 4 === 0) {
+      if (scale > 0.78 && i % 5 === 0) {
         const lastIdx = (this.dustCursor + this.maxDust - 1) % this.maxDust;
-        this.dustSlots[lastIdx].heatInit = Math.min(0.75, (scale - 0.6) * 0.72);
-        this.dustSlots[lastIdx].heatDecay = 3.6;
+        this.dustSlots[lastIdx].heatInit = Math.min(0.45, (scale - 0.65) * 0.46);
+        this.dustSlots[lastIdx].heatDecay = 4.2;
         this.dustHeats[lastIdx] = this.dustSlots[lastIdx].heatInit;
       }
     }
 
-    const inner = Math.max(9, Math.round(count * 0.45));
+    // Low outer rooster plumes (kept off center chassis sightline!)
+    const inner = Math.max(5, Math.round(count * 0.22));
     for (let i = 0; i < inner; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const spd = 2.4 + Math.random() * 6.2;
+      const a = (i / inner) * Math.PI * 2 + Math.random() * 0.4;
+      const spd = 4.2 + Math.random() * 6.4;
       this.emitDust(
-        x + Math.cos(a) * 1.45,
-        y + 0.72,
-        z + Math.sin(a) * 1.45,
+        x + Math.cos(a) * 2.25,
+        y + 0.48,
+        z + Math.sin(a) * 2.25,
         Math.cos(a) * spd,
-        5.2 + Math.random() * 5.6,
+        3.4 + Math.random() * 3.8,
         Math.sin(a) * spd,
-        1.5 + Math.random() * 0.8,
-        false,
-        'rooster'
+        1.05 + Math.random() * 0.55,
+        true,
+        'exhaust'
       );
     }
 
-    // Automatically fling tumbling dark basalt rock chips outward from landing crater
+    // Tumbling dark basalt rock chips outward from landing crater
     this.emitDebris(x, y + 0.32, z, 0, 6.2 * scale, 0, Math.min(12, Math.max(4, Math.round(5 + scale * 4))), y);
-    // Fiery incandescent glow burst + golden dust halo droplets
-    this.emitGlowBurst(x, y + 0.38, z, Math.round(14 + scale * 12), 0, 0, 14 * scale, 0, y);
+    // Controlled realistic combustion embers (never a white-out sphere over the car!)
+    this.emitGlowBurst(x, y + 0.28, z, Math.round(9 + scale * 7), 0, 0, 15 * scale, 0, y);
   }
 
   /** Emits an HDR additive glowing spark/plasma/water-droplet burst (far thicker than 1px lines!). */
@@ -1635,7 +1645,7 @@ export class WastelandParticlePool {
     mesh.visible = true;
   }
 
-  /** Explosive multi-layer metal shunt / ram collision burst! */
+  /** Directed cinematic metal shunt / ram explosion — keeps racing car crisp & clearly visible! */
   public emitShuntExplosion(
     x: number,
     y: number,
@@ -1645,47 +1655,50 @@ export class WastelandParticlePool {
     groundY: number,
     isShunt: boolean
   ): void {
-    this.emitSparks(x, y, z, isShunt ? 48 : 28, nx, nz, groundY);
+    // Offset burst outward along impact normal so fire & smoke frame the car rather than blinding it
+    const ox = x + nx * (isShunt ? 1.4 : 0.7);
+    const oz = z + nz * (isShunt ? 1.4 : 0.7);
+    this.emitSparks(ox, y, oz, isShunt ? 36 : 22, nx, nz, groundY);
     this.emitGlowBurst(
-      x,
-      y,
-      z,
-      isShunt ? 36 : 18,
-      nx * 0.5,
-      nz * 0.5,
-      isShunt ? 24 : 15,
+      ox,
+      y + 0.15,
+      oz,
+      isShunt ? 16 : 10,
+      nx * 0.7,
+      nz * 0.7,
+      isShunt ? 19 : 13,
       0,
       groundY
     );
-    this.emitSonicBurst(x, y, z, nx, 0.15, nz, {
-      colorHexA: isShunt ? 0xff4c1a : 0xffaa2b,
-      colorHexB: 0xfff5cf,
-      maxScale: isShunt ? 10.5 : 5.8,
-      life: isShunt ? 0.44 : 0.3,
-      strength: isShunt ? 1.35 : 0.9,
+    this.emitSonicBurst(ox, y, oz, nx, 0.12, nz, {
+      colorHexA: isShunt ? 0xe84812 : 0xf29f24,
+      colorHexB: 0xffddb0,
+      maxScale: isShunt ? 7.4 : 4.6,
+      life: isShunt ? 0.36 : 0.26,
+      strength: isShunt ? 0.72 : 0.48,
     });
-    // Incandescent fireball soot puff + billowing ejecta kick
-    const puffs = isShunt ? 6 : 2;
+    // Realistic billowing dark charcoal smoke + warm base glow (no milky white-out dome over chassis!)
+    const puffs = isShunt ? 5 : 2;
     for (let i = 0; i < puffs; i++) {
       this.emitDust(
-        x + (Math.random() - 0.5) * 1.1,
-        y + (Math.random() - 0.5) * 0.6,
-        z + (Math.random() - 0.5) * 1.1,
-        nx * (3 + Math.random() * 5) + (Math.random() - 0.5) * 6,
-        2.2 + Math.random() * 4.5,
-        nz * (3 + Math.random() * 5) + (Math.random() - 0.5) * 6,
-        isShunt ? 0.95 + Math.random() * 0.45 : 0.65,
+        ox + (Math.random() - 0.5) * 1.4,
+        y + 0.15 + Math.random() * 0.4,
+        oz + (Math.random() - 0.5) * 1.4,
+        nx * (5.2 + Math.random() * 6.5) + (Math.random() - 0.5) * 5.5,
+        2.6 + Math.random() * 3.8,
+        nz * (5.2 + Math.random() * 6.5) + (Math.random() - 0.5) * 5.5,
+        isShunt ? 0.92 + Math.random() * 0.38 : 0.62,
         true,
         'exhaust'
       );
       const lastIdx = (this.dustCursor + this.maxDust - 1) % this.maxDust;
-      this.dustSlots[lastIdx].heatInit = isShunt ? 1.0 : 0.7;
-      this.dustSlots[lastIdx].heatDecay = 2.6;
+      this.dustSlots[lastIdx].heatInit = isShunt ? 0.52 : 0.36;
+      this.dustSlots[lastIdx].heatDecay = 3.8;
       this.dustHeats[lastIdx] = this.dustSlots[lastIdx].heatInit;
     }
-    this.emitDust(x, y - 0.35, z, nx * 3.5, 2.2, nz * 3.5, isShunt ? 1.35 : 0.95, false, 'ejecta');
+    this.emitDust(ox, y - 0.25, oz, nx * 5.0, 2.0, nz * 5.0, isShunt ? 1.15 : 0.85, false, 'ejecta');
     if (isShunt) {
-      this.emitLandingExplosion(x, groundY, z, 18, 0.9);
+      this.emitDebris(ox, y + 0.25, oz, nx * 3.0, 5.4, nz * 3.0, 7, groundY);
     }
   }
 
@@ -2219,17 +2232,18 @@ export class WastelandParticlePool {
         if (s.z > sMaxZ) sMaxZ = s.z;
         if (tz > sMaxZ) sMaxZ = tz;
 
-        const k = s.intensity * Math.pow(fade, 0.7);
-        const whitePhase = Math.max(0, 1 - t * 2.5);
-        const amberPhase = Math.max(0, 1 - t * 1.18);
-        this.sparkColors[base] = (1.35 + 1.45 * amberPhase + 0.8 * whitePhase) * k;
-        this.sparkColors[base + 1] = (0.24 + 1.38 * amberPhase + 1.25 * whitePhase) * k;
-        this.sparkColors[base + 2] = (0.02 + 0.18 * amberPhase + 1.72 * whitePhase * whitePhase) * k;
+        // Crisp molten-gold -> bright amber -> deep crimson metal sparks (never blinding white smears!)
+        const k = s.intensity * Math.pow(fade, 0.78);
+        const whitePhase = Math.max(0, 1 - t * 3.2);
+        const amberPhase = Math.max(0, 1 - t * 1.25);
+        this.sparkColors[base] = (1.10 + 0.72 * amberPhase + 0.25 * whitePhase) * k;
+        this.sparkColors[base + 1] = (0.18 + 0.68 * amberPhase + 0.48 * whitePhase) * k;
+        this.sparkColors[base + 2] = (0.015 + 0.08 * amberPhase + 0.45 * whitePhase * whitePhase) * k;
 
-        const tk = k * 0.64;
-        this.sparkColors[base + 3] = (1.05 + 1.05 * amberPhase) * tk;
-        this.sparkColors[base + 4] = (0.14 + 0.85 * amberPhase) * tk;
-        this.sparkColors[base + 5] = (0.015 + 0.18 * whitePhase) * tk;
+        const tk = k * 0.58;
+        this.sparkColors[base + 3] = (0.85 + 0.62 * amberPhase) * tk;
+        this.sparkColors[base + 4] = (0.10 + 0.46 * amberPhase) * tk;
+        this.sparkColors[base + 5] = (0.01 + 0.05 * whitePhase) * tk;
 
         maxActiveSparkIdx = i;
         anySparkDirty = true;
@@ -2438,20 +2452,21 @@ export class WastelandParticlePool {
         this.glowModes[i] = gs.mode;
 
         if (gs.mode === 1) {
-          const w = Math.max(0, 1 - t * 2.2);
-          this.glowColors[i * 3] = 0.25 + w * 2.0;
-          this.glowColors[i * 3 + 1] = 1.25 + w * 1.4;
-          this.glowColors[i * 3 + 2] = 2.6 + w * 0.9;
+          const w = Math.max(0, 1 - t * 2.4);
+          this.glowColors[i * 3] = 0.18 + w * 1.05;
+          this.glowColors[i * 3 + 1] = 0.88 + w * 0.85;
+          this.glowColors[i * 3 + 2] = 1.65 + w * 0.55;
         } else if (gs.mode === 2) {
-          this.glowColors[i * 3] = 0.78;
-          this.glowColors[i * 3 + 1] = 1.18;
-          this.glowColors[i * 3 + 2] = 1.38;
+          this.glowColors[i * 3] = 0.72;
+          this.glowColors[i * 3 + 1] = 1.06;
+          this.glowColors[i * 3 + 2] = 1.24;
         } else {
-          const white = Math.max(0, 1 - t * 2.8);
-          const amber = Math.max(0, 1 - t * 1.25);
-          this.glowColors[i * 3] = 1.45 + amber * 1.35 + white * 1.1;
-          this.glowColors[i * 3 + 1] = 0.22 + amber * 1.15 + white * 1.5;
-          this.glowColors[i * 3 + 2] = 0.04 + white * 1.45;
+          // Photographic blackbody combustion: brief golden core -> vivid orange flame -> dark crimson ember
+          const hot = Math.max(0, 1 - t * 3.6);
+          const amber = Math.max(0, 1 - t * 1.35);
+          this.glowColors[i * 3] = 0.55 + amber * 0.92 + hot * 0.48;
+          this.glowColors[i * 3 + 1] = 0.08 + amber * 0.42 + hot * 0.56;
+          this.glowColors[i * 3 + 2] = 0.01 + hot * 0.22;
         }
         maxGlowIdx = i;
         if (i > glowDirtyEnd) glowDirtyEnd = i;

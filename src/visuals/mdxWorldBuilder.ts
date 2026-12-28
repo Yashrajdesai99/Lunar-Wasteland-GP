@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { CraterCircuit } from '../track/circuit';
 import {
   createRoadRibbonGroundQuery,
@@ -8,6 +9,20 @@ import { createMdxTextures } from './mdxTextures';
 import type { ProceduralTexturePack } from './textures';
 import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
 import type { BoostZone, BuildWorldOptions, SolidCollisionResult, WorldCollider, WorldHandles, WorldLandmarkPin } from './worldBuilder';
+
+const mdxGlbCache = new Map<string, Promise<THREE.Group>>();
+const mdxGltfLoader = new GLTFLoader();
+
+function loadMdxGlbCached(url: string): Promise<THREE.Group> {
+  let promise = mdxGlbCache.get(url);
+  if (!promise) {
+    promise = new Promise<THREE.Group>((resolve, reject) => {
+      mdxGltfLoader.load(url, (gltf) => resolve(gltf.scene), undefined, reject);
+    });
+    mdxGlbCache.set(url, promise);
+  }
+  return promise.then((proto) => proto.clone(true));
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -307,6 +322,7 @@ export function buildMdxWorld(
     scene.add(worldRoot);
   }
 
+  let disposed = false;
   const track = <T extends { dispose: () => void }>(item: T): T => {
     disposables.push(item);
     return item;
@@ -447,13 +463,20 @@ export function buildMdxWorld(
   const rng = mulberry32(202604);
   const n = circuit.samples.length;
 
-  // ── 1. Golden Hour Desert Sky Dome (Single-Scattering Rayleigh/Mie + 3-Layer Backlit Volumetric Clouds!) ──
-  const skyGeo = track(new THREE.SphereGeometry(4800, isLight ? 24 : 44, isLight ? 14 : 28));
+  // ── 1. Photoreal Golden-Hour Desert Sky Dome (1 texture fetch, zero FBM ALU, seamless mirrored wrap!) ──
+  let photoSkyReady = false;
+  const skyGeo = track(new THREE.SphereGeometry(4800, isLight ? 24 : 40, isLight ? 14 : 24));
+  const skyPlaceholderData = new Uint8Array([190, 125, 75, 255]);
+  const skyFallbackTex = track(new THREE.DataTexture(skyPlaceholderData, 1, 1, THREE.RGBAFormat));
+  skyFallbackTex.needsUpdate = true;
+
   const skyMat = track(
     new THREE.ShaderMaterial({
       uniforms: {
         uSunDir: sharedUniforms.uSunDir,
         uTime: sharedUniforms.uTime,
+        uSkyMap: { value: skyFallbackTex },
+        uHasSkyMap: { value: 0.0 },
       },
       vertexShader: `
         varying vec3 vDir;
@@ -465,126 +488,41 @@ export function buildMdxWorld(
       fragmentShader: `
         uniform vec3 uSunDir;
         uniform float uTime;
+        uniform sampler2D uSkyMap;
+        uniform float uHasSkyMap;
         varying vec3 vDir;
-
-        float skyHash(vec2 p) {
-          p = fract(p * vec2(127.1, 311.7));
-          p += dot(p, p + 34.5);
-          return fract(p.x * p.y);
-        }
-        float skyNoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          return mix(
-            mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), f.x),
-            mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + vec2(1.0, 1.0)), f.x),
-            f.y
-          );
-        }
-        float skyFbm3(vec2 p) {
-          float v = skyNoise(p) * 0.56;
-          p = mat2(0.80, 0.60, -0.60, 0.80) * p * 2.07 + vec2(4.3, -2.9);
-          v += skyNoise(p) * 0.29;
-          p = mat2(0.80, -0.60, 0.60, 0.80) * p * 2.18 + vec2(-3.1, 5.7);
-          v += skyNoise(p) * 0.15;
-          return v;
-        }
-        float hgPhase(float cosTheta, float g) {
-          float g2 = g * g;
-          float denom = max(0.06, 1.0 + g2 - 2.0 * g * cosTheta);
-          return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
-        }
 
         void main() {
           vec3 d = normalize(vDir);
           vec3 L = normalize(uSunDir);
-          float elev = max(0.0, d.y);
+          float elev = clamp(d.y, -1.0, 1.0);
           float cosTheta = dot(d, L);
 
-          // Crisp cinematic desert sky: rich cerulean zenith -> luminous azure -> peach-gold horizon (no muddy grey band!)
-          float airmass = exp(-elev * 5.8);
-          float upperAirmass = exp(-elev * 2.15);
-          vec3 zenithBlue = vec3(0.052, 0.195, 0.51);
-          vec3 upperAzure = vec3(0.19, 0.44, 0.72);
-          vec3 midPeach = vec3(0.86, 0.53, 0.30);
-          vec3 horizonGold = vec3(1.18, 0.54, 0.18);
-          vec3 col = mix(zenithBlue, upperAzure, smoothstep(0.55, 0.12, elev));
-          col = mix(col, midPeach, pow(upperAirmass, 1.45) * 0.72);
-          col = mix(col, horizonGold, airmass * 0.94);
+          // Align horizontal center-right of sky photo directly down the sun/canyon break azimuth
+          float sunAz = atan(L.x, -L.z);
+          float az = atan(d.x, -d.z) - sunAz;
+          // Seamless triangle-wave wrap (0 -> 1 -> 0) eliminates 360-degree seam completely!
+          float rawU = fract(az * 0.15915494 + 0.36);
+          float u = 1.0 - abs(rawU * 2.0 - 1.0);
+          // Clamp edges slightly away from border texels to keep bilinear filtering artifact-free
+          u = mix(0.01, 0.99, u);
+          // Map upper hemisphere smoothly from horizon dust band (v=0.05) to deep cerulean zenith (v=0.98)
+          float v = clamp(0.14 + pow(max(0.0, elev), 0.78) * 0.85, 0.02, 0.99);
 
-          // Clean angular brightness balance (cooler deep sky opposite the sun, golden scatter toward sun)
-          float sunSide = smoothstep(-0.35, 0.85, cosTheta);
-          col = mix(col * vec3(0.90, 0.96, 1.06), col, sunSide * 0.65 + 0.35);
-          // Chappuis ozone Belt-of-Venus anti-solar lavender-rose twilight band opposite the golden sun
-          float beltOfVenus = exp(-pow((elev - 0.14) / 0.085, 2.0)) * (1.0 - sunSide);
-          col = mix(col, vec3(0.60, 0.38, 0.52), beltOfVenus * 0.34);
+          vec3 texCol = texture2D(uSkyMap, vec2(u, v)).rgb;
+          // Texture is SRGB-decoded -> linear; lift sunny sky slightly for crisp ACES highlights
+          vec3 col = texCol * 1.12;
+          // Add gentle animated solar corona pulse near the real sun direction
+          float sunHalo = pow(max(0.0, cosTheta), 18.0) * 0.24;
+          float sunCore = smoothstep(0.9980, 0.9995, cosTheta);
+          col += vec3(1.15, 0.68, 0.30) * sunHalo + vec3(2.1, 1.48, 0.88) * sunCore;
 
-          // Henyey-Greenstein Mie aureole + crisp solar glow + burning core disc
-          float mieBroad = hgPhase(cosTheta, 0.74) * (0.30 + 0.95 * airmass);
-          float mieTight = hgPhase(cosTheta, 0.94) * 0.16;
-          col += vec3(1.02, 0.54, 0.22) * min(mieBroad, 1.45) * 0.48;
-          col += vec3(1.18, 0.78, 0.38) * min(mieTight, 1.9) * 0.66;
-          float sunHalo = pow(max(0.0, cosTheta), 28.0) * 0.45;
-          float sunCore = smoothstep(0.9978, 0.99945, cosTheta);
-          col += vec3(1.25, 0.76, 0.36) * sunHalo + vec3(2.85, 2.05, 1.22) * sunCore;
+          // Ground-hemisphere warm sand bounce so planar reflection/grazing cracks never sample black
+          vec3 groundBounce = vec3(0.32, 0.13, 0.05);
+          col = mix(groundBounce, col, smoothstep(-0.14, 0.02, elev));
 
-          // Visible high-altitude wind-streaked cirrus + crisp sunlit/shadowed desert altocumulus RIGHT inside canyon gap!
-          if (d.y > 0.014) {
-            float gapFade = smoothstep(0.014, 0.085, d.y);
-            float highFade = smoothstep(0.04, 0.22, d.y);
-            vec2 projUv = d.xz / (d.y + 0.16);
-            vec2 drift = vec2(uTime * 0.0085, uTime * 0.0028);
-
-            // 1) Crisp wind-streaked high cirrus veil (rose-gold backlit wisps across blue sky!)
-            vec2 cirUv = vec2(projUv.x * 1.15, projUv.y * 3.15) + drift * 0.55;
-            vec2 cirWarp = vec2(skyNoise(cirUv * 0.9 + 1.7), skyNoise(cirUv * 0.9 - 2.3)) * 0.42;
-            float cirN = skyFbm3(cirUv + cirWarp);
-            float cirDens = smoothstep(0.49, 0.74, cirN) * gapFade * 0.46;
-            vec3 cirDark = vec3(0.48, 0.36, 0.42);
-            vec3 cirLit = mix(vec3(1.06, 0.74, 0.54), vec3(1.48, 0.98, 0.56), pow(max(0.0, cosTheta), 3.0));
-            col = mix(col, mix(cirDark, cirLit, 0.62 + 0.38 * sunSide), cirDens);
-
-            // 2) Sculpted desert altocumulus cloud decks with cool violet-slate bellies & blazing golden rims
-            vec2 sunStep = L.xz * 0.18;
-            vec3 cloudAcc = vec3(0.0);
-            float cloudAlpha = 0.0;
-
-            for (int layer = 0; layer < 2; layer++) {
-              float lf = float(layer);
-              float scale = layer == 0 ? 1.55 : 2.65;
-              vec2 uv = projUv * scale + drift * (1.0 + lf * 0.45) + vec2(lf * 9.1, -lf * 5.4);
-              vec2 warp = vec2(skyNoise(uv * 0.75 + vec2(2.1, 4.7)), skyNoise(uv * 0.75 - vec2(3.8, 1.3))) - 0.5;
-              float n0 = skyFbm3(uv + warp * 0.48);
-              float thresh = layer == 0 ? 0.46 : 0.51;
-              float dens = smoothstep(thresh, thresh + 0.145, n0) * (layer == 0 ? 0.78 : 0.58) * (layer == 0 ? gapFade : highFade);
-              if (dens > 0.005) {
-                float nSun = skyFbm3(uv + warp * 0.48 + sunStep * (layer == 0 ? 1.15 : 0.85));
-                float directLit = clamp(1.0 - smoothstep(thresh - 0.05, thresh + 0.22, nSun), 0.0, 1.0);
-                // Crisp silver-lining rim around sunlit cloud edges facing the sun
-                float rim = smoothstep(0.02, 0.35, 1.0 - dens) * (0.35 + 0.65 * pow(max(0.0, cosTheta), 4.0));
-                vec3 bellyCol = mix(vec3(0.19, 0.16, 0.26), vec3(0.38, 0.24, 0.22), sunSide * 0.7);
-                vec3 bodyCol = mix(vec3(0.68, 0.47, 0.42), vec3(1.12, 0.74, 0.48), sunSide);
-                vec3 rimCol = vec3(1.52, 0.94, 0.46);
-                vec3 cCol = mix(bellyCol, bodyCol, clamp(directLit * 0.92 + 0.18, 0.0, 1.0));
-                cCol = mix(cCol, rimCol, clamp(rim * directLit * 0.95, 0.0, 0.92));
-                float w = dens * (1.0 - cloudAlpha);
-                cloudAcc += cCol * w;
-                cloudAlpha += w;
-              }
-            }
-            col = col * (1.0 - cloudAlpha * 0.88) + cloudAcc;
-          }
-
-          // Low golden desert dust haze band kissing the canyon rims
-          float hazeBand = exp(-elev * 9.5);
-          col = mix(col, vec3(0.92, 0.48, 0.21), hazeBand * 0.44);
-
-          // Subtle anti-banding dither so smooth blue->peach sky never steps at 8-bit
-          col += (skyHash(gl_FragCoord.xy) - 0.5) * 0.0055;
-
-          // Below-horizon warm bounce so cracks/mirror never sample black
-          col = mix(vec3(0.32, 0.12, 0.045), col, smoothstep(-0.18, 0.035, d.y));
+          // Fallback before async JPG completes
+          col = mix(vec3(0.55, 0.30, 0.14), col, uHasSkyMap);
           gl_FragColor = vec4(col, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -597,7 +535,35 @@ export function buildMdxWorld(
   );
   const skyMesh = new THREE.Mesh(skyGeo, skyMat);
   skyMesh.frustumCulled = false;
+  skyMesh.visible = false;
   worldRoot.add(skyMesh);
+
+  // Load photoreal golden-hour desert sky JPG asynchronously (zero boot stall; falls back to HDRI sky until ready!)
+  const skyLoader = new THREE.TextureLoader();
+  skyLoader.load(
+    '/textures/mdx/desert_sky_sunset.jpg',
+    (tex) => {
+      if (disposed) {
+        tex.dispose();
+        return;
+      }
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.MirroredRepeatWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = true;
+      track(tex);
+      skyMat.uniforms.uSkyMap.value = tex;
+      skyMat.uniforms.uHasSkyMap.value = 1.0;
+      photoSkyReady = true;
+      skyMesh.visible = true;
+    },
+    undefined,
+    () => {
+      // Silent fallback to equirectangular hdriSky scene.background
+    }
+  );
 
   // ── 2. Sculpted Canyon Floor & Worn Dirt Racing Path (darker smooth racing line + wet stream banks + caustics!) ──
   const preFloor = options?.precomputedMdxFloor;
@@ -769,9 +735,27 @@ export function buildMdxWorld(
         // Texture Splatting: outer talus gravel scree & wind-blown sand drifts near cliff aprons
         float mdxTalus = smoothstep(0.39, 0.50, mdxLatAbs + (mdxMidN - 0.5) * 0.06);
         vec3 mdxScreeCol = mix(vec3(0.16, 0.078, 0.038), vec3(0.28, 0.135, 0.062), mdxGrainN);
-        diffuseColor.rgb = mix(diffuseColor.rgb, mdxScreeCol, mdxTalus * 0.42);
+        diffuseColor.rgb = mix(diffuseColor.rgb, mdxScreeCol, mdxTalus * 0.48);
         // Subtle cliff-foot contact AO darkening where valley walls sit on sand
-        diffuseColor.rgb *= (1.0 - mdxTalus * 0.24);
+        diffuseColor.rgb *= (1.0 - mdxTalus * 0.28);
+
+        // Distinct compacted darker racing groove down center lane for high-speed depth perception
+        float mdxGroove = 1.0 - smoothstep(0.06, 0.21, abs(vMdxRoadUv.x - 0.5));
+        float mdxTrackMarks = smoothstep(0.015, 0.055, abs(abs(vMdxRoadUv.x - 0.5) - 0.075));
+        diffuseColor.rgb *= (1.0 - mdxGroove * 0.24 - (1.0 - mdxTrackMarks) * 0.14);
+
+        // Painted weathered cream shoulder edge lines + dashed center speed ticks!
+        float mdxShoulderDist = abs(mdxLatAbs - 0.305);
+        float mdxEdgeLine = (1.0 - smoothstep(0.008, 0.017, mdxShoulderDist)) * (0.68 + 0.32 * mdxMidN);
+        float mdxDashPattern = step(0.54, fract(vMdxRoadUv.y * 1.45));
+        float mdxCenterDash = (1.0 - smoothstep(0.004, 0.009, abs(vMdxRoadUv.x - 0.5))) * mdxDashPattern * 0.55;
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.78, 0.62), max(mdxEdgeLine * 0.72, mdxCenterDash * 0.52));
+
+        // Alternating red/white painted desert rumble curb strips flanking the shoulder edges
+        float mdxCurbZone = (1.0 - smoothstep(0.018, 0.032, abs(mdxLatAbs - 0.335))) * (0.85 + 0.15 * mdxMidN);
+        float mdxCurbStripe = step(0.5, fract(vMdxRoadUv.y * 3.1));
+        vec3 mdxCurbCol = mix(vec3(0.76, 0.14, 0.09), vec3(0.90, 0.86, 0.78), mdxCurbStripe);
+        diffuseColor.rgb = mix(diffuseColor.rgb, mdxCurbCol, mdxCurbZone * 0.72);
 
         // Subtle warm-ochre to deep terracotta color variation so dry canyon sand never looks flat or plastic
         vec3 mdxDeepTerra = vec3(0.80, 0.70, 0.65);
@@ -843,7 +827,7 @@ export function buildMdxWorld(
           ${(getWorldSssProfile('mdx').intensity * 0.78).toFixed(3)}
         );
         float mdxSandGlint = evalMicroGlint(vMdxPosW, mdxFlrN, mdxFlrV, mdxFlrL, sqrt(mdxDistSq));
-        gl_FragColor.rgb += vec3(1.0, 0.84, 0.54) * (mdxSandGlint * ${getWorldSssProfile('mdx').glintStrength.toFixed(3)} * (1.0 - mdxWet) * (1.0 - mdxSubmerged));
+        gl_FragColor.rgb += vec3(1.0, 0.84, 0.54) * (mdxSandGlint * ${(getWorldSssProfile('mdx').glintStrength * 0.25).toFixed(3)} * (1.0 - mdxWet) * (1.0 - mdxSubmerged));
         gl_FragColor.rgb += mdxWetSsr(mdxFlrN, mdxFlrV, mdxFlrL, mdxWet * (1.0 - mdxSubmerged * 0.65));
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vMdxPosW, cameraPosition, uWaterY));`
       );
@@ -1830,6 +1814,7 @@ export function buildMdxWorld(
       for (let i = 0; i < shaftMeshes.length; i++) shaftMeshes[i].visible = savedShaftVis[i];
       for (let i = 0; i < wisps.length; i++) wisps[i].mesh.visible = savedWispVis[i];
       for (let i = 0; i < distantOuterRings.length; i++) distantOuterRings[i].visible = savedOuterVis[i];
+      for (let i = 0; i < savedExtPoints.length; i++) savedExtPoints[i].visible = savedExtPointsVis[i];
       renderer.xr.enabled = prevXr;
       renderer.shadowMap.autoUpdate = prevShadow;
       renderer.setRenderTarget(prevRT);
@@ -2125,63 +2110,9 @@ export function buildMdxWorld(
     shaftMeshes.push(shaft);
   }
 
-  // Suspended golden canyon dust motes floating everywhere in the air (1 GPU Points draw call!)
-  const moteCount = isLight ? 140 : 360;
-  const motePos = new Float32Array(moteCount * 3);
-  const moteSeed = new Float32Array(moteCount);
-  for (let i = 0; i < moteCount; i++) {
-    motePos[i * 3] = (rng() - 0.5) * 95;
-    motePos[i * 3 + 1] = rng() * 28;
-    motePos[i * 3 + 2] = (rng() - 0.5) * 95;
-    moteSeed[i] = rng();
-  }
-  const moteGeo = track(new THREE.BufferGeometry());
-  moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
-  moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeed, 1));
-  const moteMat = track(
-    new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: sharedUniforms.uTime,
-        uSunDir: sharedUniforms.uSunDir,
-      },
-      vertexShader: `
-        attribute float aSeed;
-        uniform float uTime;
-        uniform vec3 uSunDir;
-        varying float vAlpha;
-        void main() {
-          vec3 box = vec3(95.0, 28.0, 95.0);
-          vec3 p = position + vec3(uTime * (1.2 + aSeed * 1.4), sin(uTime * 0.4 + aSeed * 20.0) * 1.1, uTime * 0.5);
-          vec3 rel = mod(p - cameraPosition + box * 0.5, box) - box * 0.5;
-          vec3 wp = cameraPosition + rel;
-          vec4 mv = viewMatrix * vec4(wp, 1.0);
-          if (mv.z > -1.0) { gl_PointSize = 0.0; gl_Position = vec4(2.0); return; }
-          float dist = -mv.z;
-          vec3 ray = normalize(mv.xyz);
-          vec3 sunV = normalize((viewMatrix * vec4(uSunDir, 0.0)).xyz);
-          float forward = pow(max(0.0, dot(ray, sunV)), 2.5);
-          vAlpha = (0.14 + forward * 0.36) * smoothstep(2.0, 8.0, dist);
-          gl_PointSize = clamp((2.4 + aSeed * 2.8) * (150.0 / dist), 1.0, 10.0);
-          gl_Position = projectionMatrix * mv;
-        }
-      `,
-      fragmentShader: `
-        varying float vAlpha;
-        void main() {
-          vec2 c = gl_PointCoord - 0.5;
-          float r = length(c);
-          if (r > 0.5) discard;
-          float a = pow(1.0 - r * 2.0, 1.8) * vAlpha;
-          gl_FragColor = vec4(vec3(0.95, 0.72, 0.44), a);
-        }
-      `,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    })
-  );
-  const motes = new THREE.Points(moteGeo, moteMat);
-  motes.frustumCulled = false;
+  // Distant horizon dust haze only (removed distracting foreground white bokeh dots across viewport!)
+  const motes = new THREE.Group();
+  motes.visible = false;
   worldRoot.add(motes);
 
   // Low drifting canyon dust wisps hovering just above the packed-dirt floor
@@ -2210,69 +2141,410 @@ export function buildMdxWorld(
     wisps.push({ mesh: m, bx, by, bz, speed: 0.16 + rng() * 0.22, phase: rng() * Math.PI * 2 });
   }
 
-  // ── 9. Brutalist Canyon Race Dressing (Calibrated Metallic Steel Gantry, Chevrons & Fuel Drums!) ──
+  // ── 9. Architectural Truss Start/Finish Gantry, Speed Markers, Guardrails, Tire Barriers & Sponsors! ──
+  const steelMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xdce2e8,
+      roughness: 0.46,
+      metalness: 0.28,
+      envMapIntensity: 0.95,
+    })
+  );
+  const concreteMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x9c8b78,
+      roughness: 0.9,
+      metalness: 0.05,
+    })
+  );
   const rustMat = track(
     new THREE.MeshStandardMaterial({
-      color: 0xa46646,
+      color: 0xb67652,
       map: mdxTex.rustedIron,
-      roughness: 0.34,
-      metalness: 0.68,
-      envMapIntensity: 0.92,
+      roughness: 0.46,
+      metalness: 0.45,
+      envMapIntensity: 0.82,
     })
   );
 
-  // Weathered rusted-iron Start/Finish gantry straddling the canyon path at s=0
+  // Dynamic countdown light pod meshes (5 F1/GT lamps wired to game countdown!)
+  const countdownBulbMats: THREE.MeshStandardMaterial[] = [];
+  const pennantMeshes: THREE.Mesh[] = [];
   const gantryPostWorld: Array<{ x: number; y: number; z: number }> = [];
+
   {
     const s0 = circuit.samples[0];
     const gantry = new THREE.Group();
     gantry.position.set(s0.position.x, s0.position.y, s0.position.z);
     gantry.rotation.y = Math.atan2(-s0.tangent.x, -s0.tangent.z);
 
-    const postGeo = track(new THREE.BoxGeometry(0.95, 10.5, 0.95));
-    const span = s0.halfWidth + 2.4;
+    const span = s0.halfWidth + 2.6;
+    const h = 11.4;
+    const chordGeo = track(new THREE.BoxGeometry(0.32, h, 0.32));
+    const braceGeo = track(new THREE.BoxGeometry(0.14, 2.35, 0.14));
+    const footingGeo = track(new THREE.BoxGeometry(2.6, 1.35, 2.6));
+
+    // Twin open-lattice steel scaffolding towers + concrete footings
     for (const side of [-1, 1]) {
-      const post = new THREE.Mesh(postGeo, rustMat);
-      post.position.set(side * span, 5.1, 0);
-      post.castShadow = true;
-      gantry.add(post);
+      const tx = side * span;
+      const foot = new THREE.Mesh(footingGeo, concreteMat);
+      foot.position.set(tx, 0.55, 0);
+      foot.receiveShadow = true;
+      gantry.add(foot);
+
+      for (const ox of [-0.65, 0.65]) {
+        for (const oz of [-0.65, 0.65]) {
+          const chord = new THREE.Mesh(chordGeo, steelMat);
+          chord.position.set(tx + ox, h * 0.5 + 0.5, oz);
+          chord.castShadow = !isLight;
+          gantry.add(chord);
+        }
+      }
+      // Diagonal tower X-bracing bays
+      for (let bay = 0; bay < 5; bay++) {
+        const by = 1.6 + bay * 2.0;
+        for (const zf of [-0.65, 0.65]) {
+          const d1 = new THREE.Mesh(braceGeo, steelMat);
+          d1.position.set(tx, by, zf);
+          d1.rotation.z = 0.68;
+          gantry.add(d1);
+          const d2 = new THREE.Mesh(braceGeo, steelMat);
+          d2.position.set(tx, by, zf);
+          d2.rotation.z = -0.68;
+          gantry.add(d2);
+        }
+      }
+      // Flapping tall cloth vertical race pennant on outer tower flank
+      const penGeo = track(new THREE.PlaneGeometry(1.5, 5.2, 2, 6));
+      const penMat = track(
+        new THREE.MeshStandardMaterial({
+          color: side < 0 ? 0xf2c200 : 0xd93829,
+          roughness: 0.85,
+          side: THREE.DoubleSide,
+        })
+      );
+      const pen = new THREE.Mesh(penGeo, penMat);
+      pen.position.set(tx + side * 1.45, 7.6, 0);
+      gantry.add(pen);
+      pennantMeshes.push(pen);
+
       const px = s0.position.x + s0.right.x * side * span;
       const pz = s0.position.z + s0.right.z * side * span;
       gantryPostWorld.push({ x: px, y: s0.position.y + 0.05, z: pz });
-      registerCollider(px, pz, 1.0, s0.position.y - 1, s0.position.y + 10.5, 'pillar', true);
+      registerCollider(px, pz, 1.25, s0.position.y - 1, s0.position.y + h, 'pillar', true);
     }
-    const crossGeo = track(new THREE.BoxGeometry(span * 2 + 2.2, 0.85, 0.85));
-    const beam = new THREE.Mesh(crossGeo, rustMat);
-    beam.position.set(0, 9.8, 0);
-    beam.castShadow = true;
-    gantry.add(beam);
 
-    const bannerGeo = track(new THREE.PlaneGeometry(16, 3.8));
-    const bannerMat = track(
+    // Overhead deep box-truss bridge (upper + lower chords + diagonal web)
+    const bridgeLen = span * 2 + 2.6;
+    const hChordGeo = track(new THREE.BoxGeometry(bridgeLen, 0.34, 0.34));
+    for (const oy of [9.6, 11.2]) {
+      for (const oz of [-0.72, 0.72]) {
+        const hc = new THREE.Mesh(hChordGeo, steelMat);
+        hc.position.set(0, oy, oz);
+        hc.castShadow = !isLight;
+        gantry.add(hc);
+      }
+    }
+    const diagLen = Math.hypot(2.2, 1.6);
+    const webGeo = track(new THREE.BoxGeometry(0.14, diagLen, 0.14));
+    const webCount = Math.floor(bridgeLen / 2.2);
+    for (let w = 0; w < webCount; w++) {
+      const wx = -bridgeLen * 0.5 + 1.1 + w * 2.2;
+      const sign = w % 2 === 0 ? 1 : -1;
+      for (const oz of [-0.72, 0.72]) {
+        const strut = new THREE.Mesh(webGeo, steelMat);
+        strut.position.set(wx, 10.4, oz);
+        strut.rotation.z = sign * 0.92;
+        gantry.add(strut);
+      }
+    }
+
+    // Crisp overhead race banner canvas (high-contrast legible from both sides!)
+    const bannerTexCanvas = document.createElement('canvas');
+    bannerTexCanvas.width = 1024;
+    bannerTexCanvas.height = 192;
+    const bctx = bannerTexCanvas.getContext('2d')!;
+    bctx.fillStyle = '#12161c';
+    bctx.fillRect(0, 0, 1024, 192);
+    bctx.fillStyle = '#f2c200';
+    bctx.fillRect(0, 0, 1024, 16);
+    bctx.fillRect(0, 176, 1024, 16);
+    // Checkered flanks
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 3; c++) {
+        bctx.fillStyle = (r + c) % 2 === 0 ? '#efe6d4' : '#12161c';
+        bctx.fillRect(18 + c * 32, 32 + r * 32, 32, 32);
+        bctx.fillRect(910 + c * 32, 32 + r * 32, 32, 32);
+      }
+    }
+    bctx.fillStyle = '#f4f6f8';
+    bctx.font = '900 84px sans-serif';
+    bctx.textAlign = 'center';
+    bctx.textBaseline = 'middle';
+    bctx.fillText('APEX ZERO GP', 512, 98);
+    const gantryBannerTex = track(new THREE.CanvasTexture(bannerTexCanvas));
+    gantryBannerTex.colorSpace = THREE.SRGBColorSpace;
+    const boardGeo = track(new THREE.BoxGeometry(16.5, 2.3, 0.25));
+    const boardMat = track(
       new THREE.MeshStandardMaterial({
-        map: mdxTex.bannerTex,
-        transparent: true,
-        alphaTest: 0.35,
-        roughness: 0.92,
-        side: THREE.DoubleSide,
+        map: gantryBannerTex,
+        emissive: 0x222018,
+        emissiveIntensity: 0.45,
+        roughness: 0.52,
+        metalness: 0.22,
       })
     );
-    const banner = new THREE.Mesh(bannerGeo, bannerMat);
-    banner.position.set(0, 7.6, 0);
-    gantry.add(banner);
+    const boardFront = new THREE.Mesh(boardGeo, boardMat);
+    boardFront.position.set(0, 10.4, 0.88);
+    gantry.add(boardFront);
+    const boardBack = new THREE.Mesh(boardGeo, boardMat);
+    boardBack.position.set(0, 10.4, -0.88);
+    gantry.add(boardBack);
+
+    // Overhead twin floodlight fixtures illuminating the starting grid
+    const lampHousingGeo = track(new THREE.BoxGeometry(1.8, 0.42, 0.65));
+    const lampLensGeo = track(new THREE.PlaneGeometry(1.5, 0.36));
+    const lampLensMat = track(
+      new THREE.MeshBasicMaterial({ color: 0xfff0cc })
+    );
+    for (const lx of [-8.2, -3.5, 3.5, 8.2]) {
+      const hsg = new THREE.Mesh(lampHousingGeo, steelMat);
+      hsg.position.set(lx, 11.7, 0.55);
+      hsg.rotation.x = 0.35;
+      gantry.add(hsg);
+      const lens = new THREE.Mesh(lampLensGeo, lampLensMat);
+      lens.position.set(lx, 11.5, 0.86);
+      lens.rotation.x = 0.85;
+      gantry.add(lens);
+    }
+
+    // 5-Lamp Start/Finish Countdown Light Pod (facing both directions!)
+    const podHousing = new THREE.Mesh(
+      track(new THREE.BoxGeometry(7.2, 1.35, 1.05)),
+      track(new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.45, metalness: 0.55 }))
+    );
+    podHousing.position.set(0, 8.35, 0);
+    gantry.add(podHousing);
+
+    const bulbGeo = track(new THREE.CircleGeometry(0.42, 20));
+    for (let b = 0; b < 5; b++) {
+      const bm = track(
+        new THREE.MeshStandardMaterial({
+          color: 0x2a1414,
+          emissive: 0xff2b1e,
+          emissiveIntensity: 0.0,
+          roughness: 0.25,
+        })
+      );
+      countdownBulbMats.push(bm);
+      const bx = -2.4 + b * 1.2;
+      const fBulb = new THREE.Mesh(bulbGeo, bm);
+      fBulb.position.set(bx, 8.35, 0.56);
+      gantry.add(fBulb);
+      const bBulb = new THREE.Mesh(bulbGeo, bm);
+      bBulb.position.set(bx, 8.35, -0.56);
+      bBulb.rotation.y = Math.PI;
+      gantry.add(bBulb);
+    }
+
     worldRoot.add(gantry);
   }
 
-  // Batched rusted corner chevron boards framing sharp canyon turns (2 InstancedMeshes instead of ~80 draw calls!)
+  // Batched roadside speed-marker posts (both shoulders every ~24m — 80% of speed sensation!)
+  {
+    const postGeo = track(new THREE.BoxGeometry(0.24, 1.55, 0.14));
+    const capGeo = track(new THREE.BoxGeometry(0.26, 0.34, 0.16));
+    const postMat = track(new THREE.MeshStandardMaterial({ color: 0xded9cf, roughness: 0.65, metalness: 0.15 }));
+    const capMat = track(new THREE.MeshBasicMaterial({ color: 0xff9a28 }));
+    const postCoords: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+    const stepIdx = Math.max(4, Math.round(n / 110));
+    for (let i = 4; i < n - 4; i += stepIdx) {
+      const smp = circuit.samples[i];
+      if (smp.isGap) continue;
+      const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+      for (const side of [-1, 1]) {
+        const off = smp.halfWidth + 1.15;
+        const x = smp.position.x + smp.right.x * side * off;
+        const z = smp.position.z + smp.right.z * side * off;
+        const y = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
+        if (y < crossing.waterY + 0.15) continue;
+        postCoords.push({ x, y, z, yaw });
+      }
+    }
+    if (postCoords.length > 0) {
+      const pInst = track(new THREE.InstancedMesh(postGeo, postMat, postCoords.length));
+      const cInst = track(new THREE.InstancedMesh(capGeo, capMat, postCoords.length));
+      const pd = new THREE.Object3D();
+      for (let i = 0; i < postCoords.length; i++) {
+        const pc = postCoords[i];
+        pd.position.set(pc.x, pc.y + 0.72, pc.z);
+        pd.rotation.set(0, pc.yaw, 0);
+        pd.scale.setScalar(1);
+        pd.updateMatrix();
+        pInst.setMatrixAt(i, pd.matrix);
+        pd.position.set(pc.x, pc.y + 1.24, pc.z);
+        pd.updateMatrix();
+        cInst.setMatrixAt(i, pd.matrix);
+      }
+      pInst.instanceMatrix.needsUpdate = true;
+      cInst.instanceMatrix.needsUpdate = true;
+      worldRoot.add(pInst, cInst);
+    }
+  }
+
+  // Batched steel W-beam guardrails hugging outer curve shoulders!
+  {
+    const railGeo = track(new THREE.BoxGeometry(0.28, 0.56, 7.2));
+    const railCoords: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+    for (let i = 8; i < n - 8; i += 3) {
+      const smp = circuit.samples[i];
+      if (Math.abs(smp.curvature) < 0.0028 || smp.isGap) continue;
+      const outerSide = smp.curvature > 0 ? -1 : 1;
+      const off = smp.halfWidth + 2.35;
+      const x = smp.position.x + smp.right.x * outerSide * off;
+      const z = smp.position.z + smp.right.z * outerSide * off;
+      const y = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth;
+      if (y < crossing.waterY + 0.25) continue;
+      railCoords.push({ x, y, z, yaw: Math.atan2(-smp.tangent.x, -smp.tangent.z) });
+    }
+    if (railCoords.length > 0) {
+      const railInst = track(new THREE.InstancedMesh(railGeo, steelMat, railCoords.length));
+      const rd = new THREE.Object3D();
+      for (let i = 0; i < railCoords.length; i++) {
+        const rc = railCoords[i];
+        rd.position.set(rc.x, rc.y + 0.68, rc.z);
+        rd.rotation.set(0, rc.yaw, 0);
+        rd.scale.setScalar(1);
+        rd.updateMatrix();
+        railInst.setMatrixAt(i, rd.matrix);
+      }
+      railInst.instanceMatrix.needsUpdate = true;
+      worldRoot.add(railInst);
+    }
+  }
+
+  // Batched stacked red/white tire barriers hugging tight hairpins!
+  {
+    const tireGeo = track(new THREE.CylinderGeometry(0.68, 0.68, 0.92, 10));
+    const redTireMat = track(new THREE.MeshStandardMaterial({ color: 0xcc2c1e, roughness: 0.78 }));
+    const whtTireMat = track(new THREE.MeshStandardMaterial({ color: 0xe6e1d7, roughness: 0.78 }));
+    const redPos: Array<{ x: number; y: number; z: number }> = [];
+    const whtPos: Array<{ x: number; y: number; z: number }> = [];
+    let toggle = 0;
+    for (let i = 6; i < n - 6; i += 2) {
+      const smp = circuit.samples[i];
+      if (Math.abs(smp.curvature) < 0.0056 || smp.isGap) continue;
+      const outerSide = smp.curvature > 0 ? -1 : 1;
+      const off = smp.halfWidth + 1.55;
+      const x = smp.position.x + smp.right.x * outerSide * off;
+      const z = smp.position.z + smp.right.z * outerSide * off;
+      const y = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth;
+      if (toggle++ % 2 === 0) redPos.push({ x, y, z });
+      else whtPos.push({ x, y, z });
+    }
+    const td = new THREE.Object3D();
+    if (redPos.length > 0) {
+      const ri = track(new THREE.InstancedMesh(tireGeo, redTireMat, redPos.length));
+      for (let i = 0; i < redPos.length; i++) {
+        td.position.set(redPos[i].x, redPos[i].y + 0.46, redPos[i].z);
+        td.rotation.set(0, 0, 0);
+        td.updateMatrix();
+        ri.setMatrixAt(i, td.matrix);
+      }
+      ri.instanceMatrix.needsUpdate = true;
+      worldRoot.add(ri);
+    }
+    if (whtPos.length > 0) {
+      const wi = track(new THREE.InstancedMesh(tireGeo, whtTireMat, whtPos.length));
+      for (let i = 0; i < whtPos.length; i++) {
+        td.position.set(whtPos[i].x, whtPos[i].y + 0.46, whtPos[i].z);
+        td.rotation.set(0, 0, 0);
+        td.updateMatrix();
+        wi.setMatrixAt(i, td.matrix);
+      }
+      wi.instanceMatrix.needsUpdate = true;
+      worldRoot.add(wi);
+    }
+  }
+
+  // Weathered motorsport sponsor billboards spaced rhythmically along straights!
+  {
+    const sponsorNames = ['APEX ZERO', 'NITRO CORP', 'REDLINE OIL', 'CANYON GP'];
+    const sponsorColors = ['#f2c200', '#62d2d0', '#e3392b', '#efe6d4'];
+    const boardGeo = track(new THREE.PlaneGeometry(7.6, 2.2));
+    const poleGeo = track(new THREE.CylinderGeometry(0.11, 0.13, 3.0, 6));
+    const sponsorMats = sponsorNames.map((label, idx) => {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 148;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = '#14181e';
+      ctx.fillRect(0, 0, 512, 148);
+      ctx.fillStyle = sponsorColors[idx];
+      ctx.fillRect(0, 0, 512, 14);
+      ctx.fillRect(0, 134, 512, 14);
+      ctx.fillStyle = '#f4f6f8';
+      ctx.font = '900 58px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, 256, 76);
+      const tex = track(new THREE.CanvasTexture(c));
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return track(
+        new THREE.MeshStandardMaterial({
+          map: tex,
+          roughness: 0.65,
+          metalness: 0.18,
+          side: THREE.DoubleSide,
+        })
+      );
+    });
+    const spStep = Math.max(18, Math.round(n / 18));
+    let spIdx = 0;
+    for (let i = 10; i < n - 10; i += spStep) {
+      const smp = circuit.samples[i];
+      if (smp.isGap) continue;
+      const side = spIdx % 2 === 0 ? -1 : 1;
+      const off = smp.halfWidth + 3.4;
+      const x = smp.position.x + smp.right.x * side * off;
+      const z = smp.position.z + smp.right.z * side * off;
+      const y = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
+      if (y < crossing.waterY + 0.3) continue;
+      const grp = new THREE.Group();
+      grp.position.set(x, y, z);
+      grp.lookAt(smp.position.x - smp.tangent.x * 24, y + 1.5, smp.position.z - smp.tangent.z * 24);
+      const b = new THREE.Mesh(boardGeo, sponsorMats[spIdx % sponsorMats.length]);
+      b.position.y = 2.6;
+      grp.add(b);
+      for (const px of [-2.8, 2.8]) {
+        const p = new THREE.Mesh(poleGeo, steelMat);
+        p.position.set(px, 1.4, -0.08);
+        grp.add(p);
+      }
+      worldRoot.add(grp);
+      spIdx++;
+    }
+  }
+
+  // Batched retro-reflective corner chevron boards framing sharp canyon turns (tighter spacing!)
   const chevGeo = track(new THREE.PlaneGeometry(3.8, 2.8));
-  const chevMat = track(new THREE.MeshStandardMaterial({ map: mdxTex.chevronTex, roughness: 0.88, side: THREE.DoubleSide }));
-  const chevStickGeo = track(new THREE.CylinderGeometry(0.1, 0.12, 2.0, 5));
+  const chevMat = track(
+    new THREE.MeshStandardMaterial({
+      map: mdxTex.chevronTex,
+      emissive: 0xff8a18,
+      emissiveMap: mdxTex.chevronTex,
+      emissiveIntensity: 0.42,
+      roughness: 0.72,
+      side: THREE.DoubleSide,
+    })
+  );
+  const chevStickGeo = track(new THREE.CylinderGeometry(0.1, 0.12, 2.2, 5));
   const chevPositions: Array<{ x: number; y: number; z: number; lx: number; lz: number }> = [];
-  for (let i = 0; i < n; i += 10) {
+  for (let i = 0; i < n; i += 5) {
     const smp = circuit.samples[i];
-    if (Math.abs(smp.curvature) < 0.0055 || smp.isGap) continue;
+    if (Math.abs(smp.curvature) < 0.0042 || smp.isGap) continue;
     const outerSide = smp.curvature > 0 ? -1 : 1;
-    const off = smp.halfWidth + 1.8;
+    const off = smp.halfWidth + 2.0;
     const x = smp.position.x + smp.right.x * outerSide * off;
     const z = smp.position.z + smp.right.z * outerSide * off;
     const y = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth;
@@ -2537,6 +2809,253 @@ export function buildMdxWorld(
     scrubMeshRef = scrubInst;
   }
 
+  // ── 12. AAA Hero Wasteland GLB Landmarks (async cached, zero boot stall, strictly outside racing lane!) ──
+  const patchMdxLandmark = (root: THREE.Group, castShadow: boolean) => {
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.castShadow = castShadow;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = true;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (let i = 0; i < mats.length; i++) {
+        const m = mats[i];
+        if (m instanceof THREE.MeshStandardMaterial) {
+          m.envMapIntensity = Math.max(0.45, Math.min(0.92, m.envMapIntensity ?? 0.68));
+          m.fog = true;
+        }
+      }
+    });
+  };
+  const placeMdxHeroGlb = (
+    url: string,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    scale: number,
+    opts?: { tiltX?: number; tiltZ?: number; castShadow?: boolean }
+  ) => {
+    void loadMdxGlbCached(url)
+      .then((root) => {
+        if (disposed) return;
+        root.position.set(x, y, z);
+        root.rotation.set(opts?.tiltX ?? 0, yaw, opts?.tiltZ ?? 0);
+        root.scale.setScalar(scale);
+        patchMdxLandmark(root, opts?.castShadow ?? !isLight);
+        worldRoot.add(root);
+      })
+      .catch(() => {
+        // Optional landmark — silent fallback if asset omitted
+      });
+  };
+
+  // Hero 1: Monumental Canyon Arch spanning cleanly over the water crossing horizon ahead of start grid!
+  const archZ = crossing.z - 52;
+  const archQ = circuit.querySurface(crossing.x, archZ);
+  placeMdxHeroGlb('/models/frontier_canyon_arch.glb', crossing.x, archQ.groundY - 11.2, archZ, 0.0, 1.16);
+  landmarks.push({ x: crossing.x, z: archZ, kind: 'arch' });
+
+  // Hero 2: Half-buried War-Rig Fuel Tanker Wreck framing the left canyon apron approaching the crossing
+  const tankerX = -25.5;
+  const tankerZ = crossing.z + 36;
+  const tankerQ = circuit.querySurface(tankerX, tankerZ);
+  placeMdxHeroGlb(
+    '/models/frontier_tanker_wreck.glb',
+    tankerX,
+    tankerQ.groundY - 0.85,
+    tankerZ,
+    -0.42,
+    1.04,
+    { tiltZ: -0.07 }
+  );
+  registerCollider(tankerX, tankerZ, 5.2, tankerQ.groundY - 2, tankerQ.groundY + 7, 'structure', false);
+
+  // Hero 3: Towering Scrapyard Radar/Lookout Tower silhouetted against the golden sunset right of the arch
+  const towerSmp = circuit.getSampleAtS(circuit.totalLength * 0.08);
+  const towerX = towerSmp.position.x + 56;
+  const towerZ = towerSmp.position.z - 68;
+  placeMdxHeroGlb(
+    '/models/frontier_scrap_tower.glb',
+    towerX,
+    towerSmp.position.y + 4.0,
+    towerZ,
+    0.58,
+    1.18,
+    { castShadow: false }
+  );
+  landmarks.push({ x: towerX, z: towerZ, kind: 'tower' });
+
+  // Hero 4: Distant Refinery Complex rising behind the western mesas for skyline depth
+  placeMdxHeroGlb(
+    '/models/frontier_refinery.glb',
+    crossing.x - 135,
+    crossing.waterY + 12.0,
+    crossing.z - 190,
+    -0.38,
+    1.32,
+    { castShadow: false }
+  );
+  landmarks.push({ x: crossing.x - 135, z: crossing.z - 190, kind: 'reactor' });
+
+  // Hero 5: Ruined Suspension Bridge spanning overhead mid-circuit
+  const bridgeSmp = circuit.getSampleAtS(circuit.totalLength * 0.52);
+  const bridgeYaw = Math.atan2(bridgeSmp.tangent.x, bridgeSmp.tangent.z) + Math.PI * 0.5;
+  placeMdxHeroGlb(
+    '/models/frontier_bridge_ruin.glb',
+    bridgeSmp.position.x,
+    bridgeSmp.position.y - 9.8,
+    bridgeSmp.position.z,
+    bridgeYaw,
+    1.15,
+    { castShadow: false }
+  );
+
+  // ── 13. Forza-Style Towering Crimson Signal Flare Smoke Plumes marking the Water Crossing! ──
+  {
+    const flareGeo = track(new THREE.PlaneGeometry(18, 44, 1, 8));
+    flareGeo.translate(0, 22, 0);
+    const flareMat = track(
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: sharedUniforms.uTime,
+          uSunDir: sharedUniforms.uSunDir,
+        },
+        vertexShader: `
+          uniform float uTime;
+          varying vec2 vUv;
+          varying float vPhase;
+          void main() {
+            vUv = uv;
+            vec4 instOrigin = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+            float phase = instOrigin.x * 0.37 + instOrigin.z * 0.19;
+            vPhase = phase;
+            float h = uv.y;
+            vec3 p = position;
+            // Billow wider and lean naturally downwind as smoke climbs!
+            float spread = 0.55 + pow(h, 0.85) * 1.95;
+            p.x *= spread;
+            p.x += sin(uTime * 1.1 + h * 4.2 + phase) * (0.8 + h * 2.8) + h * h * 6.5;
+            p.z += cos(uTime * 0.85 + h * 3.1 + phase) * (0.5 + h * 1.4);
+            gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(p, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform float uTime;
+          varying vec2 vUv;
+          varying float vPhase;
+          float flHash(vec2 p) {
+            p = fract(p * vec2(127.1, 311.7));
+            p += dot(p, p + 34.5);
+            return fract(p.x * p.y);
+          }
+          float flNoise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(
+              mix(flHash(i), flHash(i + vec2(1.0, 0.0)), f.x),
+              mix(flHash(i + vec2(0.0, 1.0)), flHash(i + vec2(1.0, 1.0)), f.x),
+              f.y
+            );
+          }
+          void main() {
+            vec2 uv = vUv;
+            float dx = (uv.x - 0.5) * 2.0;
+            float scrollY = uv.y * 3.2 - uTime * 0.52 + vPhase;
+            float n1 = flNoise(vec2(uv.x * 3.4 + sin(scrollY * 0.7) * 0.55, scrollY));
+            float n2 = flNoise(vec2(uv.x * 6.8 - uTime * 0.14, scrollY * 1.85 + 3.1));
+            float turb = n1 * 0.65 + n2 * 0.35;
+            float width = mix(0.28, 0.96, pow(uv.y, 0.75));
+            float radial = 1.0 - smoothstep(width * 0.25, width, abs(dx) + (turb - 0.5) * 0.38);
+            float vert = smoothstep(0.0, 0.08, uv.y) * smoothstep(1.0, 0.24, uv.y);
+            float alpha = radial * vert * clamp(0.45 + turb * 0.85, 0.0, 1.0) * 0.78;
+            if (alpha < 0.015) discard;
+            // Rich sunlit crimson-oxide smoke with warm amber-red core near base flare!
+            vec3 baseFlare = vec3(1.15, 0.22, 0.08);
+            vec3 darkPlume = vec3(0.26, 0.032, 0.025);
+            vec3 litEdge = vec3(0.76, 0.14, 0.085);
+            vec3 col = mix(darkPlume, litEdge, clamp(turb * 0.95 + smoothstep(0.0, 0.7, dx) * 0.35, 0.0, 1.0));
+            col = mix(baseFlare, col, smoothstep(0.0, 0.20, uv.y));
+            gl_FragColor = vec4(col, alpha);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    );
+    const flareDefs: ReadonlyArray<[number, number, number, number]> = [
+      [crossing.x - 16.5, crossing.waterY + 0.2, crossing.z - 22, 0.18],
+      [crossing.x + 17.5, crossing.waterY + 0.2, crossing.z - 26, -0.22],
+      [crossing.x - 15.8, crossing.waterY + 0.2, crossing.z - 21, 1.32],
+      [crossing.x + 16.8, crossing.waterY + 0.2, crossing.z - 25, 1.12],
+    ];
+    const flareInst = track(new THREE.InstancedMesh(flareGeo, flareMat, flareDefs.length));
+    const fd = new THREE.Object3D();
+    for (let i = 0; i < flareDefs.length; i++) {
+      const [fx, fy, fz, fyaw] = flareDefs[i];
+      fd.position.set(fx, fy, fz);
+      fd.rotation.set(0, fyaw, 0);
+      fd.scale.setScalar(1);
+      fd.updateMatrix();
+      flareInst.setMatrixAt(i, fd.matrix);
+    }
+    flareInst.instanceMatrix.needsUpdate = true;
+    flareInst.renderOrder = 3;
+    flareInst.frustumCulled = true;
+    worldRoot.add(flareInst);
+  }
+
+  // ── 14. Instanced Weathered Concrete Jersey Barriers along Start Straight & Crossing Approach (1 draw call!) ──
+  {
+    const jbGeo = track(new THREE.BoxGeometry(0.95, 1.05, 4.4));
+    const jbMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0xa49482,
+        map: mdxTex.rustedIron,
+        roughness: 0.88,
+        metalness: 0.08,
+      })
+    );
+    const jbEntries: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+    for (let i = 1; i < n; i += 2) {
+      const smp = circuit.samples[i];
+      if (smp.isGap) continue;
+      // Frame the high-speed start straight & crossing approach densely for visceral speed parallax!
+      const inShowcase = smp.position.z <= 28 && smp.position.z >= crossing.z + 18 && Math.abs(smp.position.x) < 34;
+      if (!inShowcase) continue;
+      const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+      for (const side of [-1, 1]) {
+        const off = smp.halfWidth + 2.45;
+        const x = smp.position.x + smp.right.x * side * off;
+        const z = smp.position.z + smp.right.z * side * off;
+        const y = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
+        if (y < crossing.waterY + 0.12) continue;
+        jbEntries.push({ x, y, z, yaw });
+      }
+    }
+    if (jbEntries.length > 0) {
+      const jbInst = track(new THREE.InstancedMesh(jbGeo, jbMat, jbEntries.length));
+      const jd = new THREE.Object3D();
+      for (let i = 0; i < jbEntries.length; i++) {
+        const je = jbEntries[i];
+        jd.position.set(je.x, je.y + 0.50, je.z);
+        jd.rotation.set(0, je.yaw, 0);
+        jd.scale.setScalar(1);
+        jd.updateMatrix();
+        jbInst.setMatrixAt(i, jd.matrix);
+      }
+      jbInst.instanceMatrix.needsUpdate = true;
+      jbInst.castShadow = !isLight;
+      jbInst.receiveShadow = true;
+      jbInst.computeBoundingSphere();
+      worldRoot.add(jbInst);
+    }
+  }
+
   // Landmark pin for the shallow water crossing on minimap/blueprint
   landmarks.push({ x: crossing.x, z: crossing.z, kind: 'arch' });
 
@@ -2564,8 +3083,33 @@ export function buildMdxWorld(
     setCameraFrustum(frustum: THREE.Frustum | null) {
       externalFrustum = frustum;
     },
+    setCountdownLights(countdownValue: number, racing: boolean) {
+      for (let i = 0; i < countdownBulbMats.length; i++) {
+        const m = countdownBulbMats[i];
+        if (racing) {
+          m.color.setHex(0x163820);
+          m.emissive.setHex(0x36e67a);
+          m.emissiveIntensity = 1.15;
+        } else {
+          // 3 -> 2 red lamps, 2 -> 3 red lamps, 1 -> 5 red lamps lit!
+          const litCount = countdownValue <= 1 ? 5 : countdownValue === 2 ? 3 : countdownValue === 3 ? 2 : 0;
+          const lit = i < litCount;
+          m.color.setHex(lit ? 0x621414 : 0x221010);
+          m.emissive.setHex(countdownValue === 0 ? 0x36e67a : 0xff281c);
+          m.emissiveIntensity = countdownValue === 0 ? 2.4 : lit ? 2.2 : 0.0;
+        }
+      }
+    },
     update(time: number, cameraPos?: THREE.Vector3, _lodScale?: number, camera?: THREE.Camera) {
       sharedUniforms.uTime.value = time;
+      skyMesh.visible = photoSkyReady;
+
+      // Animate start gantry cloth pennants gently fluttering in desert wind
+      for (let i = 0; i < pennantMeshes.length; i++) {
+        const pen = pennantMeshes[i];
+        pen.rotation.y = Math.sin(time * 2.8 + i * 1.4) * 0.16;
+        pen.rotation.z = Math.sin(time * 1.9 + i * 0.9) * 0.04;
+      }
 
       // Keep sky centered on camera so horizon never shifts
       if (cameraPos) {
@@ -2632,6 +3176,7 @@ export function buildMdxWorld(
       };
     },
     dispose() {
+      disposed = true;
       scene.remove(worldRoot);
       for (let i = 0; i < disposables.length; i++) {
         disposables[i].dispose();

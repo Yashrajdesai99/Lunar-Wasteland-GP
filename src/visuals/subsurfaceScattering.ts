@@ -24,13 +24,13 @@ export interface SubsurfaceProfile {
  */
 export const WORLD_SSS_PROFILES: Record<WorldEnvironment, SubsurfaceProfile> = {
   lunar: {
-    tintRgb: [1.0, 0.90, 0.72],
-    deepTintRgb: [0.58, 0.46, 0.34],
-    distortion: 0.34,
-    power: 3.4,
-    wrap: 0.24,
-    intensity: 0.30,
-    glintStrength: 0.18,
+    tintRgb: [0.95, 0.86, 0.70],
+    deepTintRgb: [0.46, 0.38, 0.30],
+    distortion: 0.32,
+    power: 3.8,
+    wrap: 0.16,
+    intensity: 0.14,
+    glintStrength: 0.08,
   },
   mars: {
     tintRgb: [1.0, 0.62, 0.26],

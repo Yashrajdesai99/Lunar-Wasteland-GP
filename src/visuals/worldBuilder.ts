@@ -87,6 +87,7 @@ export interface WorldHandles {
   setCameraFrustum?: (frustum: THREE.Frustum | null) => void;
   setExploreMode?: (enabled: boolean) => void;
   setFrameBoost?: (mode: 'off' | 'balanced' | 'turbo' | 'max') => void;
+  setCountdownLights?: (countdownValue: number, racing: boolean) => void;
   getStats?: () => {
     culledFrustum: number;
     culledOcclusion: number;
@@ -116,12 +117,7 @@ export async function buildLunarWorld(
   options?: BuildWorldOptions
 ): Promise<WorldHandles> {
   if (circuit.config.environment === 'frontier') {
-    const fw = buildFrontierWorld(scene, circuit, textures, isSoftwareGl);
-    if (options?.attachToScene === false) {
-      const grp = scene.getObjectByName('apex_the_last_frontier_world');
-      if (grp) scene.remove(grp);
-    }
-    return fw;
+    return buildFrontierWorld(scene, circuit, textures, isSoftwareGl, options);
   }
   if (circuit.config.environment === 'mdx') {
     return buildMdxWorld(scene, circuit, textures, isSoftwareGl, options);
@@ -1440,9 +1436,9 @@ export async function buildLunarWorld(
           vec3 hVec = normalize(s + v);
           float spec = pow(max(0.0, dot(n, hVec)), 46.0) * oceanMask * shadowAtten * dayMask;
 
-          // Subtle warm dusk twilight scattering kissing the terminator line!
-          float terminator = exp(-pow((ndl + 0.02) / 0.10, 2.0));
-          vec3 duskTint = vec3(1.0, 0.44, 0.16) * terminator * 0.18;
+          // Subtle photographic terminator scatter (pure Blue Marble Earthrise, zero orange stripe!)
+          float terminator = exp(-pow((ndl + 0.02) / 0.16, 2.0));
+          vec3 duskTint = vec3(0.45, 0.56, 0.78) * terminator * 0.04;
 
           // Iconic Blue Marble sapphire Earthshine on the dark hemisphere (crisp dark sapphire, never muddy!)
           vec3 nightBase = mix(albedo * vec3(0.115, 0.19, 0.35), vec3(0.016, 0.044, 0.115), oceanMask * 0.62);
@@ -1518,7 +1514,7 @@ export async function buildLunarWorld(
           float day = smoothstep(-0.14, 0.28, ndl);
           float dusk = exp(-pow((ndl + 0.03) / 0.14, 2.0));
           vec3 litCol = mix(vec3(0.16, 0.30, 0.54), vec3(0.95, 0.97, 1.0), day) * (0.14 + 0.94 * day);
-          vec3 duskCol = vec3(1.0, 0.50, 0.22) * dusk * 0.40;
+          vec3 duskCol = vec3(0.55, 0.68, 0.92) * dusk * 0.06;
           vec3 col = litCol + duskCol;
           float alpha = c.a * (0.38 + 0.56 * day);
           gl_FragColor = vec4(col, alpha);
@@ -1569,7 +1565,7 @@ export async function buildLunarWorld(
           float duskBand = exp(-pow((ndl + 0.08) / 0.22, 2.0));
           float glow = fresnel * (0.18 + 0.85 * sunSide + duskBand * 0.28);
           vec3 col = mix(uDayColor, uHighColor, pow(fresnel, 2.2));
-          col = mix(col, uDuskColor, duskBand * 0.42 * (1.0 - smoothstep(0.1, 0.45, ndl)));
+          col = mix(col, uDuskColor, duskBand * 0.04 * (1.0 - smoothstep(0.1, 0.45, ndl)));
           gl_FragColor = vec4(col * glow * 1.15, glow);
         }
       `,
@@ -1613,7 +1609,7 @@ export async function buildLunarWorld(
           float halo = pow(max(0.0, 1.0 - ndotv), 4.0);
           float sunSide = smoothstep(-0.46, 0.42, ndl);
           float duskBand = exp(-pow((ndl + 0.14) / 0.24, 2.0));
-          vec3 col = mix(uRimColor, uDuskColor, duskBand * 0.18);
+          vec3 col = mix(uRimColor, uDuskColor, duskBand * 0.04);
           float alpha = halo * (0.24 + 0.72 * sunSide) * 0.78;
           gl_FragColor = vec4(col * alpha * 1.45, alpha);
         }
@@ -3066,7 +3062,7 @@ export async function buildLunarWorld(
       map: textures.dustSprite,
       color: 0x261e1a,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.18,
       depthWrite: false,
       side: THREE.DoubleSide,
     })
@@ -5607,7 +5603,7 @@ export async function buildLunarWorld(
     new THREE.MeshBasicMaterial({
       map: colonyLightmapTex,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.18,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       polygonOffset: true,

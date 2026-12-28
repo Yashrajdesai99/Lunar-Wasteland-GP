@@ -10,6 +10,7 @@ import type { ProceduralTexturePack } from './textures';
 import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
 import type {
   BoostZone,
+  BuildWorldOptions,
   SolidCollisionResult,
   WorldCollider,
   WorldHandles,
@@ -249,7 +250,8 @@ export function buildFrontierWorld(
   scene: THREE.Scene,
   circuit: CraterCircuit,
   _sharedTextures: ProceduralTexturePack,
-  isLight: boolean
+  isLight: boolean,
+  options?: BuildWorldOptions
 ): WorldHandles {
   const disposables: Array<{ dispose: () => void }> = [];
   const track = <T extends { dispose: () => void }>(item: T): T => {
@@ -257,9 +259,12 @@ export function buildFrontierWorld(
     return item;
   };
 
+  const attachToScene = options?.attachToScene !== false;
   const worldRoot = new THREE.Group();
   worldRoot.name = 'apex_the_last_frontier_world';
-  scene.add(worldRoot);
+  if (attachToScene) {
+    scene.add(worldRoot);
+  }
 
   const crossing = circuit.config.streamCrossing ?? {
     x: 0,
@@ -284,9 +289,17 @@ export function buildFrontierWorld(
     uWaterY: { value: crossing.waterY },
   };
 
-  // Volumetric atmospheric desert haze
-  scene.background = new THREE.Color(0xcfb596);
-  scene.fog = new THREE.FogExp2(circuit.config.fogHex ?? 0xceb08d, circuit.config.fogDensity ?? 0.00102);
+  // Volumetric atmospheric desert haze (only mutate live scene immediately when attached;
+  // detached map transitions apply backgroundHex & fog atomically during swap!)
+  const backgroundHex = 0xcfb596;
+  const fogConfig = {
+    hex: circuit.config.fogHex ?? 0xceb08d,
+    density: circuit.config.fogDensity ?? 0.00102,
+  };
+  if (attachToScene) {
+    scene.background = new THREE.Color(backgroundHex);
+    scene.fog = new THREE.FogExp2(fogConfig.hex, fogConfig.density);
+  }
 
   // Load Blender 5.2 seamless PBR texture maps from persistent module cache (zero duplicate fetches!)
   const aniso = isLight ? 2 : 4;
@@ -917,7 +930,7 @@ export function buildFrontierWorld(
   const reflectionHiddenGroups: THREE.Object3D[] = [];
 
   waterMesh.onBeforeRender = (renderer, scn, cam) => {
-    if (isReflecting || !(cam instanceof THREE.PerspectiveCamera)) return;
+    if (disposed || !worldRoot.parent || isReflecting || !(cam instanceof THREE.PerspectiveCamera)) return;
     if (!reflEnabled) {
       waterMat.uniforms.uHasRealRefl.value = 0.0;
       return;
@@ -983,17 +996,19 @@ export function buildFrontierWorld(
     isReflecting = true;
     const currentRT = renderer.getRenderTarget();
     const currentShadowAuto = renderer.shadowMap.autoUpdate;
-    renderer.shadowMap.autoUpdate = false;
-    renderer.setRenderTarget(reflectionRT);
-    renderer.clear();
-    renderer.render(scn, mirrorCamera);
-    renderer.setRenderTarget(currentRT);
-    renderer.shadowMap.autoUpdate = currentShadowAuto;
-    isReflecting = false;
-
-    waterMesh.visible = prevVis;
-    volumetricShafts.forEach((s, idx) => (s.visible = savedShafts[idx]));
-    reflectionHiddenGroups.forEach((o, idx) => (o.visible = savedHidden[idx]));
+    try {
+      renderer.shadowMap.autoUpdate = false;
+      renderer.setRenderTarget(reflectionRT);
+      renderer.clear();
+      renderer.render(scn, mirrorCamera);
+    } finally {
+      renderer.setRenderTarget(currentRT);
+      renderer.shadowMap.autoUpdate = currentShadowAuto;
+      isReflecting = false;
+      waterMesh.visible = prevVis;
+      volumetricShafts.forEach((s, idx) => (s.visible = savedShafts[idx]));
+      reflectionHiddenGroups.forEach((o, idx) => (o.visible = savedHidden[idx]));
+    }
   };
 
   // ── 5. Load All 5 Sculpted Blender 5.2 GLB Hero Landmarks (module-cached + no mid-race hitch!) ──
@@ -1948,8 +1963,11 @@ export function buildFrontierWorld(
     boostZones.push({ id: `fr_boost_${idx}`, x: bx, y: by, z: bz, cooldown: 0, mesh: grp });
   });
 
-  // Return APEX ZERO GP WorldHandles contract cleanly
+  // Return APEX ZERO GP WorldHandles contract cleanly (root + fog + backgroundHex enable atomic swaps!)
   return {
+    root: worldRoot,
+    backgroundHex,
+    fog: fogConfig,
     earthGroup,
     flareLights,
     boostZones,
@@ -1982,9 +2000,17 @@ export function buildFrontierWorld(
       }
     },
     dispose: () => {
+      if (disposed) return;
       disposed = true;
+      waterMesh.onBeforeRender = () => {};
+      if (flareLight) {
+        worldRoot.remove(flareLight);
+        flareLight.dispose();
+        flareLight = null;
+      }
       scene.remove(worldRoot);
       for (const d of disposables) d.dispose();
+      disposables.length = 0;
     },
   };
 }

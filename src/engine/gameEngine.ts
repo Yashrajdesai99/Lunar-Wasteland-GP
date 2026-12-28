@@ -418,6 +418,7 @@ export class LunarGameEngine {
   private impactFlash = 0;
   private energyPulse = 0;
   private launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL' = '';
+  private launchRpm = 0.14;
   private launchToastTimer = 0;
   private toastText = '';
   private toastTimer = 0;
@@ -755,10 +756,11 @@ export class LunarGameEngine {
 
     // Physically based environment lighting rig tuned per world (Lunar | Mars | Europa)
     const mapCfg = this.circuit.config;
+    const isLunarInit = mapCfg.environment === 'lunar';
     const hemi = new THREE.HemisphereLight(
       mapCfg.hemiSkyHex ?? 0x7aa8e8,
       mapCfg.hemiGroundHex ?? 0x26201c,
-      mapCfg.hemiIntensity ?? 0.42
+      isLunarInit ? Math.min(0.36, mapCfg.hemiIntensity ?? 0.34) : Math.max(0.46, mapCfg.hemiIntensity ?? 0.48)
     );
     this.hemiLight = hemi;
     this.scene.add(hemi);
@@ -770,7 +772,8 @@ export class LunarGameEngine {
       this.handle.isIntegratedGpu,
       this.isAndroid
     );
-    this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity);
+    const sunScale = isLunarInit ? 0.78 : 1.0;
+    this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity * sunScale);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
     const baseShadowSize = initSoftShadows.singleMapSize;
@@ -793,7 +796,10 @@ export class LunarGameEngine {
     this.scene.add(this.sunLight.target);
 
     // Cool sapphire Earthshine terminator rim light opposite the low sun for crisp shadow-side separation
-    const earthRim = new THREE.DirectionalLight(mapPal.earthRimHex, mapPal.earthRimIntensity);
+    const earthRim = new THREE.DirectionalLight(
+      mapPal.earthRimHex,
+      mapPal.earthRimIntensity * (isLunarInit ? 0.58 : 0.85)
+    );
     earthRim.position.set(-155, 76, 150);
     this.earthRimLight = earthRim;
     this.scene.add(earthRim);
@@ -865,9 +871,12 @@ export class LunarGameEngine {
     await this.yieldBootFrame();
     if (this.destroyed) return;
     const isMdxBoot = this.circuit.config.environment === 'mdx';
+    const isFrontierBoot = this.circuit.config.environment === 'frontier';
     const [bootLunarTerrain, bootMdxFloor] = isMdxBoot
       ? [null, await generateMdxFloorBuffersAsync(this.mapId, useLightWorld)]
-      : [await generateLunarTerrainBuffersAsync(this.mapId, useLightWorld), null];
+      : isFrontierBoot
+        ? [null, null]
+        : [await generateLunarTerrainBuffersAsync(this.mapId, useLightWorld), null];
     if (this.destroyed) return;
     this.world = await buildLunarWorld(this.scene, this.circuit, this.textures, useLightWorld, {
       precomputedTerrain: bootLunarTerrain,
@@ -1197,7 +1206,7 @@ export class LunarGameEngine {
         const ps = engine.playerPhysics.state;
         engine.audio.playImpactCrunch(1.1);
         engine.particles.emitSparks(ps.pos.x, ps.pos.y + 0.7, ps.pos.z, 42, 0.7, 0.7, ps.groundY);
-        engine.impactFlash = 0.95;
+        engine.impactFlash = 0.42;
         engine.cameraTrauma = 0.55;
       },
       triggerLanding: () => {
@@ -1267,7 +1276,7 @@ export class LunarGameEngine {
     const pal = this.circuit.config.palette;
     const envKey = `${worldEnv}|${this.sunOffset.x.toFixed(1)},${this.sunOffset.y.toFixed(1)},${this.sunOffset.z.toFixed(1)}|${pal.earthRimHex}`;
     const envIntensity =
-      worldEnv === 'europa' ? 1.08 : worldEnv === 'lunar' ? 0.94 : worldEnv === 'mars' ? 1.02 : 1.04;
+      worldEnv === 'europa' ? 1.02 : worldEnv === 'lunar' ? 0.76 : worldEnv === 'mars' ? 0.96 : 1.02;
     const cached = this.envCache.get(envKey);
     const cachedBg = this.bgCache.get(envKey);
     if (cached && cachedBg) {
@@ -1970,9 +1979,12 @@ export class LunarGameEngine {
       this.transition.progress(trSeq, 'map', label, 28);
       const nextCircuit = new CraterCircuit(mapId === 'frontier' ? 600 : 480, mapId);
       const isMdx = nextCircuit.config.environment === 'mdx';
+      const isFrontier = nextCircuit.config.environment === 'frontier';
       const [preTerrain, preMdxFloor] = isMdx
         ? [null, await generateMdxFloorBuffersAsync(mapId, useLightWorld, signal)]
-        : [await generateLunarTerrainBuffersAsync(mapId, useLightWorld, signal), null];
+        : isFrontier
+          ? [null, null]
+          : [await generateLunarTerrainBuffersAsync(mapId, useLightWorld, signal), null];
       const tGeo = this.benchMode ? performance.now() : 0;
       throwIfAborted(signal);
       if (mapSeq !== this.mapSwapSeq || this.destroyed) return;
@@ -2043,14 +2055,17 @@ export class LunarGameEngine {
         preset: this.circuit.config.environment,
         sunDir: this.sunOffset,
       });
+      const isLunarSwap = this.circuit.config.environment === 'lunar';
       if (this.hemiLight) {
         this.hemiLight.color.setHex(this.circuit.config.hemiSkyHex ?? 0x6496d8);
         this.hemiLight.groundColor.setHex(this.circuit.config.hemiGroundHex ?? 0x16110e);
-        this.hemiLight.intensity = this.circuit.config.hemiIntensity ?? 0.24;
+        this.hemiLight.intensity = isLunarSwap
+          ? Math.min(0.36, this.circuit.config.hemiIntensity ?? 0.34)
+          : Math.max(0.46, this.circuit.config.hemiIntensity ?? 0.48);
       }
       if (this.sunLight) {
         this.sunLight.color.setHex(pal.sunColorHex);
-        if (!this.csm) this.sunLight.intensity = pal.sunIntensity;
+        if (!this.csm) this.sunLight.intensity = pal.sunIntensity * (isLunarSwap ? 0.78 : 1.0);
         this.sunLight.position.copy(this.sunOffset);
       }
       if (this.particles) {
@@ -2062,7 +2077,7 @@ export class LunarGameEngine {
       }
       if (this.earthRimLight) {
         this.earthRimLight.color.setHex(pal.earthRimHex);
-        this.earthRimLight.intensity = pal.earthRimIntensity;
+        this.earthRimLight.intensity = pal.earthRimIntensity * (isLunarSwap ? 0.58 : 0.85);
       }
 
       if (oldWorld?.root) this.scene.remove(oldWorld.root);
@@ -2093,9 +2108,10 @@ export class LunarGameEngine {
         this.csm.maxFar = isMdxOrFrontier ? 210 : 360;
         const lightDir = this.sunOffset.clone().negate().normalize();
         this.csm.lightDirection.copy(lightDir);
+        const csmSunScale = isLunarSwap ? 0.78 : 1.0;
         for (let i = 0; i < this.csm.lights.length; i++) {
           this.csm.lights[i].color.setHex(pal.sunColorHex);
-          this.csm.lights[i].intensity = pal.sunIntensity;
+          this.csm.lights[i].intensity = pal.sunIntensity * csmSunScale;
         }
         this.csm.updateFrustums();
       }
@@ -2785,9 +2801,11 @@ export class LunarGameEngine {
       return Math.max(0.52, Math.round(cap * this.drsScale * 100) / 100);
     }
     if (fb === 'balanced') {
-      const maxCap = this.handle.isIntegratedGpu ? 0.80 : this.isAndroid ? 0.90 : 1.02;
+      // Keep scene crisp & sharp while preserving responsive frame pacing
+      const maxCap = this.handle.isIntegratedGpu ? 0.90 : this.isAndroid ? 0.96 : 1.22;
       const cap = Math.min(maxCap, baseRatio);
-      return Math.max(0.55, Math.round(cap * this.drsScale * 100) / 100);
+      const minFloor = this.handle.isIntegratedGpu ? 0.68 : 0.78;
+      return Math.max(minFloor, Math.round(cap * this.drsScale * 100) / 100);
     }
     // Crisp 1:1 native ceiling on integrated GPUs & Brave masked GPUs (locked 60 FPS!)
     if (this.handle.isIntegratedGpu) {
@@ -2821,7 +2839,7 @@ export class LunarGameEngine {
       // Step 12: ACES Filmic tone mapping runs on EVERY preset incl. smooth (no extra pass;
       // EffectComposer's RenderPass renders linear HDR into baseRT so OutputPass applies ACES once).
       r.toneMapping = THREE.ACESFilmicToneMapping;
-      const baseExp = this.circuit.config.environment === 'mdx' ? 1.06 : 1.02;
+      const baseExp = this.circuit.config.environment === 'mdx' ? 1.07 : this.circuit.config.environment === 'frontier' ? 1.05 : 1.04;
       r.toneMappingExposure = baseExp * Math.max(0.75, Math.min(1.35, g.brightness));
     }
 
@@ -3361,12 +3379,15 @@ export class LunarGameEngine {
     if (skipCountdown) {
       this.countdownTimer = 0;
       this.lastCountdownShown = 0;
+      this.launchRpm = 0;
       this.setPhase('playing');
-      this.showToast('FLOOR IT');
+      this.world?.setCountdownLights?.(0, true);
     } else {
       this.countdownTimer = 3.2;
       this.lastCountdownShown = 4;
+      this.launchRpm = 0.14;
       this.setPhase('countdown');
+      this.world?.setCountdownLights?.(3, false);
     }
     if (this.benchMode) {
       this.benchLastTimings = {
@@ -3794,7 +3815,14 @@ export class LunarGameEngine {
       ) {
         const budgetHighMs = fb === 'turbo' ? 15.0 : fb === 'balanced' ? 17.0 : this.isAndroid ? 21.0 : 20.5;
         const budgetLowMs = fb === 'turbo' ? 10.0 : fb === 'balanced' ? 12.0 : this.isAndroid ? 13.5 : 12.5;
-        const drsFloor = fb === 'turbo' ? 0.52 : fb === 'balanced' ? 0.56 : 0.62;
+        const drsFloor =
+          fb === 'turbo'
+            ? 0.58
+            : fb === 'balanced'
+              ? this.handle.isIntegratedGpu
+                ? 0.68
+                : 0.78
+              : 0.74;
         if (this.emaFrameMs > budgetHighMs && this.drsScale > drsFloor) {
           const dropStep = this.emaFrameMs > 42 ? 0.12 : this.emaFrameMs > 28 ? 0.08 : 0.05;
           this.drsScale = Math.max(drsFloor, Math.round((this.drsScale - dropStep) * 100) / 100);
@@ -4208,10 +4236,10 @@ export class LunarGameEngine {
       this.postUpdatePayload.horizonY = horizonY;
       this.postUpdatePayload.bloomEnabled =
         g.bloom && g.bloomIntensity > 0.01 && !this.handle.isIntegratedGpu && fbPost !== 'turbo';
-      const dynamicBloomSurge = 1 + this.boostKick * 0.24 + this.energyPulse * 0.26 + this.impactFlash * 0.15;
+      const dynamicBloomSurge = 1 + this.boostKick * 0.16 + this.energyPulse * 0.14;
       this.postUpdatePayload.bloomStrength =
         g.bloom && !this.handle.isIntegratedGpu && fbPost !== 'turbo'
-          ? 0.15 * g.bloomIntensity * dynamicBloomSurge
+          ? 0.11 * g.bloomIntensity * dynamicBloomSurge
           : 0;
       this.postUpdatePayload.anamorphicEnabled =
         g.anamorphicFlare && !this.handle.isIntegratedGpu && fbPost !== 'turbo';
@@ -4313,32 +4341,37 @@ export class LunarGameEngine {
   private stepSimulation(dt: number): void {
     const input = this.cachedFrameInput;
 
-    // War-start countdown sequence
+    // War-start countdown sequence with interactive RPM sweet-spot launch + gantry light sync
     if (this.phase === 'countdown') {
       this.countdownTimer -= dt;
       const shown = Math.max(0, Math.ceil(this.countdownTimer));
+      // Smoothly rev launch needle with throttle so players can feather into the 5.5-7.8 sweet spot!
+      const targetRpm = 0.12 + input.throttle * 0.84;
+      this.launchRpm += (targetRpm - this.launchRpm) * (1 - Math.exp(-(input.throttle > 0.1 ? 4.8 : 3.2) * dt));
       if (shown !== this.lastCountdownShown && shown >= 1 && shown <= 3) {
         this.lastCountdownShown = shown;
         this.audio.playCountdownBeep(false);
+        this.world?.setCountdownLights?.(shown, false);
         this.emitHud();
       }
-      // Subtle idle dust puffs from revving engines
       this.playerPhysics.step(dt, input, false);
       if (this.countdownTimer <= 0) {
         this.audio.playCountdownBeep(true);
+        this.world?.setCountdownLights?.(0, true);
         this.setPhase('playing');
         this.resetFrameClock();
-        // Launch timing reward!
-        if (input.throttle > 0.6) {
-          this.playerPhysics.grantLaunchSurge(15.5);
-          this.launchQuality = 'PERFECT';
+        // Reward feathering throttle in the highlighted sweet spot (0.50..0.82)!
+        const inSweetSpot = this.launchRpm >= 0.5 && this.launchRpm <= 0.82;
+        if (inSweetSpot || input.throttle > 0.6) {
+          this.playerPhysics.grantLaunchSurge(inSweetSpot ? 18.5 : 13.5);
+          this.launchQuality = inSweetSpot ? 'PERFECT' : 'BURNOUT';
           this.launchToastTimer = 1.4;
           this.particles.emitLandingExplosion(
             this.playerPhysics.state.pos.x,
             this.playerPhysics.state.pos.y,
             this.playerPhysics.state.pos.z,
-            24,
-            1.15
+            inSweetSpot ? 28 : 18,
+            inSweetSpot ? 1.25 : 0.95
           );
           this.particles.emitSonicBurst(
             this.playerPhysics.state.pos.x + Math.sin(this.playerPhysics.state.yaw) * 2.4,
@@ -4347,11 +4380,12 @@ export class LunarGameEngine {
             -Math.sin(this.playerPhysics.state.yaw),
             0.05,
             -Math.cos(this.playerPhysics.state.yaw),
-            { colorHexA: 0xf2c200, colorHexB: 0xffffff, maxScale: 10.5, life: 0.44, strength: 1.2 }
+            { colorHexA: inSweetSpot ? 0x62d2d0 : 0xf2c200, colorHexB: 0xffffff, maxScale: 10.5, life: 0.44, strength: 1.2 }
           );
-          this.energyPulse = 1.0;
-          this.cameraTrauma = 0.35;
+          this.energyPulse = inSweetSpot ? 1.0 : 0.65;
+          this.cameraTrauma = inSweetSpot ? 0.36 : 0.2;
         }
+        this.launchRpm = 0;
         this.emitHud();
       }
       return;
@@ -4786,7 +4820,7 @@ export class LunarGameEngine {
         this.particles.emitShuntExplosion(mx, my, mz, nx, nz, ps.groundY, isShunt);
         this.audio.playImpactCrunch(isShunt ? 1.35 : impactStrength / 10);
         this.addDirectionalTrauma(isShunt ? 0.82 : 0.56, nx, 0.25, nz);
-        this.impactFlash = Math.min(1, isShunt ? 0.95 : impactStrength / 11);
+        this.impactFlash = Math.min(0.42, isShunt ? 0.42 : impactStrength / 16);
         if (isShunt) {
           this.shunts += 1;
           this.energyPulse = Math.max(this.energyPulse, 1.0);
@@ -5426,8 +5460,10 @@ export class LunarGameEngine {
     const rightX = Math.cos(camYaw);
     const rightZ = -Math.sin(camYaw);
 
+    const accelLag = Math.max(0, this.cachedFrameInput.throttle * (1 - Math.min(1, ps.speedMs / 65))) * 0.55 * chaseWeight * motionScale;
     const effDist =
       this.camBlendDist +
+      accelLag +
       (this.boostKick * 0.92 * motionScale + this.boostVisual * 0.38) * chaseWeight;
     const slipShift = THREE.MathUtils.clamp(ps.driftSlipAngle * 4.4, -2.7, 2.7) * chaseWeight;
     const airLift = (ps.airborne ? 0.62 : 0) * chaseWeight;
@@ -5688,6 +5724,7 @@ export class LunarGameEngine {
       nearestLandmarkDist: Number.isFinite(nearestLandmarkDist) ? Math.round(nearestLandmarkDist) : 0,
       muted: this.audio.isMuted(),
       launchQuality: this.launchToastTimer > 0 ? this.launchQuality : '',
+      launchRpm: this.phase === 'countdown' ? this.launchRpm : undefined,
       impactFlash: this.impactFlash,
       rivalMarkers,
       minimapRacers,
