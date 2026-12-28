@@ -274,16 +274,16 @@ describe('PlayerVehiclePhysics & BotController anti-stuck hardening', () => {
     );
   });
 
-  it('uses gearbox hysteresis to prevent hunting and emits upshiftEvent with bounded engineRpm', () => {
+  it('uses 7-speed gearbox hysteresis to prevent hunting and emits upshiftEvent with bounded engineRpm', () => {
     const circuit = new CraterCircuit();
     const physics = new PlayerVehiclePhysics(circuit);
     const smp = circuit.getSampleAtS(80);
     const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
     physics.reset({ x: smp.position.x, y: smp.position.y, z: smp.position.z }, yaw, smp.s);
 
-    // Accelerate across 42 km/h threshold from standstill
+    // Accelerate across 68 km/h threshold from standstill
     let sawUpshift = false;
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 65; i++) {
       physics.step(1 / 60, FULL_THROTTLE, true);
       if (physics.state.upshiftEvent) sawUpshift = true;
       assert.ok(
@@ -295,19 +295,58 @@ describe('PlayerVehiclePhysics & BotController anti-stuck hardening', () => {
     assert.ok(sawUpshift, 'Expected upshiftEvent when accelerating from gear 1 to gear 2');
     assert.equal(physics.state.gearNum, 2);
 
-    // Drop speed to 39 km/h (inside 36..42 hysteresis band) -> must HOLD gear 2, not hunt back to 1
-    const spd39 = 39 / 3.6;
-    physics.state.vel.x = -Math.sin(yaw) * spd39;
-    physics.state.vel.z = -Math.cos(yaw) * spd39;
+    // Drop speed to 63 km/h (inside 58..68 hysteresis band) -> must HOLD gear 2, not hunt back to 1
+    const spd63 = 63 / 3.6;
+    physics.state.vel.x = -Math.sin(yaw) * spd63;
+    physics.state.vel.z = -Math.cos(yaw) * spd63;
     physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 0 }, true);
-    assert.equal(physics.state.gearNum, 2, 'Expected hysteresis to hold gear 2 at 39 km/h');
+    assert.equal(physics.state.gearNum, 2, 'Expected hysteresis to hold gear 2 at 63 km/h');
 
-    // Drop speed to 33 km/h (below 36 km/h downshift threshold) -> downshifts cleanly to gear 1
-    const spd33 = 33 / 3.6;
-    physics.state.vel.x = -Math.sin(yaw) * spd33;
-    physics.state.vel.z = -Math.cos(yaw) * spd33;
+    // Drop speed to 53 km/h (below 58 km/h downshift threshold) -> downshifts cleanly to gear 1
+    const spd53 = 53 / 3.6;
+    physics.state.vel.x = -Math.sin(yaw) * spd53;
+    physics.state.vel.z = -Math.cos(yaw) * spd53;
     physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 0 }, true);
-    assert.equal(physics.state.gearNum, 1, 'Expected downshift to gear 1 below 36 km/h');
+    assert.equal(physics.state.gearNum, 1, 'Expected downshift to gear 1 below 58 km/h');
+    assert.equal(physics.state.downshiftEvent, true, 'Expected downshiftEvent on 2->1 transition');
+
+    // Verify 7th gear & supersonic sonicBoomEvent at high speed
+    const spd415 = 415 / 3.6;
+    physics.state.vel.x = -Math.sin(yaw) * spd415;
+    physics.state.vel.z = -Math.cos(yaw) * spd415;
+    physics.state.boost = 100;
+    physics.step(1 / 60, { ...FULL_THROTTLE, boost: true }, true);
+    assert.equal(physics.state.gearNum, 7, 'Expected 7th gear above 404 km/h');
+    assert.equal(physics.state.supersonic, true, 'Expected supersonic flag >= 380 km/h');
+    assert.equal(physics.state.sonicBoomEvent, true, 'Expected sonicBoomEvent on sound-barrier break');
+    assert.ok(physics.state.machLevel >= 1.0, `Expected machLevel >= 1.0, got ${physics.state.machLevel}`);
+  });
+
+  it('supports manual Q/E shifting with PERFECT SHIFT surge bonus', () => {
+    const circuit = new CraterCircuit();
+    const physics = new PlayerVehiclePhysics(circuit);
+    const smp = circuit.getSampleAtS(80);
+    const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+    physics.reset({ x: smp.position.x, y: smp.position.y, z: smp.position.z }, yaw, smp.s);
+    physics.setAutoGear(false);
+    physics.state.gearNum = 2;
+    physics.state.gear = '2';
+    physics.state.engineRpm = 0.88;
+    const spd115 = 115 / 3.6;
+    physics.state.vel.x = -Math.sin(yaw) * spd115;
+    physics.state.vel.z = -Math.cos(yaw) * spd115;
+    const boostBefore = physics.state.boost;
+
+    physics.requestShiftUp();
+    physics.step(1 / 60, FULL_THROTTLE, true);
+    assert.equal(physics.state.gearNum, 3);
+    assert.equal(physics.state.perfectShiftEvent, true);
+    assert.ok(physics.state.boost > boostBefore, 'Expected PERFECT SHIFT to award nitro boost');
+
+    physics.requestShiftDown();
+    physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 0 }, true);
+    assert.equal(physics.state.gearNum, 2);
+    assert.equal(physics.state.downshiftEvent, true);
   });
 
   it('emits sequential driftTierUp signals once per tier while power sliding', () => {

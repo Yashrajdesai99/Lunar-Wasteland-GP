@@ -66,11 +66,11 @@ export function computeHelmetAudioTargets(params: HelmetAudioInput): HelmetAudio
   }
 
   const isRotary = params.engineProfile === 'rotary';
-  const speedNorm = Math.min(1.25, Math.max(0, params.speedKmh) / 185);
+  const speedNorm = Math.min(1.45, Math.max(0, params.speedKmh) / 390);
   const rpmNorm = params.racing
     ? typeof params.engineRpm === 'number' && Number.isFinite(params.engineRpm)
-      ? Math.max(0.14, Math.min(1.32, params.engineRpm * 1.02 + (params.boosting ? 0.24 : 0)))
-      : Math.min(1.32, 0.18 + ((speedNorm * 2.2) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
+      ? Math.max(0.14, Math.min(1.38, params.engineRpm * 1.04 + (params.boosting ? 0.24 : 0) + (params.speedKmh >= 380 ? 0.08 : 0)))
+      : Math.min(1.38, 0.18 + ((speedNorm * 2.4) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
     : 0.16;
 
   // Dramatic lunar vacuum silence while airborne on The Jump!
@@ -100,17 +100,18 @@ export function computeHelmetAudioTargets(params: HelmetAudioInput): HelmetAudio
       ? speedMove * (0.28 + (params.offTrack ? 0.52 : 0) + dmg * 0.34)
       : 0;
 
-  const baseCut = params.boosting ? 760 : params.racing ? 380 + params.throttle * 190 : 220;
-  const scPitchBase = isRotary ? 385 : 265;
-  const scPitchSpan = isRotary ? 1100 : 760;
+  const isSupersonic = params.racing && params.speedKmh >= 380;
+  const baseCut = params.boosting ? 840 : isSupersonic ? 790 : params.racing ? 390 + params.throttle * 210 : 220;
+  const scPitchBase = isRotary ? 395 : 275;
+  const scPitchSpan = isRotary ? 1280 : 880;
 
   return {
-    engineGain: !params.active ? 0.075 : params.racing ? 0.24 + params.throttle * 0.15 + (params.boosting ? 0.04 : 0) : 0.13,
+    engineGain: !params.active ? 0.075 : params.racing ? 0.24 + params.throttle * 0.15 + (params.boosting || isSupersonic ? 0.045 : 0) : 0.13,
     engineCutoffHz: isRotary ? baseCut * 1.28 : baseCut,
     superchargerGain: params.racing
-      ? (isRotary ? 0.026 : 0.022) + params.throttle * 0.06 + (params.boosting ? 0.084 : 0)
+      ? (isRotary ? 0.028 : 0.024) + params.throttle * 0.062 + (params.boosting ? 0.088 : 0) + (isSupersonic ? 0.032 : 0)
       : 0.008,
-    superchargerFreqHz: scPitchBase + rpmNorm * scPitchSpan + (params.boosting ? (isRotary ? 390 : 290) : 0),
+    superchargerFreqHz: scPitchBase + rpmNorm * scPitchSpan + (params.boosting ? (isRotary ? 410 : 300) : 0) + (isSupersonic ? 180 : 0),
     staticGain: Math.min(0.18, prox * prox * 0.095 + revengeBoost + offTrackHiss),
     rattleRateHz: rattleDrive * 15.0,
     rattleGain: Math.min(0.24, rattleDrive * 0.13),
@@ -428,12 +429,12 @@ export class HelmetAudioEngine {
       return;
     }
 
-    // RPM & harmonic sweep (13B twin-rotor screams ~1.46x higher than cross-plane V8!)
-    const speedNorm = Math.min(1.25, params.speedKmh / 185);
+    // RPM & harmonic sweep (13B twin-rotor screams ~1.46x higher than cross-plane V8 across all 7 gears!)
+    const speedNorm = Math.min(1.45, params.speedKmh / 390);
     const rpmNorm = params.racing
       ? typeof params.engineRpm === 'number' && Number.isFinite(params.engineRpm)
-        ? Math.max(0.14, Math.min(1.32, params.engineRpm * 1.02 + (params.boosting ? 0.24 : 0)))
-        : Math.min(1.32, 0.18 + ((speedNorm * 2.2) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
+        ? Math.max(0.14, Math.min(1.38, params.engineRpm * 1.04 + (params.boosting ? 0.24 : 0) + (params.speedKmh >= 380 ? 0.08 : 0)))
+        : Math.min(1.38, 0.18 + ((speedNorm * 2.4) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
       : 0.16 + Math.sin(now * (isRotary ? 9.8 : 6.8)) * 0.028 + Math.sin(now * 14.3) * 0.012;
 
     if (isRotary) {
@@ -727,6 +728,95 @@ export class HelmetAudioEngine {
       slap.start(now);
       slap.stop(now + 0.06);
     }
+  }
+
+  public playGearShiftClack(gearNum: number, isPerfect = false, isDownshift = false): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Sequential dogbox mechanical latch clack
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = isDownshift ? 1150 : 1450 + Math.min(7, gearNum) * 110;
+    bp.Q.value = 2.8;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(isPerfect ? 0.26 : 0.18, now + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 0.075);
+
+    // 2. Pneumatic actuator chest-thunk (up-shift engagement punch)
+    const thunk = this.ctx.createOscillator();
+    thunk.type = 'triangle';
+    thunk.frequency.setValueAtTime(isDownshift ? 185 : 142 + Math.min(7, gearNum) * 8, now);
+    thunk.frequency.exponentialRampToValueAtTime(isDownshift ? 92 : 48, now + 0.085);
+    const tg = this.ctx.createGain();
+    tg.gain.setValueAtTime(isPerfect ? 0.28 : 0.17, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+    thunk.connect(tg);
+    tg.connect(this.masterGain);
+    thunk.start(now);
+    thunk.stop(now + 0.105);
+
+    // 3. Harmonic confirmation chime when player nails a manual PERFECT SHIFT
+    if (isPerfect) {
+      const zing = this.ctx.createOscillator();
+      zing.type = 'triangle';
+      zing.frequency.setValueAtTime(660, now + 0.015);
+      zing.frequency.exponentialRampToValueAtTime(1180, now + 0.12);
+      const zg = this.ctx.createGain();
+      zg.gain.setValueAtTime(0.001, now + 0.015);
+      zg.gain.linearRampToValueAtTime(0.14, now + 0.03);
+      zg.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      zing.connect(zg);
+      zg.connect(this.masterGain);
+      zing.start(now + 0.015);
+      zing.stop(now + 0.2);
+    }
+  }
+
+  public playSonicBoom(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Iconic N-wave supersonic double-crack transient + trailing shock thunder
+    for (let pulse = 0; pulse < 2; pulse++) {
+      const t0 = now + pulse * 0.068;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'bandpass';
+      lp.Q.value = pulse === 0 ? 1.1 : 0.85;
+      lp.frequency.setValueAtTime(pulse === 0 ? 2200 : 880, t0);
+      lp.frequency.exponentialRampToValueAtTime(pulse === 0 ? 240 : 110, t0 + (pulse === 0 ? 0.18 : 0.48));
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.linearRampToValueAtTime(pulse === 0 ? 0.42 : 0.34, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + (pulse === 0 ? 0.22 : 0.56));
+      src.connect(lp);
+      lp.connect(g);
+      g.connect(this.masterGain);
+      src.start(t0);
+      src.stop(t0 + 0.6);
+    }
+
+    const sub = this.ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(148, now);
+    sub.frequency.exponentialRampToValueAtTime(26, now + 0.46);
+    const sg = this.ctx.createGain();
+    sg.gain.setValueAtTime(0.46, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
+    sub.connect(sg);
+    sg.connect(this.masterGain);
+    sub.start(now);
+    sub.stop(now + 0.54);
   }
 
   public playDriftTierChime(tier: 1 | 2): void {

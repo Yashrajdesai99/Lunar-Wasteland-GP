@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
+import { CraterCircuit, EARTH_DIRECTION, TRACK_SCALE } from '../track/circuit';
 import { wrapAnglePi } from '../game/types';
 import {
   createHeightGridGroundQuery,
@@ -11,6 +11,7 @@ import {
 import { quantizeGeometryAttributes } from './meshQuantize';
 import { buildFrontierWorld } from './frontierWorldBuilder';
 import { buildMdxWorld } from './mdxWorldBuilder';
+import { buildSectorLandmarks } from './sectorLandmarks';
 import { TerrainOcclusionCuller } from './occlusionCuller';
 import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
 import type { ProceduralTexturePack } from './textures';
@@ -167,7 +168,7 @@ export async function buildLunarWorld(
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(r) || r <= 0.15) return;
     // Never place a solid blocker onto the drivable racing surface or starting grid!
     const q = circuit.querySurface(x, z);
-    const minClear = q.halfWidth + (allowNearRoad ? 0.5 : 1.05);
+    const minClear = q.halfWidth + (allowNearRoad ? 4.5 : 8.5);
     if (Math.abs(q.lateralOffset) < minClear + r * 0.35 && topY > q.groundY + 0.35 && baseY < q.groundY + 3.2) {
       return;
     }
@@ -768,7 +769,7 @@ export async function buildLunarWorld(
     scene.fog = new THREE.FogExp2(worldFog.hex, worldFog.density);
   }
 
-  const skyDomeGeo = trackGeom(new THREE.SphereGeometry(5600, isSoftwareGl ? 24 : 48, isSoftwareGl ? 14 : 32));
+  const skyDomeGeo = trackGeom(new THREE.SphereGeometry(36000, isSoftwareGl ? 24 : 48, isSoftwareGl ? 14 : 32));
   const skyDomeFrag = isMars
     ? `
         uniform vec3 uSunDir;
@@ -986,6 +987,7 @@ export async function buildLunarWorld(
   skyDome.renderOrder = 2;
   skyDome.frustumCulled = false;
   worldRoot.add(skyDome);
+  const skyFollowers: THREE.Object3D[] = [skyDome];
 
   // Twinkling multi-temperature GLSL starfield layers
   const starShaderMats: THREE.ShaderMaterial[] = [];
@@ -1068,10 +1070,12 @@ export async function buildLunarWorld(
     );
     starShaderMats.push(mat);
     const pts = new THREE.Points(geo, mat);
+    pts.scale.setScalar(12.5);
     pts.renderOrder = -15;
     pts.frustumCulled = false;
     pts.visible = !isMars; // Hidden during bright dusty Martian daylight sky
     worldRoot.add(pts);
+    skyFollowers.push(pts);
   };
 
   buildStarLayer(isSoftwareGl ? 900 : 4000, isSoftwareGl ? 1.9 : 1.7, 0.22, 0.46, 1969, 0.22);
@@ -1115,9 +1119,11 @@ export async function buildLunarWorld(
   }
   heroStarInst.instanceMatrix.needsUpdate = true;
   if (heroStarInst.instanceColor) heroStarInst.instanceColor.needsUpdate = true;
+  heroStarInst.scale.setScalar(12.5);
   heroStarInst.frustumCulled = false;
   heroStarInst.renderOrder = 3;
   heroStarInst.visible = !isMars;
+  skyFollowers.push(heroStarInst);
   worldRoot.add(heroStarInst);
 
   // Silent shooting meteors / orbital debris re-entry streaks arcing across upper sky
@@ -1131,13 +1137,13 @@ export async function buildLunarWorld(
     offset: number;
   }
   const meteors: MeteorActor[] = [];
-  const meteorGeo = trackGeom(new THREE.PlaneGeometry(235, 11));
+  const meteorGeo = trackGeom(new THREE.PlaneGeometry(2350, 95));
   const meteorCount = isSoftwareGl ? 2 : 4;
   const meteorSeeds = [
-    { start: [-1350, 960, -2100], end: [580, 560, -2150], period: 13.5, duration: 1.55, offset: 2.2 },
-    { start: [980, 1080, -2050], end: [-680, 620, -2180], period: 19.0, duration: 1.85, offset: 9.4 },
-    { start: [-1850, 820, -1100], end: [-1350, 480, -1950], period: 16.2, duration: 1.4, offset: 14.1 },
-    { start: [1650, 940, -1000], end: [920, 540, -1980], period: 23.0, duration: 1.65, offset: 5.8 },
+    { start: [-13500, 9600, -21000], end: [5800, 5600, -21500], period: 13.5, duration: 1.55, offset: 2.2 },
+    { start: [9800, 10800, -20500], end: [-6800, 6200, -21800], period: 19.0, duration: 1.85, offset: 9.4 },
+    { start: [-18500, 8200, -11000], end: [-13500, 4800, -19500], period: 16.2, duration: 1.4, offset: 14.1 },
+    { start: [16500, 9400, -10000], end: [9200, 5400, -19800], period: 23.0, duration: 1.65, offset: 5.8 },
   ];
   const meteorTmpPos = new THREE.Vector3();
   const meteorTmpDir = new THREE.Vector3();
@@ -1205,8 +1211,11 @@ export async function buildLunarWorld(
   }
 
   // ── 2. Blazing Grazing Apollo Sun + Radial Corona Halo + Diffraction Spikes + Panavision Anamorphic Streak ──
+  const sunGroupScale = 13.0;
+  const sunDist = 2050 * sunGroupScale;
   const sunGroup = new THREE.Group();
-  sunGroup.position.copy(sunDirVec).multiplyScalar(2050);
+  sunGroup.scale.setScalar(sunGroupScale);
+  sunGroup.position.copy(sunDirVec).multiplyScalar(sunDist);
 
   const sunDiscGeo = trackGeom(new THREE.SphereGeometry(38, 20, 16));
   const sunDiscMat = trackMat(
@@ -1310,12 +1319,13 @@ export async function buildLunarWorld(
   worldRoot.add(sunGroup);
 
   // ── 3. Jaw-Dropping Crescent Earth (skipped on Mars/Europa to avoid allocating & clearing 16k tris!) ──
+  const earthGroupScale = 15.5;
+  const earthOffX = (EARTH_DIRECTION.x * 1650 + 60) * earthGroupScale;
+  const earthOffY = (EARTH_DIRECTION.y * 1650 + 115) * earthGroupScale;
+  const earthOffZ = EARTH_DIRECTION.z * 1650 * earthGroupScale;
   const earthGroup = new THREE.Group();
-  earthGroup.position.set(
-    EARTH_DIRECTION.x * 1650 + 60,
-    EARTH_DIRECTION.y * 1650 + 115,
-    EARTH_DIRECTION.z * 1650
-  );
+  earthGroup.scale.setScalar(earthGroupScale);
+  earthGroup.position.set(earthOffX, earthOffY, earthOffZ);
 
   let earthMesh: THREE.Mesh | null = null;
   let earthClouds: THREE.Mesh | null = null;
@@ -1770,18 +1780,32 @@ export async function buildLunarWorld(
     deimosMesh.position.set(275, 420, -80);
     earthGroup.add(deimosMesh);
 
-    // Subtle dusty sun-scatter backlight disc softening Phobos against terracotta sky
+    // Soft radial sun-scatter backlight glow softening Phobos against terracotta sky (no hard disc edge!)
     const dustHaloMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: new THREE.Color(0xdc8246),
+      new THREE.ShaderMaterial({
         transparent: true,
-        opacity: 0.14,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         fog: false,
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          varying vec2 vUv;
+          void main() {
+            float r = length((vUv - 0.5) * 2.0);
+            float g = pow(max(0.0, 1.0 - r), 2.8) * 0.24;
+            if (g < 0.004) discard;
+            gl_FragColor = vec4(vec3(0.86, 0.51, 0.27) * g, g);
+          }
+        `,
       })
     );
-    const dustHalo = new THREE.Mesh(trackGeom(new THREE.CircleGeometry(390, 32)), dustHaloMat);
+    const dustHalo = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(780, 780)), dustHaloMat);
     dustHalo.position.set(-140, 260, -180);
     earthGroup.add(dustHalo);
   } else if (isEuropa) {
@@ -1968,8 +1992,9 @@ export async function buildLunarWorld(
   );
   const terrainCx = pre ? pre.terrainCx : circuit.terrainCenterX;
   const terrainCz = pre ? pre.terrainCz : circuit.terrainCenterZ;
-  const terrainSize = pre ? pre.terrainSize : Math.max(3840, Math.ceil((mapSpan + 2600) / 320) * 320);
+  const terrainSize = pre ? pre.terrainSize : Math.max(3840 * TRACK_SCALE, Math.ceil((mapSpan + 18000) / 1000) * 1000);
   const terrainSegs = pre ? pre.terrainSegs : (isSoftwareGl ? 96 : 168);
+  const terrainSegSize = terrainSize / terrainSegs;
   const rowLen = terrainSegs + 1;
   let terrainGeo: THREE.BufferGeometry;
   let rawHeights: Float32Array;
@@ -1992,6 +2017,14 @@ export async function buildLunarWorld(
     const h01 = rawHeights[i00 + rowLen];
     const h11 = rawHeights[i00 + rowLen + 1];
     return (h00 + (h10 - h00) * fx) * (1 - fz) + (h01 + (h11 - h01) * fx) * fz;
+  };
+  const getRenderedY = (x: number, z: number): number => {
+    const gx = (x - terrainMinX) * terrainInvCell;
+    const gz = (z - terrainMinZ) * terrainInvCell;
+    if (gx < 0 || gz < 0 || gx >= terrainSegs || gz >= terrainSegs) {
+      return circuit.terrainHeightAt(x, z);
+    }
+    return sampleBakedHeight(x, z);
   };
   let occlusionCuller!: TerrainOcclusionCuller;
 
@@ -2027,18 +2060,21 @@ export async function buildLunarWorld(
       const z = posAttr.getZ(i) + terrainCz;
       const b = circuit.sampleTerrainBiome(x, z);
       let h = b.height;
-      if (b.roadDist <= b.trackEdge + 44) {
+      if (b.roadDist <= b.trackEdge + terrainSegSize * 1.35) {
         const qSafe = circuit.querySurface(x, z);
         const roadY =
           circuit.samples[qSafe.sampleIndex].position.y +
           Math.sin(qSafe.bankAngle) * Math.max(-qSafe.halfWidth, Math.min(qSafe.halfWidth, qSafe.lateralOffset));
-        const apronT = Math.max(0, Math.min(1, (b.roadDist - (b.trackEdge + 18)) / 26));
-        const maxBedY = (roadY - 1.35) * (1 - apronT) + h * apronT;
+        const innerFlat = b.trackEdge + terrainSegSize * 0.72;
+        const outerFade = Math.max(26, terrainSegSize * 0.63);
+        const apronT = Math.max(0, Math.min(1, (b.roadDist - innerFlat) / outerFade));
+        const smoothApron = apronT * apronT * (3 - 2 * apronT);
+        const maxBedY = (roadY - 2.6) * (1 - smoothApron) + h * smoothApron;
         h = Math.min(h, maxBedY);
       }
 
-      const over = Math.max(0, b.roadDist - (b.trackEdge + 8));
-      const offMask = Math.min(1, over / 28);
+      const over = Math.max(0, b.roadDist - (b.trackEdge + terrainSegSize * 0.72));
+      const offMask = Math.min(1, over / Math.max(28, terrainSegSize * 0.5));
       const smoothOff = offMask * offMask * (3 - 2 * offMask);
       if (smoothOff > 0.001) {
         if (b.rimFactor > 0.08 && b.rimFactor < 0.85) {
@@ -2450,8 +2486,8 @@ export async function buildLunarWorld(
   await maybeYield();
   const mtnRadSegs = isSoftwareGl ? 96 : 224;
   const mtnRingSegs = isSoftwareGl ? 10 : 24;
-  const mtnInnerR = Math.max(1560, mapSpan * 1.15);
-  const mtnOuterR = mtnInnerR + 1280;
+  const mtnInnerR = Math.max(14500, mapSpan * 1.15);
+  const mtnOuterR = mtnInnerR + 9500;
   const mtnCx = terrainCx;
   const mtnCz = terrainCz;
   const mtnVerts: number[] = [];
@@ -2482,8 +2518,8 @@ export async function buildLunarWorld(
       const earthNotch = 1 - Math.exp(-Math.pow(dAng / 0.22, 2)) * 0.68;
       const flankBoost = Math.exp(-Math.pow((Math.abs(dAng) - 0.36) / 0.13, 2)) * 0.58;
 
-      const peakH = (125 + Math.max(0, ridgeShape) * 365) * (earthNotch + flankBoost);
-      const py = -16 + env * peakH;
+      const peakH = (440 + Math.max(0, ridgeShape) * 1260) * (earthNotch + flankBoost);
+      const py = -64 + env * peakH;
 
       mtnVerts.push(px, py, pz);
       mtnUvs.push(af * 64, rf * 11.5);
@@ -2565,15 +2601,15 @@ export async function buildLunarWorld(
     const edgeWobbleR = Math.cos(idx * 0.31) * 1.15;
 
     const profile: Array<[number, number, number, number, number, number]> = [
-      [-(hw + 5.8 + edgeWobbleL), -2.2, 0.0, 0.84, 0.80, 0.74],
-      [-(hw + 2.35 + edgeWobbleL * 0.55), 0.78 * bermWaveL, 0.08, 0.88, 0.84, 0.78],
+      [-(hw + 14.0 + edgeWobbleL), -18.0, 0.0, 0.84, 0.80, 0.74],
+      [-(hw + 5.2 + edgeWobbleL * 0.55), 0.78 * bermWaveL, 0.08, 0.88, 0.84, 0.78],
       [-(hw * 0.88), 0.08, 0.19, 0.90, 0.86, 0.80],
       [-(hw * 0.46), -0.02, 0.34, 0.62, 0.57, 0.52],
       [0, 0.09, 0.5, 0.84, 0.80, 0.75],
       [hw * 0.46, -0.02, 0.66, 0.62, 0.57, 0.52],
       [hw * 0.88, 0.08, 0.81, 0.90, 0.86, 0.80],
-      [hw + 2.35 + edgeWobbleR * 0.55, 0.78 * bermWaveR, 0.92, 0.88, 0.84, 0.78],
-      [hw + 5.8 + edgeWobbleR, -2.2, 1.0, 0.84, 0.80, 0.74],
+      [hw + 5.2 + edgeWobbleR * 0.55, 0.78 * bermWaveR, 0.92, 0.88, 0.84, 0.78],
+      [hw + 14.0 + edgeWobbleR, -18.0, 1.0, 0.84, 0.80, 0.74],
     ];
 
     const v = i / n;
@@ -3333,7 +3369,7 @@ export async function buildLunarWorld(
     g.position.set(smp.position.x, smp.position.y, smp.position.z);
     g.rotation.y = Math.atan2(-smp.tangent.x, -smp.tangent.z);
 
-    const span = smp.halfWidth * 2 + 5.8;
+    const span = smp.halfWidth * 2 + 12.0;
     const h = 11.8;
 
     for (const side of [-1, 1]) {
@@ -3382,8 +3418,8 @@ export async function buildLunarWorld(
       g.add(pipe);
 
       // Fire-barrel braziers with volumetric GLSL flame tongues + soot + sparks!
-      addBurningFlare(g, side * (smp.halfWidth + 1.15), 0, 2.2, 1.12, true, true);
-      addBurningFlare(g, side * (smp.halfWidth + 3.4), 0, -2.8, 0.88, true, true);
+      addBurningFlare(g, side * (smp.halfWidth + 5.2), 0, 2.2, 1.12, true, true);
+      addBurningFlare(g, side * (smp.halfWidth + 7.4), 0, -2.8, 0.88, true, true);
 
       // Solid gantry tower base leg & brazier colliders (road span between legs remains completely open!)
       const gCos = Math.cos(g.rotation.y);
@@ -3392,8 +3428,8 @@ export async function buildLunarWorld(
       const legWz = smp.position.z - tx * gSin;
       registerCollider(legWx, legWz, 2.35, smp.position.y - 2, smp.position.y + h + 4, 'pillar', true);
       for (const [fx, fz, fr] of [
-        [side * (smp.halfWidth + 1.15), 2.2, 0.95],
-        [side * (smp.halfWidth + 3.4), -2.8, 0.85],
+        [side * (smp.halfWidth + 5.2), 2.2, 0.95],
+        [side * (smp.halfWidth + 7.4), -2.8, 0.85],
       ] as Array<[number, number, number]>) {
         registerCollider(
           smp.position.x + fx * gCos + fz * gSin,
@@ -3692,7 +3728,7 @@ export async function buildLunarWorld(
   );
   applyLunarWeathering(coolingMat, { tag: 'cooling', dustAmt: 0.28, edgeAmt: 0.24, rimStrength: 0.20 });
   const buildCoolingTower = (x: number, z: number, scale: number) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const tg = new THREE.Group();
     tg.position.set(x, y - 5.5, z);
     tg.scale.setScalar(scale);
@@ -3730,7 +3766,7 @@ export async function buildLunarWorld(
 
   // Towering rusted skeletal shipyard crane silhouettes
   const buildWastelandCrane = (x: number, z: number, rotY: number, height = 42) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const cg = new THREE.Group();
     cg.position.set(x, y - 3.5, z);
     cg.rotation.y = rotY;
@@ -3811,7 +3847,7 @@ export async function buildLunarWorld(
     return mat;
   };
   const buildFuelReactorPylon = (x: number, z: number, height: number, phase: number) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const rg = new THREE.Group();
     rg.position.set(x, y - 1.8, z);
 
@@ -3856,7 +3892,7 @@ export async function buildLunarWorld(
     [0.82, 1, 20],
   ] as Array<[number, number, number]>) {
     const smp = circuit.getSampleAtS(circuit.totalLength * frac);
-    const off = smp.halfWidth + 8.5;
+    const off = smp.halfWidth + 16.0;
     buildFuelReactorPylon(
       smp.position.x + smp.right.x * side * off,
       smp.position.z + smp.right.z * side * off,
@@ -3867,13 +3903,13 @@ export async function buildLunarWorld(
 
   // Wrecked breached habitat domes
   const buildHabitatDome = (x: number, z: number, radius: number, rotY: number, breachWidth = 0.95) => {
-    const hC = circuit.terrainHeightAt(x, z);
+    const hC = getRenderedY(x, z);
     const hMin = Math.min(
       hC,
-      circuit.terrainHeightAt(x + radius * 0.9, z),
-      circuit.terrainHeightAt(x - radius * 0.9, z),
-      circuit.terrainHeightAt(x, z + radius * 0.9),
-      circuit.terrainHeightAt(x, z - radius * 0.9)
+      getRenderedY(x + radius * 0.9, z),
+      getRenderedY(x - radius * 0.9, z),
+      getRenderedY(x, z + radius * 0.9),
+      getRenderedY(x, z - radius * 0.9)
     );
     const dg = new THREE.Group();
     dg.position.set(x, hMin + 0.4, z);
@@ -4034,16 +4070,16 @@ export async function buildLunarWorld(
     registerLandmarkCull(dg, x, hMin + radius * 0.5, z, radius * 1.65 + 8, 1250, true);
   };
 
-  buildHabitatDome(-46, -58, 16, 0.35, 1.05);
-  buildHabitatDome(50, -98, 22, -0.42, 1.15);
-  buildHabitatDome(-48, -195, 19, 0.65, 0.95);
-  buildHabitatDome(46, -245, 14, -0.35, 1.1);
-  buildHabitatDome(-46, 130, 17, 0.5, 0.9);
+  buildHabitatDome(-70, -58, 16, 0.35, 1.05);
+  buildHabitatDome(74, -98, 22, -0.42, 1.15);
+  buildHabitatDome(-72, -195, 19, 0.65, 0.95);
+  buildHabitatDome(70, -245, 14, -0.35, 1.1);
+  buildHabitatDome(-70, 130, 17, 0.5, 0.9);
 
   // Crashed Apollo Lunar Landers
   await maybeYield();
   const buildCrashedLander = (x: number, z: number, tiltX: number, tiltZ: number) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const lg = new THREE.Group();
     lg.position.set(x, y + 1.15, z);
     lg.rotation.set(tiltX, tiltX * 2.1 + 0.5, tiltZ);
@@ -4123,7 +4159,7 @@ export async function buildLunarWorld(
   const roverWheelGeo = trackGeom(new THREE.TorusGeometry(0.62, 0.16, 6, 12));
   const roverSpokeGeo = trackGeom(new THREE.BoxGeometry(1.18, 0.08, 0.08));
   const buildRoverSkeleton = (x: number, z: number, rotY: number, tiltZ: number) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const rg = new THREE.Group();
     rg.position.set(x, y + 0.52, z);
     rg.rotation.set(0.08, rotY, tiltZ);
@@ -4187,15 +4223,15 @@ export async function buildLunarWorld(
     registerCollider(x, z, 2.3, y - 1.5, y + 2.8, 'structure', true);
     registerLandmarkCull(rg, x, y + 1.0, z, 8, 700, true);
   };
-  buildRoverSkeleton(-23.5, -26, 0.62, -0.16);
-  buildRoverSkeleton(24.5, -62, -0.84, 0.14);
-  buildRoverSkeleton(-26.5, -142, 1.15, -0.12);
+  buildRoverSkeleton(-36, -26, 0.62, -0.16);
+  buildRoverSkeleton(38, -62, -0.84, 0.14);
+  buildRoverSkeleton(-40, -142, 1.15, -0.12);
   for (const [frac, side] of [
     [0.34, 1],
     [0.54, -1],
   ] as Array<[number, number]>) {
     const smp = circuit.getSampleAtS(circuit.totalLength * frac);
-    const off = smp.halfWidth + 6.8;
+    const off = smp.halfWidth + 12.0;
     buildRoverSkeleton(
       smp.position.x + smp.right.x * side * off,
       smp.position.z + smp.right.z * side * off,
@@ -4207,7 +4243,7 @@ export async function buildLunarWorld(
   // Tilted lattice comm towers with blinking red aviation warning beacons!
   await maybeYield();
   const buildCommTower = (x: number, z: number, height: number, tiltX: number, tiltZ: number) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const tg = new THREE.Group();
     tg.position.set(x, y - 0.5, z);
     tg.rotation.set(tiltX, 0.35, tiltZ);
@@ -4255,11 +4291,11 @@ export async function buildLunarWorld(
     landmarks.push({ x, z, kind: 'tower' });
     registerLandmarkCull(tg, x, y + height * 0.5, z, height * 0.65 + 14, 1200, true);
   };
-  buildCommTower(-35, -24, 24, 0.08, -0.14);
-  buildCommTower(41, -126, 21, -0.06, 0.12);
+  buildCommTower(-52, -24, 24, 0.08, -0.14);
+  buildCommTower(58, -126, 21, -0.06, 0.12);
 
   const buildScrapShed = (x: number, z: number, rotY: number) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const sg = new THREE.Group();
     sg.position.set(x, y - 0.3, z);
     sg.rotation.y = rotY;
@@ -4308,7 +4344,7 @@ export async function buildLunarWorld(
     width = 6.4,
     tiltZ = 0.07
   ) => {
-    const y = circuit.terrainHeightAt(x, z);
+    const y = getRenderedY(x, z);
     const sg = new THREE.Group();
     sg.position.set(x, y - 0.25, z);
     sg.rotation.y = rotY;
@@ -4341,15 +4377,15 @@ export async function buildLunarWorld(
     worldRoot.add(sg);
     registerLandmarkCull(sg, x, y + 3.2, z, width * 0.8 + 4, 650, false);
   };
-  buildWarningSign(24.2, -16, -0.4, 'DEAD COLONY', '#F2C200', 6.8, 0.06);
-  buildWarningSign(-22.2, -82, 0.34, 'NO BRAKES', '#C75B21', 6.4, -0.08);
+  buildWarningSign(35, -16, -0.4, 'DEAD COLONY', '#F2C200', 6.8, 0.06);
+  buildWarningSign(-35, -82, 0.34, 'NO BRAKES', '#C75B21', 6.4, -0.08);
   for (const [frac, side, label, accent] of [
     [0.2, 1, 'DANGER: CRATER', '#F2C200'],
     [0.41, -1, 'BONE PASS', '#C75B21'],
     [0.78, -1, 'EARTHRISE', '#F2C200'],
   ] as Array<[number, number, string, string]>) {
     const smp = circuit.getSampleAtS(circuit.totalLength * frac);
-    const off = smp.halfWidth + 4.4;
+    const off = smp.halfWidth + 9.5;
     buildWarningSign(
       smp.position.x + smp.right.x * side * off,
       smp.position.z + smp.right.z * side * off,
@@ -4362,12 +4398,12 @@ export async function buildLunarWorld(
   }
 
   for (const [px, pz, accent] of [
-    [-22.5, -40, '#C75B21'],
-    [22.5, -40, '#F2C200'],
-    [-22.5, -110, '#F2C200'],
-    [22.5, -110, '#C75B21'],
+    [-34, -40, '#C75B21'],
+    [34, -40, '#F2C200'],
+    [-34, -110, '#F2C200'],
+    [34, -110, '#C75B21'],
   ] as Array<[number, number, string]>) {
-    const py = circuit.terrainHeightAt(px, pz);
+    const py = getRenderedY(px, pz);
     const poleGrp = new THREE.Group();
     poleGrp.position.set(px, py - 0.2, pz);
     const pole = new THREE.Mesh(trackGeom(new THREE.CylinderGeometry(0.11, 0.14, 7.6, 6)), burntIronMat);
@@ -4383,8 +4419,8 @@ export async function buildLunarWorld(
   const buildCanyonArch = (x: number, z: number, span: number, archH: number, thick: number, yaw: number, seed: number) => {
     const r = mulberry32(seed);
     const baseY = Math.min(
-      circuit.terrainHeightAt(x + Math.cos(yaw) * span * 0.5, z + Math.sin(yaw) * span * 0.5),
-      circuit.terrainHeightAt(x - Math.cos(yaw) * span * 0.5, z - Math.sin(yaw) * span * 0.5)
+      getRenderedY(x + Math.cos(yaw) * span * 0.5, z + Math.sin(yaw) * span * 0.5),
+      getRenderedY(x - Math.cos(yaw) * span * 0.5, z - Math.sin(yaw) * span * 0.5)
     );
     const curve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(-span * 0.5, -10, 0),
@@ -4430,24 +4466,24 @@ export async function buildLunarWorld(
     landmarks.push({ x, z, kind: 'arch' });
     registerLandmarkCull(archMesh, x, baseY + archH * 0.45, z, span * 0.62 + archH * 0.35, 1650, true);
   };
-  // High overhead arch safely spanning far above Bone Pass entry (road clearance > 22m!)
+  // High overhead arch safely spanning far above Bone Pass entry (road clearance > 28m!)
   const bpEntry = circuit.getSampleAtS(circuit.totalLength * 0.43);
   buildCanyonArch(
     bpEntry.position.x,
     bpEntry.position.z,
-    bpEntry.halfWidth * 2 + 24,
-    29,
+    bpEntry.halfWidth * 2 + 32,
+    34,
     4.6,
     Math.atan2(-bpEntry.right.z, bpEntry.right.x),
     5501
   );
-  // Distant & outer off-road framing rock arches completely outside the road corridor!
-  buildCanyonArch(-210, -295, 118, 56, 8.2, 0.35, 5507);
-  buildCanyonArch(315, -560, 140, 68, 9.5, -0.22, 5513);
-  buildCanyonArch(680, 140, 110, 52, 7.6, 1.38, 5521);
-  buildCanyonArch(-780, 620, 165, 82, 11.2, 0.62, 5531);
-  buildCanyonArch(960, -340, 180, 92, 12.0, -0.84, 5543);
-  buildCanyonArch(110, 980, 152, 76, 10.6, 0.14, 5557);
+  // Distant & outer off-road framing rock arches completely outside the 10x road corridor!
+  buildCanyonArch(-2100, -2950, 210, 102, 14.5, 0.35, 5507);
+  buildCanyonArch(3150, -5600, 250, 122, 16.5, -0.22, 5513);
+  buildCanyonArch(6800, 1400, 198, 94, 13.5, 1.38, 5521);
+  buildCanyonArch(-7800, 6200, 295, 148, 19.5, 0.62, 5531);
+  buildCanyonArch(9600, -3400, 320, 165, 21.0, -0.84, 5543);
+  buildCanyonArch(1100, 9800, 274, 136, 18.2, 0.14, 5557);
 
   // ── 7. Track Surface Readability: Marker Posts, Hazard Barriers, Tire Walls, Apex Chevrons & Solar Flares ──
   await maybeYield();
@@ -4462,9 +4498,9 @@ export async function buildLunarWorld(
   const drumGeo = trackGeom(new THREE.CylinderGeometry(0.46, 0.48, 1.15, 8));
   const drumInst = trackInst(new THREE.InstancedMesh(drumGeo, rustOrangeMat, Math.floor(n / 8)));
 
-  // Pre-size batched barrier InstancedMeshes
-  const jerseyGeo = trackGeom(new THREE.BoxGeometry(6.8, 1.68, 0.96));
-  const railGeo = trackGeom(new THREE.BoxGeometry(4.4, 0.46, 0.24));
+  // Pre-size batched barrier InstancedMeshes (seamless widths matching 12.5m sample spacing!)
+  const jerseyGeo = trackGeom(new THREE.BoxGeometry(13.4, 1.68, 0.96));
+  const railGeo = trackGeom(new THREE.BoxGeometry(12.6, 0.46, 0.24));
   const railPostGeo = trackGeom(new THREE.BoxGeometry(0.22, 1.45, 0.22));
   const tireGeo = trackGeom(
     isSoftwareGl
@@ -4483,15 +4519,15 @@ export async function buildLunarWorld(
   );
 
   const jerseyInst = trackInst(new THREE.InstancedMesh(jerseyGeo, jerseyMat, n * 2));
-  const railInst = trackInst(new THREE.InstancedMesh(railGeo, rustMetalMat, 240));
-  const railPostInst = trackInst(new THREE.InstancedMesh(railPostGeo, burntIronMat, 240));
-  const tireInst = trackInst(new THREE.InstancedMesh(tireGeo, tireMat, 280));
-  const chevronFaceInst = trackInst(new THREE.InstancedMesh(chevronFaceGeo, chevronFaceMat, 120));
-  const chevronFrameInst = trackInst(new THREE.InstancedMesh(chevronFrameGeo, burntIronMat, 120));
+  const railInst = trackInst(new THREE.InstancedMesh(railGeo, rustMetalMat, 800));
+  const railPostInst = trackInst(new THREE.InstancedMesh(railPostGeo, burntIronMat, 800));
+  const tireInst = trackInst(new THREE.InstancedMesh(tireGeo, tireMat, 640));
+  const chevronFaceInst = trackInst(new THREE.InstancedMesh(chevronFaceGeo, chevronFaceMat, 480));
+  const chevronFrameInst = trackInst(new THREE.InstancedMesh(chevronFrameGeo, burntIronMat, 480));
   const chevronPostGeo = trackGeom(new THREE.BoxGeometry(0.18, 2.8, 0.18));
-  const chevronPostInst = trackInst(new THREE.InstancedMesh(chevronPostGeo, burntIronMat, 240));
-  const solarInst = trackInst(new THREE.InstancedMesh(solarMarkerGeo, solarMarkerMat, 160));
-  const solarCasingInst = trackInst(new THREE.InstancedMesh(solarCasingGeo, burntIronMat, 160));
+  const chevronPostInst = trackInst(new THREE.InstancedMesh(chevronPostGeo, burntIronMat, 960));
+  const solarInst = trackInst(new THREE.InstancedMesh(solarMarkerGeo, solarMarkerMat, 480));
+  const solarCasingInst = trackInst(new THREE.InstancedMesh(solarCasingGeo, burntIronMat, 480));
 
   let pIdx = 0;
   let dIdx = 0;
@@ -4508,10 +4544,10 @@ export async function buildLunarWorld(
     const tanYaw = Math.atan2(smp.tangent.x, smp.tangent.z);
     const roadPerpYaw = tanYaw + Math.PI * 0.5;
 
-    // 1. Cadmium marker posts & half-buried drums every 6 samples
+    // 1. Cadmium marker posts & half-buried drums every 6 samples (strictly off road edge)
     if (i % 6 === 0) {
       for (const side of [-1, 1]) {
-        const dist = smp.halfWidth + 2.15 + (markerRng() - 0.5) * 0.65;
+        const dist = smp.halfWidth + 5.2 + (markerRng() - 0.5) * 0.65;
         const px = smp.position.x + smp.right.x * side * dist;
         const py = smp.position.y + Math.sin(smp.bankAngle) * side * Math.min(smp.halfWidth, dist) + 0.32;
         const pz = smp.position.z + smp.right.z * side * dist;
@@ -4542,10 +4578,10 @@ export async function buildLunarWorld(
       }
     }
 
-    // 2. Continuous unbroken concrete Jersey hazard wall framing every meter of the closed racing circuit!
+    // 2. Continuous unbroken concrete Jersey hazard wall framing every meter outside the road shoulder!
     if (jIdx + 2 <= jerseyInst.count) {
       for (const side of [-1, 1]) {
-        const dist = smp.halfWidth + 2.85;
+        const dist = smp.halfWidth + 6.4;
         const px = smp.position.x + smp.right.x * side * dist;
         const py = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + 0.72;
         const pz = smp.position.z + smp.right.z * side * dist;
@@ -4557,10 +4593,10 @@ export async function buildLunarWorld(
       }
     }
 
-    // 3. Elevated rusty steel guardrail W-beams around sweeping Crater Bowl & fast bends (right turn = negative curvature -> left outer lip!)
-    if (smp.section === 'crater_bowl' && i % 3 === 0 && rIdx < railInst.count) {
+    // 3. Elevated rusty steel guardrail W-beams around sweeping Crater Bowl & fast bends
+    if (smp.section === 'crater_bowl' && rIdx < railInst.count) {
       const outerSide = smp.curvature < 0 ? -1 : 1;
-      const dist = smp.halfWidth + 2.25;
+      const dist = smp.halfWidth + 5.6;
       const px = smp.position.x + smp.right.x * outerSide * dist;
       const py = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth + 0.3;
       const pz = smp.position.z + smp.right.z * outerSide * dist;
@@ -4579,7 +4615,7 @@ export async function buildLunarWorld(
     // 4. Stacked salvage-tire walls flanking tight Bone Pass hairpins
     if (smp.section === 'bone_pass' && i % 5 === 0 && tIdx + 4 <= tireInst.count) {
       const side = (i / 5) % 2 === 0 ? -1 : 1;
-      const dist = smp.halfWidth + 2.15;
+      const dist = smp.halfWidth + 5.4;
       const px = smp.position.x + smp.right.x * side * dist;
       const py = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + 0.25;
       const pz = smp.position.z + smp.right.z * side * dist;
@@ -4593,12 +4629,12 @@ export async function buildLunarWorld(
     }
 
     // 5. Crisp apex chevron boards & glowing solar flare markers lining hairpin turn-ins!
-    // Note: in circuit.ts, right turn has curvature < 0 (outer edge is -1/left), left turn has curvature > 0 (outer edge is +1/right).
+    // Curvature scales inversely with TRACK_SCALE (10x).
     const absCurv = Math.abs(smp.curvature);
-    if (absCurv > 0.0042 && i % 4 === 0 && cIdx < chevronFaceInst.count) {
+    if (absCurv > 0.00042 && i % 4 === 0 && cIdx < chevronFaceInst.count) {
       const turnRight = smp.curvature < 0;
       const outerSide = turnRight ? -1 : 1;
-      const dist = smp.halfWidth + 3.15;
+      const dist = smp.halfWidth + 7.2;
       const px = smp.position.x + smp.right.x * outerSide * dist;
       const py = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth + 2.15;
       const pz = smp.position.z + smp.right.z * outerSide * dist;
@@ -4642,7 +4678,7 @@ export async function buildLunarWorld(
     // Additional collared amber solar flare markers leading straight up The Jump launch ramp!
     if (smp.isRamp && i % 2 === 0 && sIdx + 2 <= solarInst.count) {
       for (const side of [-1, 1]) {
-        const dist = smp.halfWidth + 1.5;
+        const dist = smp.halfWidth + 4.8;
         const fx = smp.position.x + smp.right.x * side * dist;
         const fz = smp.position.z + smp.right.z * side * dist;
         dummy.position.set(fx, smp.position.y + 0.25, fz);
@@ -4688,17 +4724,17 @@ export async function buildLunarWorld(
     cpGroup.rotation.y = Math.atan2(-cp.tangent.x, -cp.tangent.z);
     for (const side of [-1, 1]) {
       const pylon = new THREE.Mesh(cpPylonGeo, rustOrangeMat);
-      pylon.position.set(side * (cp.halfWidth + 1.5), 2.9, 0);
+      pylon.position.set(side * (cp.halfWidth + 5.8), 2.9, 0);
       pylon.castShadow = !isSoftwareGl;
       cpGroup.add(pylon);
       const beacon = new THREE.Mesh(cpBeaconGeo, cadmiumMat);
-      beacon.position.set(side * (cp.halfWidth + 1.5), 6.4, 0);
+      beacon.position.set(side * (cp.halfWidth + 5.8), 6.4, 0);
       cpGroup.add(beacon);
-      registerBeacon(cpGroup, side * (cp.halfWidth + 1.5), 7.25, 0, c * 0.9 + side, 0.85);
+      registerBeacon(cpGroup, side * (cp.halfWidth + 5.8), 7.25, 0, c * 0.9 + side, 0.85);
       // Solid checkpoint pylon footprint
       const pCos = Math.cos(cpGroup.rotation.y);
       const pSin = Math.sin(cpGroup.rotation.y);
-      const pOffX = side * (cp.halfWidth + 1.5);
+      const pOffX = side * (cp.halfWidth + 5.8);
       registerCollider(
         cp.position.x + pOffX * pCos,
         cp.position.z - pOffX * pSin,
@@ -4718,13 +4754,18 @@ export async function buildLunarWorld(
     new THREE.MeshBasicMaterial({ map: textures.colonySignMap('LOW-G JUMP', '#F2C200'), side: THREE.DoubleSide })
   );
   const jumpBoard = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(12, 3.2)), jumpSignMat);
-  jumpBoard.position.set(lipSmp.position.x + 36, lipSmp.position.y + 4.8, lipSmp.position.z - lipSmp.halfWidth - 2.2);
-  jumpBoard.rotation.y = Math.PI * 0.45;
+  jumpBoard.position.set(
+    lipSmp.position.x + lipSmp.right.x * -(lipSmp.halfWidth + 9.5) - lipSmp.tangent.x * 36,
+    lipSmp.position.y + 4.8,
+    lipSmp.position.z + lipSmp.right.z * -(lipSmp.halfWidth + 9.5) - lipSmp.tangent.z * 36
+  );
+  jumpBoard.rotation.y = Math.atan2(-lipSmp.tangent.x, -lipSmp.tangent.z);
   worldRoot.add(jumpBoard);
   for (const side of [-1, 1]) {
-    const fz = lipSmp.position.z + side * (lipSmp.halfWidth + 1.4);
-    addBurningFlare(worldRoot, lipSmp.position.x, lipSmp.position.y, fz, 1.4, true, true);
-    registerCollider(lipSmp.position.x, fz, 1.1, lipSmp.position.y - 1, lipSmp.position.y + 3.2, 'pillar', true);
+    const fx = lipSmp.position.x + lipSmp.right.x * side * (lipSmp.halfWidth + 6.5);
+    const fz = lipSmp.position.z + lipSmp.right.z * side * (lipSmp.halfWidth + 6.5);
+    addBurningFlare(worldRoot, fx, lipSmp.position.y, fz, 1.4, true, true);
+    registerCollider(fx, fz, 1.1, lipSmp.position.y - 1, lipSmp.position.y + 3.2, 'pillar', true);
   }
 
   // Batched blinking red aviation warning beacons (crisp pinpoint red strobe dots — zero cotton balls!)
@@ -4918,9 +4959,9 @@ export async function buildLunarWorld(
   // 4 Spatial Quadrant Buckets (NW / NE / SW / SE around centroid 180, 40) so behind-camera rock quadrants render in 0 draw calls!
   const qCentroidX = terrainCx;
   const qCentroidZ = terrainCz;
-  const boulderCapTotal = isSoftwareGl ? 240 : 540;
-  const slabCapTotal = isSoftwareGl ? 150 : 320;
-  const outcropCapTotal = isSoftwareGl ? 95 : 190;
+  const boulderCapTotal = isSoftwareGl ? 320 : 1200;
+  const slabCapTotal = isSoftwareGl ? 180 : 620;
+  const outcropCapTotal = isSoftwareGl ? 110 : 380;
 
   interface RockPlacement {
     rx: number;
@@ -4972,7 +5013,7 @@ export async function buildLunarWorld(
       const rx = cr.x + Math.cos(ang) * dist;
       const rz = cr.z + Math.sin(ang) * dist;
       const q = circuit.querySurface(rx, rz);
-      if (Math.abs(q.lateralOffset) < q.hardWallClamp + 3.2) continue;
+      if (Math.abs(q.lateralOffset) < q.halfWidth + 11.5) continue;
       const bm = circuit.sampleTerrainBiome(rx, rz);
       const sc = 1.6 + rockRng() * 4.6;
       if (j % 3 === 0 && ocPlaced < outcropCapTotal) {
@@ -4984,12 +5025,13 @@ export async function buildLunarWorld(
       }
     }
   }
-  for (let attempt = 0; attempt < 4600 && (bPlaced < boulderCapTotal || slPlaced < slabCapTotal || ocPlaced < outcropCapTotal); attempt++) {
-    if (attempt > 0 && (attempt & 255) === 0) await maybeYield();
-    const rx = (rockRng() - 0.5) * 2650 + qCentroidX;
-    const rz = (rockRng() - 0.5) * 2650 + qCentroidZ;
+  const rockScatterSpan = Math.max(mapSpan * 1.18, 12500);
+  for (let attempt = 0; attempt < 9600 && (bPlaced < boulderCapTotal || slPlaced < slabCapTotal || ocPlaced < outcropCapTotal); attempt++) {
+    if (attempt > 0 && (attempt & 511) === 0) await maybeYield();
+    const rx = (rockRng() - 0.5) * rockScatterSpan + qCentroidX;
+    const rz = (rockRng() - 0.5) * rockScatterSpan + qCentroidZ;
     const q = circuit.querySurface(rx, rz);
-    if (Math.abs(q.lateralOffset) < q.hardWallClamp + 2.8) continue;
+    if (Math.abs(q.lateralOffset) < q.halfWidth + 11.5) continue;
     const bm = circuit.sampleTerrainBiome(rx, rz);
     const roll = rockRng();
     if (roll < 0.56 && bPlaced < boulderCapTotal) {
@@ -5069,7 +5111,7 @@ export async function buildLunarWorld(
     if (smp.isGap) continue;
     for (const side of [-1, 1]) {
       if (shPlaced >= shoulderCap) break;
-      const dist = smp.halfWidth + 1.65 + rockRng() * 4.4;
+      const dist = smp.halfWidth + 8.5 + rockRng() * 14.0;
       const sx = smp.position.x + smp.right.x * side * dist;
       const sz = smp.position.z + smp.right.z * side * dist;
       const sy = Math.min(
@@ -5086,7 +5128,7 @@ export async function buildLunarWorld(
       tmpColor.setRGB(shade * 1.03, shade * 0.96, shade * 0.89);
       shoulderInst.setColorAt(shPlaced++, tmpColor);
       // Register solid shoulder boulder collider (only clears cars off-road edge!)
-      if (dist >= smp.halfWidth + 2.35 && scale > 0.65) {
+      if (dist >= smp.halfWidth + 9.5 && scale > 0.65) {
         registerCollider(sx, sz, scale * 0.92, sy - 1.5, sy + scale * 1.15, 'rock', true);
       }
     }
@@ -5131,10 +5173,10 @@ export async function buildLunarWorld(
     const smp = boneSpireSamples[i];
     for (const side of [-1, 1]) {
       if (sPlaced >= 140) break;
-      const offset = smp.halfWidth + 7.2 + rockRng() * 9.5;
+      const offset = smp.halfWidth + 14.0 + rockRng() * 20.0;
       const sx = smp.position.x + smp.right.x * side * offset;
       const sz = smp.position.z + smp.right.z * side * offset;
-      const sy = Math.min(circuit.terrainHeightAt(sx, sz), sampleBakedHeight(sx, sz));
+      const sy = Math.min(getRenderedY(sx, sz), sampleBakedHeight(sx, sz));
       const scale = 0.85 + rockRng() * 0.82;
       const yawToRoad = Math.atan2(-smp.right.z * side, -smp.right.x * side);
       dummy.position.set(sx, sy - 3.2, sz);
@@ -5151,14 +5193,14 @@ export async function buildLunarWorld(
   worldRoot.add(spireInst);
 
   for (const [bx, bz, yaw, sc] of [
-    [-35, -138, 0.24, 1.48],
-    [36, -148, Math.PI - 0.22, 1.56],
-    [-44, -172, 0.16, 1.24],
-    [45, -178, Math.PI + 0.14, 1.32],
+    [-46, -138, 0.24, 1.48],
+    [48, -148, Math.PI - 0.22, 1.56],
+    [-56, -172, 0.16, 1.24],
+    [58, -178, Math.PI + 0.14, 1.32],
   ] as Array<[number, number, number, number]>) {
-    const by = circuit.terrainHeightAt(bx, bz);
+    const by = getRenderedY(bx, bz);
     const rib = new THREE.Mesh(boneRibGeo, boneRockMat);
-    rib.position.set(bx, by - 1.8, bz);
+    rib.position.set(bx, by - 3.2, bz);
     rib.rotation.y = yaw;
     rib.scale.setScalar(sc);
     rib.castShadow = !isSoftwareGl;
@@ -5255,7 +5297,7 @@ export async function buildLunarWorld(
       })
     );
     const dg = new THREE.Group();
-    const gy = circuit.terrainHeightAt(x, z);
+    const gy = getRenderedY(x, z);
     dg.position.set(x, gy - 1.5, z);
     const funnel = new THREE.Mesh(dustDevilGeo, mat);
     funnel.position.y = 42 * scaleY;
@@ -5776,7 +5818,7 @@ export async function buildLunarWorld(
           }
           // Wide grounded rock apron tapering into angular crest teeth
           float topMask = step(0.0, crag);
-          float distFade = smoothstep(220.0, 340.0, vCamDist) * (1.0 - smoothstep(1150.0, 1480.0, vCamDist));
+          float distFade = smoothstep(260.0, 480.0, vCamDist) * (1.0 - smoothstep(3400.0, 4800.0, vCamDist));
           if (topMask * distFade < 0.5) discard;
           // Dark basaltic fracture facets & subtle horizontal rock strata
           float facet = 0.72 + 0.28 * sin(xs * 9.5 + y * 11.0 + seed * 6.28);
@@ -5893,6 +5935,15 @@ export async function buildLunarWorld(
     batchSubtreeStaticMeshes(cullableLandmarks[i].obj, dynamicWorldObjs);
   }
 
+  // Streamed 2 km biome-themed hero landmarks + global GPU-instanced vista fillers across ALL 10x circuits
+  const sectorSet = buildSectorLandmarks({
+    circuit,
+    parent: worldRoot,
+    getRenderedY,
+    isLight: isSoftwareGl,
+    registerCollider,
+  });
+
   return {
     root: worldRoot,
     disposables,
@@ -5947,11 +5998,24 @@ export async function buildLunarWorld(
       if (cameraPos) {
         rockLodUniforms.uLodCamPos.value.copy(cameraPos);
         dustBankUniforms.uCamPos.value.copy(cameraPos);
+        for (let i = 0; i < skyFollowers.length; i++) {
+          skyFollowers[i].position.set(cameraPos.x, 0, cameraPos.z);
+        }
+        sunGroup.position.set(
+          cameraPos.x + sunDirVec.x * sunDist,
+          cameraPos.y + sunDirVec.y * sunDist,
+          cameraPos.z + sunDirVec.z * sunDist
+        );
+        earthGroup.position.set(
+          cameraPos.x + earthOffX,
+          cameraPos.y + earthOffY,
+          cameraPos.z + earthOffZ
+        );
         sunFlareQuad.lookAt(cameraPos.x, cameraPos.y, cameraPos.z);
       }
-      rockLodUniforms.uLodNear.value = 460.0 * lodScale;
-      rockLodUniforms.uLodFar.value = 680.0 * lodScale;
-      dustBankUniforms.uMaxDist.value = 640.0 * lodScale;
+      rockLodUniforms.uLodNear.value = 920.0 * lodScale;
+      rockLodUniforms.uLodFar.value = 1520.0 * lodScale;
+      dustBankUniforms.uMaxDist.value = 1280.0 * lodScale;
 
       // Sky & Solar corona animation (always active, never culled)
       for (let i = 0; i < starShaderMats.length; i++) {
@@ -5971,6 +6035,11 @@ export async function buildLunarWorld(
           const life = cycle / mt.duration;
           mt.mesh.visible = true;
           meteorTmpPos.lerpVectors(mt.start, mt.end, life);
+          if (cameraPos) {
+            meteorTmpPos.x += cameraPos.x;
+            meteorTmpPos.y += cameraPos.y;
+            meteorTmpPos.z += cameraPos.z;
+          }
           mt.mesh.position.copy(meteorTmpPos);
           mt.mat.uniforms.uLife.value = life;
         } else {
@@ -6180,6 +6249,7 @@ export async function buildLunarWorld(
           ba.ringOuter.scale.setScalar(ringPulse);
         }
       }
+      sectorSet.update(time, cameraPos, hasFrustum ? cullFrustum : null);
       worldStats.culledFrustum = culledFrustumCount;
       worldStats.culledOcclusion = culledOcclusionCount;
     },
@@ -6196,6 +6266,7 @@ export async function buildLunarWorld(
       jerseyInst.visible = !enabled;
     },
     dispose() {
+      sectorSet.dispose();
       scene.remove(worldRoot);
       for (let i = 0; i < disposables.length; i++) {
         disposables[i].dispose();

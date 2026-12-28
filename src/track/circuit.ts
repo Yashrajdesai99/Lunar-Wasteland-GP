@@ -997,6 +997,11 @@ const TRACK_MAP_CONFIGS: Record<MapId, TrackMapConfig> = {
   },
 };
 
+export const TRACK_SCALE = 10;
+export const TRACK_Y_SCALE = 1.75;
+export const TRACK_WIDTH_SCALE = 1.28;
+export const DEFAULT_TRACK_SAMPLES = 2400;
+
 export function getTrackMapConfig(mapId: MapId): TrackMapConfig {
   return TRACK_MAP_CONFIGS[mapId] ?? TRACK_MAP_CONFIGS.crater_circuit;
 }
@@ -1114,16 +1119,75 @@ export class CraterCircuit {
   public readonly terrainCenterX: number;
   public readonly terrainCenterZ: number;
   public readonly worldPlayableRadius: number;
-  private readonly sampleGridCellSize = 80;
+  private readonly sampleGridCellSize = 400;
   private readonly sampleGridMinX: number;
   private readonly sampleGridMinZ: number;
   private readonly sampleGridCols: number;
   private readonly sampleGridRows: number;
   private readonly sampleGridCells: Int32Array[];
 
-  constructor(sampleCount = 480, mapId: MapId = 'crater_circuit') {
+  constructor(sampleCount = DEFAULT_TRACK_SAMPLES, mapId: MapId = 'crater_circuit') {
     this.mapId = mapId;
-    this.config = getTrackMapConfig(mapId);
+    const baseCfg = getTrackMapConfig(mapId);
+    // Scale horizontal world 10x, vertical elevation 1.75x (epic drivable climbs), width 1.28x (clean 230 km/h lanes)
+    const scaledBoosts: Array<{ frac: number; laneFrac: number }> = [];
+    for (const bs of baseCfg.boostSpots) {
+      scaledBoosts.push({ frac: bs.frac, laneFrac: bs.laneFrac });
+      const midFrac = (bs.frac + 0.055) % 1;
+      if (!baseCfg.boostSpots.some((other) => Math.abs(other.frac - midFrac) < 0.025)) {
+        scaledBoosts.push({ frac: midFrac, laneFrac: -bs.laneFrac * 0.6 });
+      }
+    }
+    this.config = {
+      ...baseCfg,
+      controlPoints: baseCfg.controlPoints.map((cp) => ({
+        ...cp,
+        x: cp.x * TRACK_SCALE,
+        y: cp.y * TRACK_Y_SCALE,
+        z: cp.z * TRACK_SCALE,
+        halfWidth: Math.min(25, cp.halfWidth * TRACK_WIDTH_SCALE),
+      })),
+      craterCenter: {
+        x: baseCfg.craterCenter.x * TRACK_SCALE,
+        y: baseCfg.craterCenter.y * TRACK_Y_SCALE,
+        z: baseCfg.craterCenter.z * TRACK_SCALE,
+      },
+      craters: baseCfg.craters.map((c) => ({
+        ...c,
+        x: c.x * TRACK_SCALE,
+        z: c.z * TRACK_SCALE,
+        radius: c.radius * TRACK_SCALE,
+        depth: c.depth * TRACK_Y_SCALE,
+        rimHeight: c.rimHeight * TRACK_Y_SCALE,
+      })),
+      basaltPockets: baseCfg.basaltPockets.map(([bx, bz, br]) => [
+        bx * TRACK_SCALE,
+        bz * TRACK_SCALE,
+        br * TRACK_SCALE,
+      ]),
+      dustDevilSeeds: baseCfg.dustDevilSeeds.map(([x, z, r, h, vx, vz, op, ph]) => [
+        x * TRACK_SCALE,
+        z * TRACK_SCALE,
+        r * 2.2,
+        h * 2.2,
+        vx * 1.8,
+        vz * 1.8,
+        op,
+        ph,
+      ]),
+      boostSpots: scaledBoosts,
+      streamCrossing: baseCfg.streamCrossing
+        ? {
+            ...baseCfg.streamCrossing,
+            x: baseCfg.streamCrossing.x * TRACK_SCALE,
+            z: baseCfg.streamCrossing.z * TRACK_SCALE,
+            halfLength: baseCfg.streamCrossing.halfLength * 1.65,
+            halfWidth: baseCfg.streamCrossing.halfWidth * 1.65,
+            bedDepth: baseCfg.streamCrossing.bedDepth,
+          }
+        : undefined,
+      fogDensity: baseCfg.fogDensity !== undefined ? baseCfg.fogDensity * 0.16 : undefined,
+    };
     this.sectionLabels = this.config.sectionLabels;
     this.craterCenter = { ...this.config.craterCenter };
     this.craters = this.config.craters;
@@ -1155,10 +1219,36 @@ export class CraterCircuit {
 
       rawPoints.push({
         position: { x, y, z },
-        halfWidth: Math.max(9.5, Math.min(19.5, halfWidth)),
+        halfWidth: Math.max(12.5, Math.min(25.5, halfWidth)),
         bankAngle: Math.max(-0.38, Math.min(0.38, bankAngle)),
         section: lt < 0.5 ? p1.section : p2.section,
       });
+    }
+
+    // Keep stream crossings crisp & punchy on 10x-scaled maps (dry approach, submerged splash ford)
+    const cr = this.config.streamCrossing;
+    if (cr) {
+      const dipHalf = cr.halfLength * 0.85;
+      const dipOuter = cr.halfLength * 1.45;
+      for (const p of rawPoints) {
+        const dx = Math.abs(p.position.x - cr.x);
+        const dz = Math.abs(p.position.z - cr.z);
+        if (dx < cr.halfWidth * 1.6 && dz < 950) {
+          if (dz <= dipHalf) {
+            p.position.y = cr.waterY - cr.bedDepth - 0.18;
+          } else if (dz < dipOuter) {
+            const u = (dz - dipHalf) / Math.max(1, dipOuter - dipHalf);
+            const smooth = u * u * (3 - 2 * u);
+            const bed = cr.waterY - cr.bedDepth - 0.18;
+            const dry = Math.max(p.position.y, cr.waterY + 0.42);
+            p.position.y = bed + (dry - bed) * smooth;
+          } else {
+            const liftT = Math.min(1, (dz - dipOuter) / 360);
+            const smoothLift = liftT * liftT * (3 - 2 * liftT);
+            p.position.y = Math.max(p.position.y, cr.waterY + 0.42 + smoothLift * 0.45);
+          }
+        }
+      }
     }
 
     // Compute arc lengths
@@ -1195,7 +1285,7 @@ export class CraterCircuit {
       }
     }
     this.jumpLipIndex = lipIdx;
-    this.jumpLandIndex = wrapIndex(lipIdx + Math.round(sampleCount * 0.045), sampleCount);
+    this.jumpLandIndex = wrapIndex(lipIdx + Math.max(4, Math.round((68 / total) * sampleCount)), sampleCount);
     this.elevationStats = { minY, maxY, rangeY: Math.max(1, maxY - minY) };
 
     this.samples = rawPoints.map((p, i) => {
@@ -1229,13 +1319,16 @@ export class CraterCircuit {
       const segDist = Math.max(1, Math.hypot(next2.x - prev2.x, next2.z - prev2.z) * 0.5);
       const curvature = crossY / segDist;
 
-      // Determine jump ramp & recessed canyon gap cleanly
-      const distFromLip = wrapIndex(i - lipIdx + Math.floor(sampleCount / 2), sampleCount) - Math.floor(sampleCount / 2);
-      const isRamp = p.section === 'the_jump' && distFromLip >= -18 && distFromLip <= 0;
-      const isGap = distFromLip >= 1 && distFromLip <= 10;
+      // Determine jump ramp & recessed canyon gap cleanly in real METERS (clearable at racing speed even on 10x maps!)
+      const lipS = cumS[lipIdx];
+      let deltaS = cumS[i] - lipS;
+      if (deltaS > total * 0.5) deltaS -= total;
+      if (deltaS < -total * 0.5) deltaS += total;
+      const isRamp = p.section === 'the_jump' && deltaS >= -165 && deltaS <= 0;
+      const isGap = deltaS > 6 && deltaS <= 68;
       let gapDepth = 0;
       if (isGap) {
-        const g = (distFromLip - 1) / 9; // 0..1 across gap
+        const g = (deltaS - 6) / 62; // 0..1 across 62m trench
         gapDepth = Math.sin(g * Math.PI) * 9.5;
       }
 
@@ -1266,7 +1359,7 @@ export class CraterCircuit {
     this.terrainCenterX = (minX + maxX) * 0.5;
     this.terrainCenterZ = (minZ + maxZ) * 0.5;
     const mapSpan = Math.max(maxX - minX, maxZ - minZ);
-    this.worldPlayableRadius = Math.max(1520, mapSpan * 1.12);
+    this.worldPlayableRadius = Math.max(15200, mapSpan * 1.12);
 
     // Build exact 2D spatial grid over track samples so unhinted querySurface runs in O(1) amortized time
     const cs = this.sampleGridCellSize;
@@ -1311,14 +1404,17 @@ export class CraterCircuit {
   public getSampleAtS(s: number): TrackSample {
     const wrapped = ((s % this.totalLength) + this.totalLength) % this.totalLength;
     const n = this.samples.length;
-    let lo = 0;
-    let hi = n - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (this.samples[mid].s < wrapped) lo = mid + 1;
-      else hi = mid;
+    let i1 = 0;
+    if (wrapped <= this.samples[n - 1].s) {
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (this.samples[mid].s < wrapped) lo = mid + 1;
+        else hi = mid;
+      }
+      i1 = lo;
     }
-    const i1 = lo;
     const i0 = wrapIndex(i1 - 1, n);
     const s0 = this.samples[i0];
     const s1 = this.samples[i1];
@@ -1590,36 +1686,36 @@ export class CraterCircuit {
           return { height: cr.waterY - cr.bedDepth - 0.12, basalt: 0.18, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
         }
       }
-      const over = roadDist - (trackEdge + 15.5);
+      const over = roadDist - (trackEdge + 28.0);
       if (over <= 0) {
         return { height: frBedY, basalt: 0.18, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
       }
-      const strataN = fbm2(x * 0.0075 + 2.4, z * 0.0075 - 4.1);
-      const ridgeN = ridged2(x * 0.012 - 3.6, z * 0.012 + 5.1);
-      const fine = fbm2(x * 0.048, z * 0.048) * 1.1;
-      // Flat engineered yards for Burning Refinery, Helipad Depot, and Desert Radar Array
-      const distRef = Math.hypot(x - 420, z + 340);
-      const refFlat = Math.max(0, 1 - Math.max(0, (distRef - 85) / 115));
-      const distDepot = Math.hypot(x + 215, z + 295);
-      const depotFlat = Math.max(0, 1 - Math.max(0, (distDepot - 55) / 90));
-      const distRadar = Math.hypot(x + 240, z - 360);
-      const radarFlat = Math.max(0, 1 - Math.max(0, (distRadar - 50) / 80));
+      const strataN = fbm2(x * 0.00125 + 2.4, z * 0.00125 - 4.1);
+      const ridgeN = ridged2(x * 0.0020 - 3.6, z * 0.0020 + 5.1);
+      const fine = fbm2(x * 0.0095, z * 0.0095) * 2.2;
+      // Flat engineered yards for Burning Refinery, Helipad Depot, and Desert Radar Array (10x scaled)
+      const distRef = Math.hypot(x - 420 * TRACK_SCALE, z + 340 * TRACK_SCALE);
+      const refFlat = Math.max(0, 1 - Math.max(0, (distRef - 85 * TRACK_SCALE * 0.3) / 600));
+      const distDepot = Math.hypot(x + 215 * TRACK_SCALE, z + 295 * TRACK_SCALE);
+      const depotFlat = Math.max(0, 1 - Math.max(0, (distDepot - 180) / 480));
+      const distRadar = Math.hypot(x + 240 * TRACK_SCALE, z - 360 * TRACK_SCALE);
+      const radarFlat = Math.max(0, 1 - Math.max(0, (distRadar - 160) / 420));
       const flatMask = Math.max(refFlat, depotFlat, radarFlat);
       // Tall sandstone gorge walls framing Black Canyon & Bunker Tunnel approaches (SE sector)
-      const cxT = Math.max(0, Math.min(1, (x - 420) / 155));
-      const czT = Math.max(0, Math.min(1, (z - 80) / 160));
+      const cxT = Math.max(0, Math.min(1, (x - 420 * TRACK_SCALE) / (155 * TRACK_SCALE)));
+      const czT = Math.max(0, Math.min(1, (z - 80 * TRACK_SCALE) / (160 * TRACK_SCALE)));
       const inCanyon = cxT * czT;
 
-      const riseT = Math.min(1, over / 68);
-      const duneH = Math.pow(riseT, 1.12) * (12 + strataN * 8.5 + ridgeN * 7.5);
-      const canyonH = Math.pow(riseT, 0.82) * (46 + strataN * 16 + ridgeN * 15) + Math.sin(riseT * Math.PI * 3.0) * 2.4 * riseT * (1 - riseT * 0.35);
-      // Vast climbable interior desert floor (kept gentle so Explore mode feels epic & fast!)
+      const riseT = Math.min(1, over / 360);
+      const duneH = Math.pow(riseT, 1.12) * (24 + strataN * 18 + ridgeN * 16);
+      const canyonH = Math.pow(riseT, 0.82) * (88 + strataN * 32 + ridgeN * 28) + Math.sin(riseT * Math.PI * 3.0) * 4.5 * riseT * (1 - riseT * 0.35);
+      // Vast climbable interior desert floor spanning 15+ km!
       const loopD = Math.hypot(x - this.terrainCenterX, z - this.terrainCenterZ);
-      const farT = Math.max(0, Math.min(1, (loopD - 980) / 360));
-      const outerMountains = farT * (38 + ridgeN * 54 + strataN * 26);
+      const farT = Math.max(0, Math.min(1, (loopD - 9800) / 3600));
+      const outerMountains = farT * (78 + ridgeN * 115 + strataN * 54);
       const rawH = (duneH * (1 - inCanyon) + canyonH * inCanyon) * (1 - flatMask * 0.90) + outerMountains;
       return {
-        height: frBedY + rawH + fine * Math.min(1, over / 28) * (1 - flatMask * 0.7),
+        height: frBedY + rawH + fine * Math.min(1, over / 140) * (1 - flatMask * 0.7),
         basalt: Math.max(0, Math.min(1, 0.25 + strataN * 0.35 + flatMask * 0.45)),
         ejecta: Math.max(0, Math.min(1, riseT * 0.72 * (1 - flatMask * 0.6))),
         rimFactor: Math.max(0, Math.min(1, Math.pow(riseT, 0.6) * (0.4 + inCanyon * 0.6))),
@@ -1630,20 +1726,20 @@ export class CraterCircuit {
 
     // Dedicated deep carved sandstone canyon profile for MDX (steep layered valley walls flanking the dusty path!)
     if (this.config.environment === 'mdx') {
-      const over = roadDist - (trackEdge + 2.5);
+      const over = roadDist - (trackEdge + 26.0);
       if (over <= 0) {
         return { height: bedY, basalt: 0.22, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
       }
-      const strataNoise = fbm2(x * 0.009 + 3.7, z * 0.009 - 2.1);
-      const cragNoise = ridged2(x * 0.016 - 5.2, z * 0.016 + 4.3);
-      const fine = fbm2(x * 0.055, z * 0.055) * 1.4;
-      // Steep stepped cliff rise starting right outside road edge (tall 50-110m stratified walls!)
-      const riseT = Math.min(1, over / 36);
-      const cliffWall = Math.pow(riseT, 0.72) * (54 + strataNoise * 18 + cragNoise * 16);
-      const stepTerrace = Math.sin(riseT * Math.PI * 3.0) * 3.2 * riseT * (1 - riseT * 0.4);
-      const distantT = Math.max(0, Math.min(1, (over - 42) / 260));
-      const distantMesas = distantT * (28 + cragNoise * 42 + strataNoise * 22);
-      const canyonH = bedY + cliffWall + stepTerrace + distantMesas + fine * Math.min(1, over / 14);
+      const strataNoise = fbm2(x * 0.0016 + 3.7, z * 0.0016 - 2.1);
+      const cragNoise = ridged2(x * 0.0028 - 5.2, z * 0.0028 + 4.3);
+      const fine = fbm2(x * 0.011, z * 0.011) * 2.4;
+      // Steep stepped cliff rise starting cleanly outside road shoulder (zero encroachment on road!)
+      const riseT = Math.min(1, over / 180);
+      const cliffWall = Math.pow(riseT, 0.72) * (95 + strataNoise * 32 + cragNoise * 28);
+      const stepTerrace = Math.sin(riseT * Math.PI * 3.0) * 5.2 * riseT * (1 - riseT * 0.4);
+      const distantT = Math.max(0, Math.min(1, (over - 220) / 1400));
+      const distantMesas = distantT * (58 + cragNoise * 84 + strataNoise * 44);
+      const canyonH = bedY + cliffWall + stepTerrace + distantMesas + fine * Math.min(1, over / 70);
       return {
         height: canyonH,
         basalt: Math.max(0, Math.min(1, 0.35 + strataNoise * 0.45)),
@@ -1655,15 +1751,15 @@ export class CraterCircuit {
     }
 
     // Early-out flat roadbed when caller only needs height (exact same bedY result!)
-    if (heightOnly && roadDist <= trackEdge + 4) {
+    if (heightOnly && roadDist <= trackEdge + 26) {
       return { height: bedY, basalt: 0, ejecta: 0, rimFactor: 0, roadDist, trackEdge };
     }
 
-    // Multi-octave fBm heightmap displacement + ridged lunar ridges
-    const macroFbm = fbm2(x * 0.0042 + 11.3, z * 0.0042 - 7.1) * 16.5;
-    const midFbm = fbm2(x * 0.0155 - 3.2, z * 0.0155 + 5.7) * 5.6;
-    const microFbm = fbm2(x * 0.048 + 2.1, z * 0.048 - 4.4) * 1.45;
-    const ridgeUndulation = (ridged2(x * 0.0075 + 4.8, z * 0.0075 + 2.9) - 0.35) * 8.2;
+    // Multi-octave fBm heightmap displacement + ridged lunar ridges scaled cleanly to 10x macro landforms!
+    const macroFbm = fbm2(x * 0.00068 + 11.3, z * 0.00068 - 7.1) * 32.0;
+    const midFbm = fbm2(x * 0.0026 - 3.2, z * 0.0026 + 5.7) * 11.0;
+    const microFbm = fbm2(x * 0.0095 + 2.1, z * 0.0095 - 4.4) * 2.8;
+    const ridgeUndulation = (ridged2(x * 0.00125 + 4.8, z * 0.00125 + 2.9) - 0.35) * 16.0;
 
     // Eroded impact crater field (flat/terraced floor, gullied inner walls, raised asymmetric rim, ejecta)
     let craterDelta = 0;
@@ -1710,16 +1806,16 @@ export class CraterCircuit {
       }
     }
 
-    // Dark basaltic mare lava flow patches (large low-albedo basins + sinuous pockets)
-    const mareWarp = fbm2(x * 0.0052 + 7.4, z * 0.0052 + 1.9) * 0.48;
+    // Dark basaltic mare lava flow patches (scaled to 10x basins!)
+    const mareWarp = fbm2(x * 0.00086 + 7.4, z * 0.00086 + 1.9) * 0.48;
     const mareField =
-      noise2(x * 0.0034 + mareWarp, z * 0.0034 - mareWarp) * 0.58 +
-      noise2(x * 0.0115 - 5.1, z * 0.0115 + 3.4) * 0.42;
+      noise2(x * 0.00056 + mareWarp, z * 0.00056 - mareWarp) * 0.58 +
+      noise2(x * 0.0019 - 5.1, z * 0.0019 + 3.4) * 0.42;
     let basalt = Math.max(0, Math.min(1, (mareField - 0.47) * 4.2));
     // Deepen basalt inside giant Crater Bowl floor for striking lunar mare contrast
     const bowlDist = Math.hypot(x - this.craterCenter.x, z - this.craterCenter.z);
-    if (bowlDist < 205) {
-      basalt = Math.max(basalt, Math.pow(1 - bowlDist / 205, 0.85) * 0.94);
+    if (bowlDist < 2050) {
+      basalt = Math.max(basalt, Math.pow(1 - bowlDist / 2050, 0.85) * 0.94);
     }
     // Crisp dark basalt lava pockets flanking start/finish avenues
     const basaltPockets = this.basaltPockets;
@@ -1727,7 +1823,7 @@ export class CraterCircuit {
       const [bx, bz, br] = basaltPockets[i];
       const bd = Math.hypot(x - bx, z - bz);
       if (bd < br) {
-        const edgeNoise = 0.72 + 0.35 * noise2(x * 0.045, z * 0.045);
+        const edgeNoise = 0.72 + 0.35 * noise2(x * 0.0075, z * 0.0075);
         basalt = Math.max(basalt, Math.pow(1 - bd / br, 0.75) * 0.92 * edgeNoise);
       }
     }
@@ -1737,43 +1833,43 @@ export class CraterCircuit {
     // Subtle outer foothills transitioning smoothly into colossal climbable alpine ridges & natural amphitheater walls!
     const loopDist = Math.hypot(x - this.terrainCenterX, z - this.terrainCenterZ);
     let outerLift = 0;
-    if (loopDist > 640) {
-      const u = (loopDist - 640) / 960; // 0..1 across vast climbable mountain foothills!
+    if (loopDist > 6400) {
+      const u = (loopDist - 6400) / 9600; // 0..1 across vast climbable mountain foothills!
       const uClamped = Math.min(1.65, u);
       const ang = Math.atan2(z - this.terrainCenterZ, x - this.terrainCenterX);
       const ridgeSculpt =
         0.55 +
-        0.45 * ridged2(x * 0.0028 + 3.1, z * 0.0028 - 5.4) +
+        0.45 * ridged2(x * 0.00046 + 3.1, z * 0.00046 - 5.4) +
         0.22 * Math.sin(ang * 7.0 + 0.8) +
         0.14 * Math.cos(ang * 13.0 - 1.4);
-      // Climbable rolling foothills (640m..1250m) ramping dramatically into towering alpine massif wall (>1250m)
-      outerLift = Math.pow(uClamped, 1.48) * 112 * ridgeSculpt;
-      if (loopDist > 1280) {
-        const wallU = Math.min(1.2, (loopDist - 1280) / 480);
-        outerLift += wallU * wallU * 145 * (0.7 + 0.5 * ridged2(x * 0.0052, z * 0.0052));
+      // Climbable rolling foothills ramping dramatically into towering alpine massif wall!
+      outerLift = Math.pow(uClamped, 1.48) * 185 * ridgeSculpt;
+      if (loopDist > 12800) {
+        const wallU = Math.min(1.2, (loopDist - 12800) / 4800);
+        outerLift += wallU * wallU * 260 * (0.7 + 0.5 * ridged2(x * 0.00086, z * 0.00086));
       }
       // Dramatic mountain massif relief in the outer off-road basin (still climbable!)
-      outerLift += Math.max(0, ridged2(x * 0.0038 - 6.2, z * 0.0038 + 4.3) - 0.32) * Math.min(1, u) * 58;
+      outerLift += Math.max(0, ridged2(x * 0.00062 - 6.2, z * 0.00062 + 4.3) - 0.32) * Math.min(1, u) * 95;
     }
 
     // Mid-basin rolling off-road hills & crater dunes (outside road blend corridor)
     const midRidgeBoost =
-      loopDist > 340 && loopDist <= 1280
-        ? Math.max(0, ridged2(x * 0.0062 + 1.9, z * 0.0062 - 2.3) - 0.42) * 26
+      loopDist > 3400 && loopDist <= 12800
+        ? Math.max(0, ridged2(x * 0.00105 + 1.9, z * 0.00105 - 2.3) - 0.42) * 44
         : 0;
 
-    if (roadDist <= trackEdge + 4) {
+    if (roadDist <= trackEdge + 26) {
       return { height: bedY, basalt: basalt * 0.35, ejecta: ejecta * 0.35, rimFactor: 0, roadDist, trackEdge };
     }
 
-    const blendDist = q.section === 'bone_pass' ? 24 : 52;
-    const blend = Math.max(0, Math.min(1, (roadDist - (trackEdge + 4)) / blendDist));
+    const blendDist = q.section === 'bone_pass' ? 140 : 280;
+    const blend = Math.max(0, Math.min(1, (roadDist - (trackEdge + 26)) / blendDist));
     const smooth = blend * blend * (3 - 2 * blend);
 
-    // Tall jagged canyon shoulders framing Bone Pass
+    // Tall jagged canyon shoulders framing Bone Pass (pushed cleanly outside road shoulder!)
     const wallBoost =
-      q.section === 'bone_pass' && roadDist < trackEdge + 46
-        ? Math.sin(((roadDist - trackEdge) / 46) * Math.PI) * (20 + ridged2(x * 0.032, z * 0.032) * 14)
+      q.section === 'bone_pass' && roadDist < trackEdge + 240
+        ? Math.sin(((roadDist - (trackEdge + 26)) / 214) * Math.PI) * (34 + ridged2(x * 0.006, z * 0.006) * 24)
         : 0;
 
     const ambientY =

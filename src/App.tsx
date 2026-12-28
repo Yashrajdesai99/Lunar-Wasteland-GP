@@ -630,6 +630,9 @@ export default function App() {
           onStartExplore={() => engineRef.current?.startExplore()}
           onStartRaceMode={() => engineRef.current?.startRace(false)}
           onTeleport={(x, z, yaw) => engineRef.current?.teleportTo(x, z, yaw)}
+          onShiftUp={() => engineRef.current?.shiftUp()}
+          onShiftDown={() => engineRef.current?.shiftDown()}
+          onToggleAutoGear={() => engineRef.current?.toggleAutoGear()}
           onTouchControl={handleTouch}
         />
       )}

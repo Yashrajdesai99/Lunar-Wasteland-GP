@@ -33,6 +33,9 @@ interface RacingHudProps {
   onStartExplore?: () => void;
   onStartRaceMode?: () => void;
   onTeleport?: (x: number, z: number, yaw?: number) => void;
+  onShiftUp?: () => void;
+  onShiftDown?: () => void;
+  onToggleAutoGear?: () => void;
   onTouchControl: (key: keyof InputState, value: number | boolean) => void;
 }
 
@@ -162,49 +165,84 @@ const TachStaticFace = memo(function TachStaticFace() {
   );
 });
 
+const SHIFT_LEDS = Array.from({ length: 9 }).map((_, idx) => {
+  const frac = idx / 8;
+  const deg = 236 + frac * 68;
+  const p = polar(DIAL_CX, DIAL_CY, DIAL_R + 7.5, deg);
+  const threshold = 0.42 + frac * 0.54;
+  const baseColor = idx < 3 ? '#48E596' : idx < 6 ? '#F2C200' : idx < 8 ? '#38BDF8' : '#FF4B3D';
+  return { idx, x: p.x, y: p.y, threshold, baseColor };
+});
+
 const StreetTachometer = memo(function StreetTachometer({
   speedKmh,
   gear,
+  engineRpm,
   boosting,
   drifting,
+  supersonic = false,
+  machLevel = 0,
+  shiftLight = 'off',
+  gearShiftPulse = 0,
+  perfectShiftFlash = false,
+  autoGear = true,
   boostPct,
   odoNum,
   launchRpm,
+  onToggleAutoGear,
+  onShiftUp,
+  onShiftDown,
   compact = false,
 }: {
   speedKmh: number;
   gear: string;
+  engineRpm?: number;
   boosting: boolean;
   drifting: boolean;
+  supersonic?: boolean;
+  machLevel?: number;
+  shiftLight?: 'off' | 'amber' | 'optimal' | 'redline';
+  gearShiftPulse?: number;
+  perfectShiftFlash?: boolean;
+  autoGear?: boolean;
   boostPct: number;
   odoNum: number;
   launchRpm?: number;
+  onToggleAutoGear?: () => void;
+  onShiftUp?: () => void;
+  onShiftDown?: () => void;
   compact?: boolean;
 }) {
   const isLaunchMode = launchRpm !== undefined;
   const rpmNorm = useMemo(() => {
     if (launchRpm !== undefined) return Math.max(0.06, Math.min(0.99, launchRpm));
-    if (gear === 'R') return Math.min(1, speedKmh / 54);
+    if (typeof engineRpm === 'number' && Number.isFinite(engineRpm)) {
+      return Math.max(0.06, Math.min(0.99, speedKmh < 2 ? 0.08 : engineRpm));
+    }
+    if (gear === 'R') return Math.min(1, speedKmh / 78);
     const g = Number(gear) || 1;
-    const blend = ((speedKmh % 44) / 44) * 0.56 + (g / 6) * 0.36 + (boosting ? 0.22 : 0);
+    const blend = ((speedKmh % 68) / 68) * 0.56 + (g / 7) * 0.36 + (boosting ? 0.18 : 0);
     return Math.max(0.05, Math.min(0.99, speedKmh < 2 ? 0.08 : blend));
-  }, [speedKmh, gear, boosting, launchRpm]);
+  }, [speedKmh, gear, engineRpm, boosting, launchRpm]);
   const inSweetSpot = isLaunchMode && rpmNorm >= 0.5 && rpmNorm <= 0.82;
 
-  const isRedline = rpmNorm >= 0.86;
+  const isRedline = rpmNorm >= 0.88 || shiftLight === 'redline';
+  const isOptimal = shiftLight === 'optimal';
   const needleRotDeg = DIAL_START_DEG + rpmNorm * DIAL_SPAN_DEG - 270; // needle drawn pointing straight UP (270°)
-  const needleCol = isRedline ? '#FF4B3D' : boosting ? '#62D2D0' : '#E3392B';
+  const needleCol = isRedline ? '#FF4B3D' : supersonic || boosting || isOptimal ? '#62D2D0' : '#E3392B';
   const rpmOffset = DIAL_FULL_LEN * (1 - rpmNorm);
 
   const nitroFrac = Math.max(0, Math.min(1, boostPct / 100));
   const nitroOffset = NITRO_ARC_LEN * (1 - nitroFrac);
 
-  const dialPx = compact ? 116 : 152;
+  const dialPx = compact ? 116 : 154;
   const speedText = String(Math.max(0, Math.min(999, Math.round(speedKmh))));
   const odoText = String(Math.max(0, Math.min(999999, odoNum))).padStart(6, '0');
+  const gearScale = 1 + Math.min(1, Math.max(0, gearShiftPulse)) * 0.32;
 
   return (
-    <div className="relative flex items-start select-none" style={{ width: dialPx + 22, height: dialPx + 6 }}>
+    <div className="flex flex-col items-end gap-1 select-none">
+      <div className="relative flex items-start" style={{ width: dialPx + 22, height: dialPx + 6 }}>
       {/* Integrated curved left-rim NO2 arc (smooth stroke-dashoffset GPU transition) */}
       <svg
         viewBox="0 0 184 184"
@@ -212,6 +250,22 @@ const StreetTachometer = memo(function StreetTachometer({
         style={{ width: dialPx, height: dialPx }}
         aria-hidden="true"
       >
+        {/* F1-style 9-LED Sequential Shift Light Arc */}
+        {!isLaunchMode &&
+          SHIFT_LEDS.map((led) => {
+            const lit = rpmNorm >= led.threshold;
+            const pulseHot = isRedline || (isOptimal && led.idx >= 6);
+            return (
+              <circle
+                key={led.idx}
+                cx={led.x.toFixed(1)}
+                cy={led.y.toFixed(1)}
+                r={lit ? 3.2 : 2.2}
+                fill={lit ? (isRedline ? '#FF4B3D' : isOptimal ? '#7EF9FF' : led.baseColor) : 'rgba(255,255,255,0.16)'}
+                fillOpacity={lit ? (pulseHot ? 1 : 0.92) : 0.55}
+              />
+            );
+          })}
         <path
           d={NITRO_ARC_BG}
           fill="none"
@@ -229,7 +283,7 @@ const StreetTachometer = memo(function StreetTachometer({
         <path
           d={NITRO_ARC_BG}
           fill="none"
-          stroke={boosting ? '#FFFFFF' : boostPct >= 20 ? '#62D2D0' : '#D96B27'}
+          stroke={boosting || supersonic ? '#FFFFFF' : boostPct >= 20 ? '#62D2D0' : '#D96B27'}
           strokeWidth="4.4"
           strokeLinecap="round"
           strokeDasharray={NITRO_ARC_LEN.toFixed(1)}
@@ -241,7 +295,7 @@ const StreetTachometer = memo(function StreetTachometer({
           <circle cx="5" cy="5" r="6" fill="rgba(10,14,18,0.74)" stroke="rgba(98,210,208,0.55)" strokeWidth="0.8" />
           <polygon
             points="5.8,1 2.2,5.6 5,5.6 4.4,9 8,4.4 5.2,4.4"
-            fill={boosting ? '#FFFFFF' : boostPct >= 20 ? '#62D2D0' : '#D96B27'}
+            fill={boosting || supersonic ? '#FFFFFF' : boostPct >= 20 ? '#62D2D0' : '#D96B27'}
           />
         </g>
       </svg>
@@ -249,7 +303,7 @@ const StreetTachometer = memo(function StreetTachometer({
       {/* Main Illuminated Analog Sport Dial */}
       <div
         className={`cx-tach-shell relative rounded-full flex items-center justify-center shrink-0 ${
-          isRedline ? 'cx-tach-redline' : ''
+          supersonic ? 'cx-tach-sonic' : isRedline ? 'cx-tach-redline' : ''
         }`}
         style={{ width: dialPx, height: dialPx }}
       >
@@ -280,10 +334,10 @@ const StreetTachometer = memo(function StreetTachometer({
           <path
             d={DIAL_FULL_ARC}
             fill="none"
-            stroke={isRedline ? '#FF3B30' : boosting ? '#62D2D0' : 'url(#cxRpmGrad)'}
+            stroke={isRedline ? '#FF3B30' : supersonic || boosting ? '#62D2D0' : 'url(#cxRpmGrad)'}
             strokeWidth="4.6"
             strokeLinecap="butt"
-            strokeOpacity="0.82"
+            strokeOpacity="0.88"
             strokeDasharray={DIAL_FULL_LEN.toFixed(1)}
             strokeDashoffset={rpmOffset.toFixed(1)}
             className="cx-arc-smooth"
@@ -294,26 +348,20 @@ const StreetTachometer = memo(function StreetTachometer({
             x={DIAL_CX}
             y="78"
             textAnchor="middle"
-            fill={boosting ? '#62D2D0' : isRedline ? '#FF5A4E' : '#E8ECF0'}
+            fill={supersonic ? '#8EF2FF' : boosting ? '#62D2D0' : isRedline ? '#FF5A4E' : '#E8ECF0'}
             fontFamily="'Big Shoulders Display', sans-serif"
             fontSize="14.5"
             fontWeight="900"
             fontStyle="italic"
             letterSpacing="1.8"
           >
-            APEX
+            {supersonic ? 'MACH' : 'APEX'}
           </text>
 
           {/* GPU-rotated tapered sport needle (butter-smooth 60-120 Hz interpolation!) */}
           <g className="cx-needle-gpu" style={{ transform: `rotate(${needleRotDeg.toFixed(1)}deg)` }}>
-            <polygon
-              points="92,18 94.4,96 89.6,96"
-              fill={needleCol}
-            />
-            <polygon
-              points="92,20 92.9,92 91.1,92"
-              fill="rgba(255,255,255,0.65)"
-            />
+            <polygon points="92,18 94.4,96 89.6,96" fill={needleCol} />
+            <polygon points="92,20 92.9,92 91.1,92" fill="rgba(255,255,255,0.65)" />
           </g>
 
           {/* Machined gunmetal center cap */}
@@ -321,23 +369,28 @@ const StreetTachometer = memo(function StreetTachometer({
           <circle cx={DIAL_CX} cy={DIAL_CY} r="2.2" fill={needleCol} />
         </svg>
 
-        {/* Classic mint-tinted digital LCD box: [ Gear | Speed ] + km/h + odometer */}
+        {/* Classic mint-tinted digital LCD box: [ Gear | Speed ] + km/h + Mach / odometer */}
         <div
           className="pointer-events-none absolute left-1/2 -translate-x-1/2 flex flex-col items-center"
           style={{ bottom: compact ? '15.5%' : '16.5%' }}
         >
           <div
-            className="cx-lcd rounded-[2px] flex items-baseline font-mono-hud font-bold leading-none"
+            className={`cx-lcd rounded-[2px] flex items-baseline font-mono-hud font-bold leading-none ${
+              perfectShiftFlash ? 'ring-2 ring-[#7EF9FF]' : ''
+            }`}
             style={{
               padding: compact ? '1.5px 4px' : '1.5px 6px',
               gap: compact ? '3px' : '5px',
             }}
           >
             <span
-              className="border-r border-[#10201a]/30"
+              className={`border-r border-[#10201a]/30 inline-block origin-center transition-transform duration-100 ${
+                perfectShiftFlash ? 'text-[#0b5c7a]' : isRedline ? 'text-[#B41E14]' : ''
+              }`}
               style={{
-                fontSize: compact ? '10px' : '14px',
+                fontSize: compact ? '10px' : '14.5px',
                 paddingRight: compact ? '3px' : '4px',
+                transform: `scale(${gearScale.toFixed(2)})`,
               }}
             >
               {gear}
@@ -345,8 +398,8 @@ const StreetTachometer = memo(function StreetTachometer({
             <span
               className="tabular-nums tracking-tight text-right"
               style={{
-                fontSize: compact ? '10.5px' : '15px',
-                minWidth: compact ? '2ch' : '2.2ch',
+                fontSize: compact ? '10.5px' : '15.5px',
+                minWidth: compact ? '2.4ch' : '2.6ch',
               }}
             >
               {speedText}
@@ -361,10 +414,16 @@ const StreetTachometer = memo(function StreetTachometer({
             )}
           </div>
           <span
-            className="font-mono-hud text-white/86 tracking-[0.11em] tabular-nums mt-[2px]"
+            className={`font-mono-hud tracking-[0.11em] tabular-nums mt-[2px] font-bold ${
+              supersonic ? 'text-[#8EF2FF]' : 'text-white/86'
+            }`}
             style={{ fontSize: compact ? '5.8px' : '7px' }}
           >
-            {compact ? `${odoText} km/h` : odoText}
+            {supersonic
+              ? `MACH ${machLevel.toFixed(2)}`
+              : compact
+                ? `${odoText} km/h`
+                : odoText}
           </span>
         </div>
       </div>
@@ -373,16 +432,18 @@ const StreetTachometer = memo(function StreetTachometer({
       <div className="flex flex-col items-center gap-1.5 -ml-2 mt-auto mb-1">
         <div
           className={`px-1 py-[1.5px] rounded-[3px] border font-mono-hud text-[7px] font-bold leading-none tracking-[0.06em] ${
-            drifting
-              ? 'border-[#F2C200] text-[#F2C200] bg-[#08090C]/62'
-              : 'border-white/38 text-white/80 bg-[#08090C]/32'
+            supersonic
+              ? 'border-[#8EF2FF] text-[#8EF2FF] bg-[#08090C]/70'
+              : drifting
+                ? 'border-[#F2C200] text-[#F2C200] bg-[#08090C]/62'
+                : 'border-white/38 text-white/80 bg-[#08090C]/32'
           }`}
         >
-          {drifting ? 'DRF' : 'TC'}
+          {supersonic ? 'M1+' : drifting ? 'DRF' : 'TC'}
         </div>
         <svg
           viewBox="0 0 24 24"
-          className={`w-4 h-4 ${boosting ? 'text-[#62D2D0]' : 'text-white/80'}`}
+          className={`w-4 h-4 ${supersonic || boosting ? 'text-[#62D2D0]' : 'text-white/80'}`}
           fill="none"
           stroke="currentColor"
           strokeWidth="2"
@@ -393,6 +454,62 @@ const StreetTachometer = memo(function StreetTachometer({
           <path d="M14 9l5-1M14 12l5 0M14 15l5 1" />
         </svg>
       </div>
+      </div>
+
+      {/* Compact Gearbox Controls: AUTO/MAN toggle [G] + manual paddle buttons when in MAN */}
+      {!isLaunchMode && (onToggleAutoGear || onShiftUp || onShiftDown) && (
+        <div className="pointer-events-auto flex items-center gap-1 pr-4">
+          {!autoGear && onShiftDown && (
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onShiftDown();
+              }}
+              aria-label="Shift down"
+              className="cx-micro-icon h-5 px-2 rounded-full font-mono-hud text-[9px] font-bold leading-none"
+            >
+              −
+            </button>
+          )}
+          {onToggleAutoGear && (
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleAutoGear();
+              }}
+              aria-label={`Toggle transmission mode, currently ${autoGear ? 'automatic' : 'manual'}`}
+              title="Toggle Gearbox [G] · Shift [Q/E]"
+              className={`h-5 px-2 rounded-full border font-mono-hud text-[7.5px] font-bold tracking-[0.09em] transition-colors ${
+                autoGear
+                  ? 'cx-chip-subtle'
+                  : 'bg-[#62D2D0]/26 border-[#8EF2FF]/90 text-[#8EF2FF]'
+              }`}
+            >
+              {autoGear ? 'AUTO · G' : 'MAN · Q/E'}
+            </button>
+          )}
+          {!autoGear && onShiftUp && (
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onShiftUp();
+              }}
+              aria-label="Shift up"
+              className={`cx-micro-icon h-5 px-2 rounded-full font-mono-hud text-[9px] font-bold leading-none ${
+                isOptimal ? 'border-[#7EF9FF] text-[#7EF9FF]' : ''
+              }`}
+            >
+              +
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 });
@@ -410,6 +527,9 @@ export function RacingHud({
   onStartExplore,
   onStartRaceMode,
   onTeleport,
+  onShiftUp,
+  onShiftDown,
+  onToggleAutoGear,
   onTouchControl,
 }: RacingHudProps) {
   const isTouch = useIsTouchDevice();
@@ -537,24 +657,37 @@ export function RacingHud({
         />
       )}
 
-      {/* Subtle overdrive edge lines */}
-      {hud.boosting && hud.speedLinesEnabled && (
+      {/* Supersonic & overdrive edge lines */}
+      {(hud.boosting || hud.supersonic) && hud.speedLinesEnabled && (
         <div
           className="nitro-speed-lines pointer-events-none fixed inset-0 -z-10"
           style={{
-            background:
-              'repeating-conic-gradient(from 0deg at 50% 50%, rgba(237,232,223,0.28) 0deg 0.6deg, transparent 0.6deg 11deg, rgba(98,210,208,0.22) 11deg 11.5deg, transparent 11.5deg 22deg)',
-            WebkitMaskImage: 'radial-gradient(ellipse at center, transparent 60%, black 98%)',
-            maskImage: 'radial-gradient(ellipse at center, transparent 60%, black 98%)',
+            background: hud.supersonic
+              ? 'repeating-conic-gradient(from 0deg at 50% 50%, rgba(255,255,255,0.34) 0deg 0.5deg, transparent 0.5deg 8deg, rgba(126,249,255,0.30) 8deg 8.5deg, transparent 8.5deg 16deg)'
+              : 'repeating-conic-gradient(from 0deg at 50% 50%, rgba(237,232,223,0.28) 0deg 0.6deg, transparent 0.6deg 11deg, rgba(98,210,208,0.22) 11deg 11.5deg, transparent 11.5deg 22deg)',
+            WebkitMaskImage: 'radial-gradient(ellipse at center, transparent 54%, black 98%)',
+            maskImage: 'radial-gradient(ellipse at center, transparent 54%, black 98%)',
           }}
         />
       )}
 
-      {/* Minimal translucent rival markers (NO dark pills — fades & shrinks cleanly beyond 40m!) */}
+      {/* Minimal translucent rival markers (NO dark pills — shows ACE / tactical AI intent!) */}
       <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
         {hud.rivalMarkers.map((m) => {
-          const distFade = m.dist <= 40 ? 1 : Math.max(0.18, 1 - (m.dist - 40) / 55);
-          const distScale = m.dist <= 40 ? 1 : Math.max(0.72, 1 - (m.dist - 40) / 140);
+          const distFade = m.dist <= 48 ? 1 : Math.max(0.2, 1 - (m.dist - 48) / 92);
+          const distScale = m.dist <= 48 ? 1 : Math.max(0.7, 1 - (m.dist - 48) / 180);
+          const intentTag =
+            m.revenge
+              ? 'REVENGE'
+              : m.intent === 'ram'
+                ? 'RAMMING'
+                : m.intent === 'block'
+                  ? 'BLOCKING'
+                  : m.intent === 'overdrive'
+                    ? 'OVERDRIVE'
+                    : m.intent === 'draft'
+                      ? 'DRAFT'
+                      : '';
           return (
             <div
               key={m.id}
@@ -566,9 +699,24 @@ export function RacingHud({
                 transform: `translate(-50%, -100%) scale(${distScale.toFixed(2)})`,
               }}
             >
+              {(m.isAce || intentTag) && (
+                <span
+                  className={`font-mono-hud text-[7.5px] font-extrabold tracking-[0.14em] uppercase leading-none mb-[1px] ${
+                    m.revenge || m.intent === 'ram'
+                      ? 'text-[#FF5A4E] revenge-pulse'
+                      : m.isAce
+                        ? 'text-[#F2C200]'
+                        : m.intent === 'block'
+                          ? 'text-[#FFAE42]'
+                          : 'text-[#8EF2FF]'
+                  }`}
+                >
+                  {intentTag || '★ ACE'}
+                </span>
+              )}
               <span
                 className={`font-mono-hud text-[9.5px] font-extrabold tracking-[0.12em] uppercase whitespace-nowrap ${
-                  m.revenge ? 'text-[#FF5A4E] revenge-pulse' : 'text-white/92'
+                  m.revenge ? 'text-[#FF5A4E] revenge-pulse' : m.isAce ? 'text-[#F2C200]' : 'text-white/92'
                 }`}
               >
                 {m.label}
@@ -576,8 +724,8 @@ export function RacingHud({
               <svg viewBox="0 0 12 7" className="w-2.5 h-1.5 mt-[1px]" aria-hidden="true">
                 <polygon
                   points="6,7 0.5,0.5 11.5,0.5"
-                  fill={m.revenge ? '#FF4B3D' : m.color || '#FFFFFF'}
-                  fillOpacity="0.92"
+                  fill={m.revenge || m.intent === 'ram' ? '#FF4B3D' : m.isAce ? '#F2C200' : m.color || '#FFFFFF'}
+                  fillOpacity="0.95"
                 />
               </svg>
             </div>
@@ -776,11 +924,21 @@ export function RacingHud({
           <StreetTachometer
             speedKmh={hud.speedKmh}
             gear={hud.gear}
+            engineRpm={hud.engineRpm}
             boosting={hud.boosting}
             drifting={hud.drifting}
+            supersonic={hud.supersonic}
+            machLevel={hud.machLevel}
+            shiftLight={hud.shiftLight}
+            gearShiftPulse={hud.gearShiftPulse}
+            perfectShiftFlash={hud.perfectShiftFlash}
+            autoGear={hud.autoGear}
             boostPct={boostPct}
             odoNum={odoNum}
             launchRpm={hud.phase === 'countdown' ? hud.launchRpm : undefined}
+            onToggleAutoGear={onToggleAutoGear}
+            onShiftUp={onShiftUp}
+            onShiftDown={onShiftDown}
             compact={isTouch}
           />
         </div>
@@ -867,6 +1025,36 @@ export function RacingHud({
             {sectorPill}
           </div>
         )}
+
+        {!hud.wrongWay && hud.supersonic && !hud.toastText && (
+          <div className="font-mono-hud text-[10px] font-extrabold tracking-[0.24em] text-[#8EF2FF] cx-text-shadow">
+            SUPERSONIC · MACH {(hud.machLevel ?? 1).toFixed(2)}
+          </div>
+        )}
+
+        {!hud.wrongWay &&
+          hud.phase === 'playing' &&
+          !isExplore &&
+          typeof hud.closestRivalGapM === 'number' &&
+          hud.closestRivalLabel && (
+            <div className="font-mono-hud text-[9.5px] font-bold tracking-[0.16em] cx-text-shadow tabular-nums flex items-center gap-1.5">
+              <span
+                className={
+                  hud.closestRivalThreat === 'REVENGE' || hud.closestRivalThreat === 'RAMMING'
+                    ? 'text-[#FF5A4E] revenge-pulse'
+                    : hud.closestRivalThreat === 'ACE'
+                      ? 'text-[#F2C200]'
+                      : 'text-white/82'
+                }
+              >
+                {hud.closestRivalThreat ? `${hud.closestRivalThreat} · ` : ''}
+                {hud.closestRivalLabel}
+              </span>
+              <span className={hud.closestRivalGapM < 0 ? 'text-[#FFAE42]' : 'text-[#8EF2FF]'}>
+                {hud.closestRivalGapM >= 0 ? `+${hud.closestRivalGapM}M AHEAD` : `${Math.abs(hud.closestRivalGapM)}M BEHIND`}
+              </span>
+            </div>
+          )}
       </div>
 
       {/* Tiny subtle desktop bottom hint bar (leaves entire lower road wide open!) */}
@@ -876,7 +1064,7 @@ export function RacingHud({
             {hud.damageStage > 0 ? `ARMOR ${Math.max(0, 3 - hud.damageStage)}/3` : activeMapMeta.shortName}
           </span>
           <span className="hidden md:inline px-2.5 py-0.5 bg-black/28 border border-white/10 rounded-[2px]">
-            WASD DRIVE · SHIFT DRIFT · SPACE NITRO · TAB MAP · R RESET · C CAM · P PAUSE
+            WASD DRIVE · Q/E SHIFT · G AUTO/MAN · SHIFT DRIFT · SPACE NITRO · TAB MAP · R RESET · C CAM
           </span>
           <span className="px-2 py-0.5 bg-black/32 border border-[#62D2D0]/30 rounded-[2px] tabular-nums text-[#7BEAE8] font-bold">
             NO2 {Math.round(boostPct)}%

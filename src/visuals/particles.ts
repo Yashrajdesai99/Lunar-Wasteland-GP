@@ -1772,29 +1772,39 @@ export class WastelandParticlePool {
     enabled: boolean,
     speedLinesEnabled: boolean
   ): void {
-    // 1. 3D velocity-aligned wind & plasma warp streaks
-    const spdNorm = Math.max(0, Math.min(1, (speedMs - 30) / 28));
-    const streakInt = speedLinesEnabled && enabled ? Math.max(spdNorm * 0.36, boosting ? 0.56 : 0) : 0;
+    // 1. 3D velocity-aligned wind & supersonic plasma warp streaks
+    const isSupersonic = speedMs >= 105.5;
+    const spdNorm = Math.max(0, Math.min(1, (speedMs - 40) / 88));
+    const streakInt =
+      speedLinesEnabled && enabled
+        ? Math.max(spdNorm * 0.58, isSupersonic ? 0.78 : 0, boosting ? 0.85 : 0)
+        : 0;
     this.streakMesh.visible = streakInt > 0.02;
     if (this.streakMesh.visible) {
       this.streakMat.uniforms.uTime.value = this.elapsed;
       this.streakMat.uniforms.uIntensity.value = streakInt;
-      this.streakMat.uniforms.uBoost.value = boosting ? 1.0 : Math.min(0.6, driftCharge * 0.5);
+      this.streakMat.uniforms.uBoost.value = boosting
+        ? 1.0
+        : isSupersonic
+          ? 0.92
+          : Math.min(0.6, driftCharge * 0.5 + spdNorm * 0.25);
       (this.streakMat.uniforms.uCamPos.value as THREE.Vector3).copy(camera.position);
       camera.getWorldDirection(this.streakFwdTmp);
       (this.streakMat.uniforms.uCamFwd.value as THREE.Vector3).copy(this.streakFwdTmp);
     }
 
-    // 2. Twin tapered world-space plasma / drift / slipstream ribbon trails
+    // 2. Twin tapered world-space plasma / drift / supersonic Mach vapor condensation ribbons
     const emitLevel = !enabled
       ? 0
       : boosting
         ? 1.0
-        : drifting && driftCharge > 0.15
-          ? 0.42 + driftCharge * 0.52
-          : speedMs > 30
-            ? Math.min(0.32, (speedMs - 30) / 35 * 0.32)
-            : 0;
+        : isSupersonic
+          ? 0.92
+          : drifting && driftCharge > 0.15
+            ? 0.42 + driftCharge * 0.52
+            : speedMs > 46
+              ? Math.min(0.45, ((speedMs - 46) / 60) * 0.45)
+              : 0;
 
     // Fade existing samples smoothly
     const fadeMul = Math.exp(-3.4 * dt);
@@ -1830,9 +1840,11 @@ export class WastelandParticlePool {
       return;
     }
 
-    // Color switches crisply: electric cyan plasma (boost), amber->gold/cyan (drift), silver slipstream
+    // Color switches crisply: electric cyan plasma (boost), incandescent silver-cyan Mach contrail (supersonic), amber->gold (drift)
     if (boosting) {
-      this.ribbonTmpColor.setRGB(0.28, 1.48, 2.55);
+      this.ribbonTmpColor.setRGB(0.28, 1.56, 2.75);
+    } else if (isSupersonic) {
+      this.ribbonTmpColor.setRGB(1.18, 1.72, 2.35);
     } else if (drifting && driftCharge > 0.15) {
       if (driftCharge >= 0.72) {
         this.ribbonTmpColor.setRGB(1.85, 1.45, 0.25);
@@ -1849,7 +1861,7 @@ export class WastelandParticlePool {
     const segs = this.ribbonSegs;
     let outIdx = 0;
     let anyVis = false;
-    const maxW = boosting ? 0.052 : drifting ? 0.042 : 0.028;
+    const maxW = boosting ? 0.068 : isSupersonic ? 0.058 : drifting ? 0.044 : 0.030;
 
     for (let side = 0; side < 2; side++) {
       const xs = side === 0 ? this.ribbonLeftX : this.ribbonRightX;

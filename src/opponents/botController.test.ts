@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BOT_PROFILES, DIFFICULTIES } from '../game/types';
-import { CraterCircuit } from '../track/circuit';
+import { CraterCircuit, DEFAULT_TRACK_SAMPLES } from '../track/circuit';
 import { BotController } from './BotController';
 import { NetworkController } from './NetworkController';
 import type { OpponentController } from './OpponentController';
 
 test('all 5 bots implement OpponentController and advance smoothly around CraterCircuit', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const controllers: OpponentController[] = BOT_PROFILES.map(
     (p) => new BotController(p, circuit, DIFFICULTIES.pro)
   );
@@ -83,7 +83,7 @@ test('NetworkController satisfies OpponentController and interpolates incoming C
 });
 
 test('difficulty scaling visibly separates Rookie vs Warlord bot speed', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const profile = BOT_PROFILES[3]; // Clean Killer
   const rookie = new BotController(profile, circuit, DIFFICULTIES.rookie);
   const warlord = new BotController(profile, circuit, DIFFICULTIES.warlord);
@@ -112,7 +112,7 @@ test('difficulty scaling visibly separates Rookie vs Warlord bot speed', () => {
 });
 
 test('rammer triggers revengeActive on impact and steers to intercept attacker', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const rammerProfile = BOT_PROFILES.find((p) => p.archetype === 'rammer')!;
   const rammer = new BotController(rammerProfile, circuit, DIFFICULTIES.pro);
   const sp = circuit.getGridSpawn(1);
@@ -148,7 +148,7 @@ test('rammer triggers revengeActive on impact and steers to intercept attacker',
 });
 
 test('blocker mirrors faster rival behind it on straightaways', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const blockerProfile = BOT_PROFILES.find((p) => p.archetype === 'blocker')!;
   const blocker = new BotController(blockerProfile, circuit, DIFFICULTIES.pro);
   const sp = circuit.getGridSpawn(0);
@@ -177,7 +177,7 @@ test('blocker mirrors faster rival behind it on straightaways', () => {
 });
 
 test('subtle rubber-banding speeds up a trailing bot relative to a leading bot', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const profile = BOT_PROFILES[3];
   const trailing = new BotController(profile, circuit, DIFFICULTIES.pro);
   const leading = new BotController(profile, circuit, DIFFICULTIES.pro);
@@ -209,4 +209,56 @@ test('subtle rubber-banding speeds up a trailing bot relative to a leading bot',
     trailing.getState().speed > leading.getState().speed + 4,
     `Expected trailing (${trailing.getState().speed.toFixed(1)}) > leading (${leading.getState().speed.toFixed(1)}) + 4`
   );
+});
+
+test('bots slipstream draft behind rivals, trigger overdrive pursuit, and expose ACE status', () => {
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
+  const profile = BOT_PROFILES[3]; // Clean Killer
+  const chaser = new BotController(profile, circuit, DIFFICULTIES.warlord);
+  const sp = circuit.getGridSpawn(0);
+  chaser.reset({ x: 0, y: sp.position.y, z: 0 }, 0, 0);
+  chaser.setAce(true);
+  assert.equal(chaser.getState().isAce, true);
+
+  // Build speed first, then tuck 34m behind a rival ahead
+  let sawDraft = false;
+  let sawOverdrive = false;
+  for (let i = 0; i < 120; i++) {
+    const st = chaser.getState();
+    chaser.progress = 0;
+    chaser.update(1 / 60, {
+      raceTime: i / 60,
+      racingActive: true,
+      playerProgress: 360,
+      playerPosition: { x: st.position.x, y: st.position.y, z: st.position.z - 34 },
+      playerId: 'player',
+      rivals: [
+        {
+          id: 'player',
+          position: { x: st.position.x, y: st.position.y, z: st.position.z - 34 },
+          speed: 75,
+          progress: 360,
+          isPlayer: true,
+        },
+      ],
+    });
+    if (chaser.getState().drafting) sawDraft = true;
+    if (chaser.getState().aiIntent === 'overdrive') sawOverdrive = true;
+  }
+  assert.equal(sawDraft, true, 'Expected chasing bot to enter slipstream draft behind rival ahead');
+  assert.ok(sawOverdrive || chaser.getState().speed > 180, `Expected high-speed chase, got ${chaser.getState().speed.toFixed(1)} km/h`);
+
+  // Also test pure overdrive intent when trailing far behind with no nearby rival
+  const loneBot = new BotController(profile, circuit, DIFFICULTIES.warlord);
+  loneBot.reset(sp.position, sp.yaw, sp.s);
+  loneBot.progress = 10;
+  loneBot.update(1 / 60, {
+    raceTime: 2,
+    racingActive: true,
+    playerProgress: 420,
+    playerPosition: { x: 500, y: 0, z: -500 },
+    playerId: 'player',
+    rivals: [],
+  });
+  assert.equal(loneBot.getState().aiIntent, 'overdrive');
 });

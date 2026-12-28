@@ -34,14 +34,28 @@ test('skipping a checkpoint does NOT advance the lap counter (FR-03)', () => {
   assert.equal(r.nextCheckpoint, 1);
 });
 
-test('clearing all 8 checkpoints in order completes 3 laps and finishes the race', () => {
+test('clearing all 8 checkpoints in order completes 1-lap default race and custom 3-lap races', () => {
+  const r1 = makeRacer('solo', true);
+  let t1 = 0;
+  for (let cp = 1; cp <= CP; cp++) {
+    t1 += 8;
+    const targetS = ((cp % CP) * (L / CP)) + 5;
+    const res = updateRacerProgress(r1, { id: 'solo', s: targetS, trackLength: L, checkpointCount: CP, raceTime: t1 });
+    assert.equal(res.crossedCheckpoint, true);
+    if (cp === CP) {
+      assert.equal(res.completedLap, true);
+      assert.equal(res.finishedRace, true);
+      assert.equal(r1.finished, true);
+    }
+  }
+
   const r = makeRacer('player', true);
   let t = 0;
   for (let lap = 1; lap <= 3; lap++) {
     for (let cp = 1; cp <= CP; cp++) {
       t += 8;
       const targetS = ((cp % CP) * (L / CP)) + 5;
-      const res = updateRacerProgress(r, { id: 'player', s: targetS, trackLength: L, checkpointCount: CP, raceTime: t });
+      const res = updateRacerProgress(r, { id: 'player', s: targetS, trackLength: L, checkpointCount: CP, raceTime: t }, 3);
       assert.equal(res.crossedCheckpoint, true, `Expected checkpoint ${cp} on lap ${lap}`);
       if (cp === CP) {
         assert.equal(res.completedLap, true);

@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CraterCircuit } from './circuit';
+import { CraterCircuit, DEFAULT_TRACK_SAMPLES } from './circuit';
 import { MAP_IDS, TRACK_MAPS } from '../game/types';
 
-test('CraterCircuit forms a ~2.8 km closed loop with 8 ordered checkpoints', () => {
-  const circuit = new CraterCircuit(480);
-  assert.ok(circuit.totalLength >= 2500 && circuit.totalLength <= 3300, `Unexpected length: ${circuit.totalLength}`);
+test('CraterCircuit forms a ~28.7 km closed loop (10x scale) with 8 ordered checkpoints', () => {
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
+  assert.ok(circuit.totalLength >= 25000 && circuit.totalLength <= 33000, `Unexpected length: ${circuit.totalLength}`);
   assert.equal(circuit.checkpoints.length, 8);
   for (let i = 1; i < circuit.checkpoints.length; i++) {
     assert.ok(circuit.checkpoints[i].s > circuit.checkpoints[i - 1].s);
@@ -13,7 +13,7 @@ test('CraterCircuit forms a ~2.8 km closed loop with 8 ordered checkpoints', () 
 });
 
 test('CraterCircuit contains all five distinct named sections', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const sections = new Set(circuit.samples.map((s) => s.section));
   assert.ok(sections.has('scrap_colony_start'));
   assert.ok(sections.has('crater_bowl'));
@@ -23,7 +23,7 @@ test('CraterCircuit contains all five distinct named sections', () => {
 });
 
 test('CraterCircuit has banked Crater Bowl, narrow Bone Pass, and Jump trench', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const bowlMaxBank = Math.max(
     ...circuit.samples.filter((s) => s.section === 'crater_bowl').map((s) => Math.abs(s.bankAngle))
   );
@@ -39,7 +39,7 @@ test('CraterCircuit has banked Crater Bowl, narrow Bone Pass, and Jump trench', 
 });
 
 test('querySurface accurately identifies on-track vs off-track positions', () => {
-  const circuit = new CraterCircuit(480);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES);
   const onTrack = circuit.querySurface(0, -50);
   const offTrack = circuit.querySurface(45, -50);
   assert.equal(onTrack.offTrack, false);
@@ -75,11 +75,11 @@ test('all 6 selectable maps form valid closed loops with unique sections, distin
 
   for (const mapId of MAP_IDS) {
     const meta = TRACK_MAPS.find((m) => m.id === mapId)!;
-    const circuit = new CraterCircuit(480, mapId);
+    const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES, mapId);
 
     assert.equal(circuit.mapId, mapId);
-    const maxLen = mapId === 'frontier' ? 6800 : 3800;
-    const minLen = mapId === 'frontier' ? 4800 : 2500;
+    const maxLen = mapId === 'frontier' ? 68000 : 38000;
+    const minLen = mapId === 'frontier' ? 48000 : 25000;
     assert.ok(
       circuit.totalLength >= minLen && circuit.totalLength <= maxLen,
       `${mapId} unexpected length: ${circuit.totalLength}`
@@ -125,6 +125,7 @@ test('all 6 selectable maps form valid closed loops with unique sections, distin
           `${mapId} ${s.section} sample clips Scrap Colony at (${s.position.x.toFixed(1)}, ${s.position.z.toFixed(1)})`
         );
       }
+      assert.ok(s.halfWidth >= 12.5, `${mapId} track too narrow at s=${s.s.toFixed(1)}: ${s.halfWidth}`);
     }
 
     // Verify grid spawn spacing on every map
@@ -148,22 +149,22 @@ test('all 6 selectable maps form valid closed loops with unique sections, distin
 });
 
 test('MDX canyon map includes one shallow water crossing dipped below waterY with steep flanking canyon walls', () => {
-  const mdx = new CraterCircuit(480, 'mdx');
+  const mdx = new CraterCircuit(DEFAULT_TRACK_SAMPLES, 'mdx');
   const crossing = mdx.config.streamCrossing;
   assert.ok(crossing, 'Expected MDX streamCrossing definition');
   const bedAtCenter = mdx.querySurface(crossing.x, crossing.z);
   assert.ok(bedAtCenter.groundY < crossing.waterY - 0.15, `Expected shallow submerged bed below ${crossing.waterY}, got ${bedAtCenter.groundY}`);
   const dryBefore = mdx.querySurface(crossing.x, crossing.z + crossing.halfLength + 25);
-  assert.ok(dryBefore.groundY > crossing.waterY, 'Expected dry canyon road approaching crossing');
-  const cliffLeft = mdx.terrainHeightAt(crossing.x - 52, crossing.z);
-  const cliffRight = mdx.terrainHeightAt(crossing.x + 52, crossing.z);
+  assert.ok(dryBefore.groundY > crossing.waterY, `Expected dry canyon road approaching crossing, got ${dryBefore.groundY} vs waterY=${crossing.waterY}`);
+  const cliffLeft = mdx.terrainHeightAt(crossing.x - 150, crossing.z);
+  const cliffRight = mdx.terrainHeightAt(crossing.x + 150, crossing.z);
   assert.ok(cliffLeft > bedAtCenter.groundY + 35, `Expected tall left canyon wall, got ${cliffLeft}`);
   assert.ok(cliffRight > bedAtCenter.groundY + 35, `Expected tall right canyon wall, got ${cliffRight}`);
 });
 
 test('spatial grid findNearestSampleIndex matches brute-force scan across all maps and terrainHeightAt matches sampleTerrainBiome', () => {
   for (const mapId of MAP_IDS) {
-    const c = new CraterCircuit(480, mapId);
+    const c = new CraterCircuit(DEFAULT_TRACK_SAMPLES, mapId);
     const { minX, maxX, minZ, maxZ } = c.bounds;
     const spanX = maxX - minX + 1200;
     const spanZ = maxZ - minZ + 1200;
@@ -192,9 +193,9 @@ test('spatial grid findNearestSampleIndex matches brute-force scan across all ma
 });
 
 test('FRONTIER expanded grand circuit includes interior bunker tunnel, oasis stream, and wide open playable radius', () => {
-  const frontier = new CraterCircuit(480, 'frontier');
-  assert.ok(frontier.totalLength >= 4800, `Expected extended frontier track >= 4800m, got ${frontier.totalLength}`);
-  assert.ok(frontier.worldPlayableRadius >= 1500, `Expected wide playable radius >= 1500m, got ${frontier.worldPlayableRadius}`);
+  const frontier = new CraterCircuit(DEFAULT_TRACK_SAMPLES, 'frontier');
+  assert.ok(frontier.totalLength >= 48000, `Expected extended frontier track >= 48000m, got ${frontier.totalLength}`);
+  assert.ok(frontier.worldPlayableRadius >= 15200, `Expected wide playable radius >= 15200m, got ${frontier.worldPlayableRadius}`);
   assert.ok(frontier.config.tunnelRanges && frontier.config.tunnelRanges.length >= 1, 'Expected interior bunker tunnel range');
   const crossing = frontier.config.streamCrossing;
   assert.ok(crossing, 'Expected Alkali Oasis streamCrossing');

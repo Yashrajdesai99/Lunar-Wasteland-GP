@@ -52,3 +52,11 @@ test('final lap drives faster, louder war drums than standard racing', () => {
   assert.ok(finalLap.drumBpm > normal.drumBpm);
   assert.ok(finalLap.drumGainScale > normal.drumGainScale);
 });
+
+test('supersonic speed raises engine cutoff and supercharger pitch above cruise', () => {
+  const cruise = computeHelmetAudioTargets({ ...BASE_RACE, speedKmh: 220, engineRpm: 0.72 });
+  const sonic = computeHelmetAudioTargets({ ...BASE_RACE, speedKmh: 420, engineRpm: 0.88, gearNum: 7 });
+  assert.ok(sonic.engineCutoffHz > cruise.engineCutoffHz);
+  assert.ok(sonic.superchargerFreqHz > cruise.superchargerFreqHz + 150);
+  assert.ok(sonic.superchargerGain > cruise.superchargerGain);
+});

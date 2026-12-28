@@ -8,6 +8,7 @@ import {
 import { createMdxTextures } from './mdxTextures';
 import type { ProceduralTexturePack } from './textures';
 import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
+import { buildSectorLandmarks } from './sectorLandmarks';
 import type { BoostZone, BuildWorldOptions, SolidCollisionResult, WorldCollider, WorldHandles, WorldLandmarkPin } from './worldBuilder';
 
 const mdxGlbCache = new Map<string, Promise<THREE.Group>>();
@@ -615,7 +616,7 @@ export function buildMdxWorld(
   ): void => {
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(r) || r <= 0.2) return;
     const q = circuit.querySurface(x, z);
-    const minClear = q.halfWidth + (allowNearRoad ? 0.55 : 1.15);
+    const minClear = q.halfWidth + (allowNearRoad ? 4.5 : 8.5);
     if (Math.abs(q.lateralOffset) < minClear + r * 0.32 && topY > q.groundY + 0.35 && baseY < q.groundY + 3.0) {
       return;
     }
@@ -693,7 +694,7 @@ export function buildMdxWorld(
 
   // ── 1. Photoreal Golden-Hour Desert Sky Dome (1 texture fetch, zero FBM ALU, seamless mirrored wrap!) ──
   let photoSkyReady = false;
-  const skyGeo = track(new THREE.SphereGeometry(4800, isLight ? 24 : 40, isLight ? 14 : 24));
+  const skyGeo = track(new THREE.SphereGeometry(36000, isLight ? 24 : 40, isLight ? 14 : 24));
   const skyPlaceholderData = new Uint8Array([190, 125, 75, 255]);
   const skyFallbackTex = track(new THREE.DataTexture(skyPlaceholderData, 1, 1, THREE.RGBAFormat));
   skyFallbackTex.needsUpdate = true;
@@ -1108,11 +1109,11 @@ export function buildMdxWorld(
   };
 
   // Broad warm sand basin floor sitting safely below the chasm & canyon edges so zero sky leaks underneath
-  const basePlaneGeo = track(new THREE.PlaneGeometry(3400, 3400));
+  const basePlaneGeo = track(new THREE.PlaneGeometry(38000, 38000));
   basePlaneGeo.rotateX(-Math.PI / 2);
-  mdxTex.sandAlbedo.repeat.set(95, 95);
-  mdxTex.sandNormal.repeat.set(95, 95);
-  mdxTex.sandRough.repeat.set(95, 95);
+  mdxTex.sandAlbedo.repeat.set(480, 480);
+  mdxTex.sandNormal.repeat.set(480, 480);
+  mdxTex.sandRough.repeat.set(480, 480);
   const basePlaneMat = track(
     new THREE.MeshStandardMaterial({
       color: 0xd0894f,
@@ -1307,8 +1308,8 @@ export function buildMdxWorld(
 
       // Carve dramatic canyon notch right along sun vector behind start straight so light shafts cut through!
       const isSunNotch =
-        side === 1 && smp.position.z < -130 && smp.position.z > -220 && Math.abs(smp.position.x) < 40;
-      const baseGap = smp.halfWidth + (smp.section === 'bone_pass' ? 2.4 : 4.6) + (Math.abs(smp.position.z - crossing.z) < 28 ? 5.2 : 0);
+        side === 1 && smp.position.z < -1300 && smp.position.z > -2200 && Math.abs(smp.position.x) < 400;
+      const baseGap = smp.halfWidth + (smp.section === 'bone_pass' ? 5.6 : 8.2) + (Math.abs(smp.position.z - crossing.z) < 48 ? 6.5 : 0);
 
       // Vary peak cliff height organically along the canyon (46m..92m!)
       const macroH =
@@ -1430,16 +1431,16 @@ export function buildMdxWorld(
   for (let tier = 0; tier < 2; tier++) {
     const inst = track(new THREE.InstancedMesh(mesaGeos[tier % mesaGeos.length], cliffMat, distantMesasPerRing));
     const dummy = new THREE.Object3D();
-    const baseDist = tier === 0 ? 780 : 1220;
-    const baseH = tier === 0 ? 115 : 195;
+    const baseDist = tier === 0 ? 8200 : 12800;
+    const baseH = tier === 0 ? 380 : 620;
     for (let i = 0; i < distantMesasPerRing; i++) {
       const ang = (i / distantMesasPerRing) * Math.PI * 2 + (rng() - 0.5) * 0.18 + tier * 0.25;
-      const dist = baseDist + (rng() - 0.5) * 220;
+      const dist = baseDist + (rng() - 0.5) * 1800;
       const mx = cx + Math.cos(ang) * dist;
       const mz = cz + Math.sin(ang) * dist;
-      const h = baseH + rng() * (tier === 0 ? 95 : 160);
-      const w = 135 + rng() * 145;
-      dummy.position.set(mx, h * 0.36 - 22, mz);
+      const h = baseH + rng() * (tier === 0 ? 280 : 420);
+      const w = 1150 + rng() * 980;
+      dummy.position.set(mx, h * 0.36 - 48, mz);
       dummy.rotation.set(0, rng() * Math.PI * 2, 0);
       dummy.scale.set(w, h, w * (0.62 + rng() * 0.45));
       dummy.updateMatrix();
@@ -1452,11 +1453,11 @@ export function buildMdxWorld(
   }
   // Hero scenic layered cliffs framing the gap right down the Start / Water Crossing straight (-Z)!
   const heroVistaSpecs: ReadonlyArray<[number, number, number, number, number]> = [
-    [-68, -365, 118, 92, 68],
-    [82, -395, 134, 108, 74],
-    [12, -525, 165, 145, 92],
-    [-110, -610, 210, 175, 110],
-    [145, -640, 225, 190, 120],
+    [-680, -3650, 960, 320, 680],
+    [820, -3950, 1120, 360, 740],
+    [120, -5250, 1450, 480, 920],
+    [-1100, -6100, 1850, 560, 1100],
+    [1450, -6400, 1980, 620, 1200],
   ];
   const heroInst = track(new THREE.InstancedMesh(mesaGeos[2], cliffMat, heroVistaSpecs.length));
   {
@@ -1669,7 +1670,7 @@ export function buildMdxWorld(
           tint: 0.8 + rng() * 0.3,
         },
         i,
-        Math.abs(bx) > 15.8
+        Math.abs(bx) > circuit.samples[0].halfWidth + 6.0
       );
     }
   }
@@ -1680,9 +1681,9 @@ export function buildMdxWorld(
     const smp = circuit.samples[i];
     if (smp.isGap) continue;
     for (const side of [-1, 1]) {
-      // Small/mid pathside cracked rock
+      // Small/mid pathside cracked rock (strictly off drivable surface!)
       if (rng() > 0.28) {
-        const dOff = smp.halfWidth + 1.4 + rng() * 3.4;
+        const dOff = smp.halfWidth + 8.5 + rng() * 10.0;
         const bx = smp.position.x + smp.right.x * side * dOff;
         const bz = smp.position.z + smp.right.z * side * dOff;
         const s = 0.55 + Math.pow(rng(), 1.7) * 1.85;
@@ -1701,13 +1702,13 @@ export function buildMdxWorld(
             tint: 0.78 + rng() * 0.34,
           },
           i + (side > 0 ? 1 : 2),
-          dOff > smp.halfWidth + 2.35 && s > 0.9
+          dOff > smp.halfWidth + 9.5 && s > 0.9
         );
       }
 
       // Monumental fallen cliff-base boulders taller than a car!
       if (rng() > 0.56) {
-        const dOff = smp.halfWidth + 4.4 + rng() * 6.5;
+        const dOff = smp.halfWidth + 13.5 + rng() * 16.0;
         const bx = smp.position.x + smp.right.x * side * dOff;
         const bz = smp.position.z + smp.right.z * side * dOff;
         const s = 2.6 + Math.pow(rng(), 1.35) * 4.8;
@@ -2077,7 +2078,7 @@ export function buildMdxWorld(
     if (!nearStream && !nearStart && i % 12 !== 0) continue;
 
     for (const side of [-1, 1]) {
-      const dist = smp.halfWidth + 1.05 + rng() * 0.9;
+      const dist = smp.halfWidth + 5.2 + rng() * 2.2;
       const fx = smp.position.x + smp.right.x * side * dist;
       const fz = smp.position.z + smp.right.z * side * dist;
       const fy = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
@@ -2421,7 +2422,7 @@ export function buildMdxWorld(
     gantry.position.set(s0.position.x, s0.position.y, s0.position.z);
     gantry.rotation.y = Math.atan2(-s0.tangent.x, -s0.tangent.z);
 
-    const span = s0.halfWidth + 2.6;
+    const span = s0.halfWidth + 6.5;
     const h = 11.4;
     const chordGeo = track(new THREE.BoxGeometry(0.32, h, 0.32));
     const braceGeo = track(new THREE.BoxGeometry(0.14, 2.35, 0.14));
@@ -2618,7 +2619,7 @@ export function buildMdxWorld(
       if (smp.isGap) continue;
       const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
       for (const side of [-1, 1]) {
-        const off = smp.halfWidth + 1.15;
+        const off = smp.halfWidth + 5.2;
         const x = smp.position.x + smp.right.x * side * off;
         const z = smp.position.z + smp.right.z * side * off;
         const y = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
@@ -2649,13 +2650,13 @@ export function buildMdxWorld(
 
   // Batched steel W-beam guardrails hugging outer curve shoulders!
   {
-    const railGeo = track(new THREE.BoxGeometry(0.28, 0.56, 7.2));
+    const railGeo = track(new THREE.BoxGeometry(0.28, 0.56, 12.8));
     const railCoords: Array<{ x: number; y: number; z: number; yaw: number }> = [];
-    for (let i = 8; i < n - 8; i += 3) {
+    for (let i = 8; i < n - 8; i += 2) {
       const smp = circuit.samples[i];
-      if (Math.abs(smp.curvature) < 0.0028 || smp.isGap) continue;
+      if (Math.abs(smp.curvature) < 0.00028 || smp.isGap) continue;
       const outerSide = smp.curvature > 0 ? -1 : 1;
-      const off = smp.halfWidth + 2.35;
+      const off = smp.halfWidth + 6.4;
       const x = smp.position.x + smp.right.x * outerSide * off;
       const z = smp.position.z + smp.right.z * outerSide * off;
       const y = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth;
@@ -2688,9 +2689,9 @@ export function buildMdxWorld(
     let toggle = 0;
     for (let i = 6; i < n - 6; i += 2) {
       const smp = circuit.samples[i];
-      if (Math.abs(smp.curvature) < 0.0056 || smp.isGap) continue;
+      if (Math.abs(smp.curvature) < 0.00056 || smp.isGap) continue;
       const outerSide = smp.curvature > 0 ? -1 : 1;
-      const off = smp.halfWidth + 1.55;
+      const off = smp.halfWidth + 5.4;
       const x = smp.position.x + smp.right.x * outerSide * off;
       const z = smp.position.z + smp.right.z * outerSide * off;
       const y = smp.position.y + Math.sin(smp.bankAngle) * outerSide * smp.halfWidth;
@@ -2760,7 +2761,7 @@ export function buildMdxWorld(
       const smp = circuit.samples[i];
       if (smp.isGap) continue;
       const side = spIdx % 2 === 0 ? -1 : 1;
-      const off = smp.halfWidth + 3.4;
+      const off = smp.halfWidth + 7.6;
       const x = smp.position.x + smp.right.x * side * off;
       const z = smp.position.z + smp.right.z * side * off;
       const y = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
@@ -3255,11 +3256,11 @@ export function buildMdxWorld(
   // Hero 1: Monumental Canyon Arch pushed further downrange to frame the sunlit canyon sky, balloons & helicopter!
   const archZ = crossing.z - 108;
   const archQ = circuit.querySurface(crossing.x, archZ);
-  placeMdxHeroGlb('/models/frontier_canyon_arch.glb', crossing.x, archQ.groundY - 12.2, archZ, 0.0, 1.38);
+  placeMdxHeroGlb('/models/frontier_canyon_arch.glb', crossing.x, archQ.groundY - 12.2, archZ, 0.0, 1.58);
   landmarks.push({ x: crossing.x, z: archZ, kind: 'arch' });
 
   // Hero 2: Half-buried War-Rig Fuel Tanker Wreck framing the left canyon apron approaching the crossing
-  const tankerX = -25.5;
+  const tankerX = -(circuit.samples[0].halfWidth + 15.0);
   const tankerZ = crossing.z + 36;
   const tankerQ = circuit.querySurface(tankerX, tankerZ);
   placeMdxHeroGlb(
@@ -3887,6 +3888,22 @@ export function buildMdxWorld(
   // Landmark pin for the shallow water crossing on minimap/blueprint
   landmarks.push({ x: crossing.x, z: crossing.z, kind: 'arch' });
 
+  // Streamed 2 km canyon hero landmarks + GPU-instanced mesas, mileposts & festival vistas
+  const mdxGetRenderedY = (x: number, z: number): number => {
+    const q = circuit.querySurface(x, z);
+    const smp = circuit.samples[q.sampleIndex];
+    const over = Math.max(0, Math.abs(q.lateralOffset) - q.halfWidth);
+    const shoulder = smp.position.y + Math.sin(q.bankAngle) * Math.max(-q.halfWidth, Math.min(q.halfWidth, q.lateralOffset));
+    return shoulder + Math.min(14, over * 0.14);
+  };
+  const sectorSet = buildSectorLandmarks({
+    circuit,
+    parent: worldRoot,
+    getRenderedY: mdxGetRenderedY,
+    isLight,
+    registerCollider,
+  });
+
   // Zero-GC frustum culling scratch state inside update() (supports optional external frustum reuse!)
   const cullFrustum = new THREE.Frustum();
   const cullProjScreen = new THREE.Matrix4();
@@ -3950,11 +3967,12 @@ export function buildMdxWorld(
         cullFrustum.setFromProjectionMatrix(cullProjScreen);
       }
 
-      // Frustum-cull spatial boulder quadrants
+      // Frustum-cull spatial boulder quadrants & stream 2 km canyon landmarks
       for (let i = 0; i < boulderQuadGroups.length; i++) {
         const bq = boulderQuadGroups[i];
         bq.grp.visible = !activeFrustum || activeFrustum.intersectsSphere(bq.sphere);
       }
+      sectorSet.update(time, cameraPos, activeFrustum);
 
       // Frustum & distance-cull giant additive light shafts (prevents screen-filling overdraw!)
       for (let i = 0; i < shaftMeshes.length; i++) {
@@ -4057,6 +4075,7 @@ export function buildMdxWorld(
     },
     dispose() {
       disposed = true;
+      sectorSet.dispose();
       scene.remove(worldRoot);
       for (let i = 0; i < disposables.length; i++) {
         disposables[i].dispose();

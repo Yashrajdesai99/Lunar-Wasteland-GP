@@ -37,6 +37,10 @@ export interface OpponentState {
   damageStage: number;
   braking: boolean;
   revengeActive: boolean;
+  drafting?: boolean;
+  supersonic?: boolean;
+  isAce?: boolean;
+  aiIntent?: 'race' | 'draft' | 'overtake' | 'block' | 'ram' | 'revenge' | 'overdrive';
 }
 
 /**

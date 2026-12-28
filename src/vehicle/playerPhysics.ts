@@ -25,8 +25,15 @@ export interface PlayerCarState {
   driftTierUp: 0 | 1 | 2; // 1-tick signal when drift charge arms tier 1 (amber) or tier 2 (cyan)
   cleanLandingBonus: boolean; // true for 1 tick on clean jump landing
   upshiftEvent: boolean; // true for 1 tick on forward sequential upshift
+  downshiftEvent: boolean; // true for 1 tick on crisp rev-matched downshift
+  perfectShiftEvent: boolean; // true for 1 tick when manual upshift hits optimal RPM zone
   shiftKick: number; // 0..1 decaying kick impulse on upshift for camera/feel
+  gearShiftPulse: number; // 0..1 decaying HUD pulse for crisp gear-pop visual
   engineRpm: number; // 0..1 real sequential gearbox RPM for audio & HUD
+  autoGear: boolean; // true = automatic 7-speed sequential, false = manual paddle mode
+  supersonic: boolean; // true when breaking sound-barrier threshold (380+ km/h)
+  sonicBoomEvent: boolean; // true for 1 tick when crossing into supersonic regime
+  machLevel: number; // stylized Mach gauge readout (1.00 at 380 km/h)
   curbRumble: number; // 0..1 apex rumble-strip intensity while straddling road edge
   airPitchOffset: number; // W/S airborne nose-trim attitude offset (rad)
   driftSlipAngle: number;
@@ -100,22 +107,26 @@ export const DEFAULT_VEHICLE_COLLIDER: VehicleColliderDimensions = {
   minGroundClearance: 0.14,
 };
 
+export const GEAR_UP_SPEEDS = [0, 68, 128, 192, 258, 326, 404] as const;
+export const GEAR_DOWN_SPEEDS = [0, 58, 116, 178, 242, 308, 384] as const;
+export const MAX_GEAR = 7;
+
 export const LOOSE_SAND_PHYSICS = {
   roadSinkage: 0.008,
   frontSandSinkage: 0.048,
   rearSandSinkage: 0.038,
   maxSandSinkage: 0.075,
-  sandDragClosed: 0.72,
-  sandDragRoam: 0.62,
-  sandLatGrip: 4.65,
-  lowSpeedTorqueAssist: 11.5,
-  reverseTorqueAssist: 9.5,
+  sandDragClosed: 0.56,
+  sandDragRoam: 0.46,
+  sandLatGrip: 5.1,
+  lowSpeedTorqueAssist: 16.5,
+  reverseTorqueAssist: 13.0,
 } as const;
 
 export class PlayerVehiclePhysics {
   public readonly state: PlayerCarState;
   public offRoadRoam = false;
-  public worldRadius = 1520;
+  public worldRadius = 15200;
   public solidResolver: SolidColliderResolver | null = null;
   public groundSampler: GroundSamplerFn | null = null;
   public colliderDims: VehicleColliderDimensions = { ...DEFAULT_VEHICLE_COLLIDER };
@@ -164,6 +175,10 @@ export class PlayerVehiclePhysics {
   private boostLatched = false;
   private prevDriftTier: 0 | 1 | 2 = 0;
   private shiftTimer = 0;
+  private shiftBonusTimer = 0;
+  private manualHoldTimer = 0;
+  private pendingShiftDelta: -1 | 0 | 1 = 0;
+  private sonicBoomCooldown = 0;
   private airPitchTrim = 0;
 
   constructor(circuit: CraterCircuit) {
@@ -191,8 +206,15 @@ export class PlayerVehiclePhysics {
       driftTierUp: 0,
       cleanLandingBonus: false,
       upshiftEvent: false,
+      downshiftEvent: false,
+      perfectShiftEvent: false,
       shiftKick: 0,
+      gearShiftPulse: 0,
       engineRpm: 0.14,
+      autoGear: true,
+      supersonic: false,
+      sonicBoomEvent: false,
+      machLevel: 0,
       curbRumble: 0,
       airPitchOffset: 0,
       driftSlipAngle: 0,
@@ -248,8 +270,14 @@ export class PlayerVehiclePhysics {
     s.driftTierUp = 0;
     s.cleanLandingBonus = false;
     s.upshiftEvent = false;
+    s.downshiftEvent = false;
+    s.perfectShiftEvent = false;
     s.shiftKick = 0;
+    s.gearShiftPulse = 0;
     s.engineRpm = 0.14;
+    s.supersonic = false;
+    s.sonicBoomEvent = false;
+    s.machLevel = 0;
     s.curbRumble = 0;
     s.airPitchOffset = 0;
     s.driftSlipAngle = 0;
@@ -281,10 +309,14 @@ export class PlayerVehiclePhysics {
     this.gapStuckTimer = 0;
     this.steerSmoothed = 0;
     this.driftGraceTimer = 0;
-    this.gripBlend = 8.2;
+    this.gripBlend = 8.8;
     this.boostLatched = false;
     this.prevDriftTier = 0;
     this.shiftTimer = 0;
+    this.shiftBonusTimer = 0;
+    this.manualHoldTimer = 0;
+    this.pendingShiftDelta = 0;
+    this.sonicBoomCooldown = 0;
     this.airPitchTrim = 0;
     if (!keepDamage) {
       s.boost = 35;
@@ -328,6 +360,24 @@ export class PlayerVehiclePhysics {
   public triggerSpeedBurst(duration: number, bonusBoost = 0): void {
     this.state.miniTurboTimer = Math.max(this.state.miniTurboTimer, duration);
     if (bonusBoost > 0) this.addBoost(bonusBoost);
+  }
+
+  public setAutoGear(enabled: boolean): void {
+    this.state.autoGear = enabled;
+    if (enabled) this.manualHoldTimer = 0;
+  }
+
+  public toggleAutoGear(): boolean {
+    this.setAutoGear(!this.state.autoGear);
+    return this.state.autoGear;
+  }
+
+  public requestShiftUp(): void {
+    this.pendingShiftDelta = 1;
+  }
+
+  public requestShiftDown(): void {
+    this.pendingShiftDelta = -1;
   }
 
   public addBoost(amount: number): void {
@@ -603,9 +653,16 @@ export class PlayerVehiclePhysics {
     s.driftTierUp = 0;
     s.cleanLandingBonus = false;
     s.upshiftEvent = false;
+    s.downshiftEvent = false;
+    s.perfectShiftEvent = false;
+    s.sonicBoomEvent = false;
     s.curbRumble = 0;
-    s.shiftKick *= Math.exp(-9.0 * dt);
+    s.shiftKick *= Math.exp(-8.5 * dt);
+    s.gearShiftPulse *= Math.exp(-6.2 * dt);
     if (this.shiftTimer > 0) this.shiftTimer = Math.max(0, this.shiftTimer - dt);
+    if (this.shiftBonusTimer > 0) this.shiftBonusTimer = Math.max(0, this.shiftBonusTimer - dt);
+    if (this.manualHoldTimer > 0) this.manualHoldTimer = Math.max(0, this.manualHoldTimer - dt);
+    if (this.sonicBoomCooldown > 0) this.sonicBoomCooldown = Math.max(0, this.sonicBoomCooldown - dt);
     s.drafting = isDrafting && racingActive && !s.airborne;
 
     if (s.miniTurboTimer > 0) s.miniTurboTimer = Math.max(0, s.miniTurboTimer - dt);
@@ -687,20 +744,22 @@ export class PlayerVehiclePhysics {
 
     // Speed caps (smooth blend across packed road vs loose sand so clipping a shoulder never jerks!)
     const sandMix = Math.max(s.offTrack ? 1 : 0, probePre.sandFactor);
-    const draftBonus = s.drafting ? 6.5 : 0;
+    const draftBonus = s.drafting ? 12.5 : 0;
+    const miniBonus = s.miniTurboTimer > 0 ? 11.5 : 0;
+    const perfectBonus = this.shiftBonusTimer > 0 ? 6.0 : 0;
     const roadMax = s.boosting
-      ? PHYSICS_CONSTANTS.boostTopSpeed + (s.miniTurboTimer > 0 ? 3.5 : 0)
-      : PHYSICS_CONSTANTS.baseTopSpeed + draftBonus;
+      ? PHYSICS_CONSTANTS.boostTopSpeed + miniBonus + draftBonus * 0.65 + perfectBonus
+      : PHYSICS_CONSTANTS.baseTopSpeed + draftBonus + perfectBonus;
     const sandMax = this.offRoadRoam
-      ? (s.boosting ? 50 : Math.max(PHYSICS_CONSTANTS.offTrackMaxSpeed, 38))
-      : (s.boosting ? 46 : PHYSICS_CONSTANTS.offTrackMaxSpeed);
+      ? (s.boosting ? 92 : Math.max(PHYSICS_CONSTANTS.offTrackMaxSpeed, 68))
+      : (s.boosting ? 84 : PHYSICS_CONSTANTS.offTrackMaxSpeed);
     const maxFwd = roadMax + (sandMax - roadMax) * sandMix;
 
-    // Steering angular rate: responsive low-speed U-turns + planted high-speed stability curve
+    // Steering angular rate: responsive low-speed U-turns + rock-solid supersonic stability curve
     const absFwd = Math.abs(fwdVel);
-    const lowSpeedRamp = Math.min(1, absFwd / 5.4);
-    const highSpeedNorm = Math.max(0, Math.min(1, (absFwd - 24) / 42));
-    const speedStability = 1.0 - highSpeedNorm * 0.24;
+    const lowSpeedRamp = Math.min(1, absFwd / 6.0);
+    const highSpeedNorm = Math.max(0, Math.min(1, (absFwd - 34) / 108));
+    const speedStability = 1.0 - highSpeedNorm * 0.34;
     const steerSign = fwdVel >= -0.8 ? 1 : -1;
 
     const wasDrifting = s.drifting;
@@ -740,7 +799,7 @@ export class PlayerVehiclePhysics {
       s.boost = Math.min(100, s.boost + (isSuper ? (onRoad ? 16 : 8) : (onRoad ? 8 : 4)));
       s.driftReleasedBoost = true;
       s.driftReleasedTier = isSuper ? 2 : 1;
-      fwdVel += isSuper ? (onRoad ? 9.6 : 5.2) : (onRoad ? 5.6 : 3.0);
+      fwdVel += isSuper ? (onRoad ? 16.5 : 8.5) : (onRoad ? 10.2 : 5.2);
       s.driftCharge = 0;
       this.prevDriftTier = 0;
     } else {
@@ -779,26 +838,34 @@ export class PlayerVehiclePhysics {
     const nRightZ = -Math.sin(s.yaw);
 
     if (!s.airborne) {
-      // Heavy raw V8 torque acceleration curve with crisp launch & sequential upshift cadence
+      // Supersonic hypercar torque curve + crisp dogbox shift-cut/snap-kick cadence!
       let accel = 0;
       if (input.throttle > 0) {
-        const torqueBoost = 1 + (1 - Math.min(1, absFwd / 48)) * 0.72;
+        const gearIdx = Math.max(1, Math.min(MAX_GEAR, s.gearNum));
+        const lowEndLaunch = 1 + (1 - Math.min(1, absFwd / 86)) * 0.78;
+        const gearRatioPush = gearIdx <= 2 ? 1.18 : gearIdx <= 4 ? 1.06 : gearIdx === 5 ? 0.98 : 0.92;
+        // Brief shift-cut dip (0.045s) followed by visceral clutch-snap surge (0.05s)
         const shiftCadence =
-          this.shiftTimer > 0.045 ? 0.78 : this.shiftTimer > 0 ? 1.14 : 1.0;
-        accel += input.throttle * 33.2 * torqueBoost * shiftCadence;
+          this.shiftTimer > 0.048 ? 0.58 : this.shiftTimer > 0 ? 1.28 : 1.0;
+        const manualLowGearBog =
+          !s.autoGear && gearIdx >= 4 && absFwd < GEAR_UP_SPEEDS[gearIdx - 1] / 3.6 * 0.55 ? 0.72 : 1.0;
+        accel += input.throttle * 52.0 * lowEndLaunch * gearRatioPush * shiftCadence * manualLowGearBog;
+      }
+      if (this.shiftBonusTimer > 0) {
+        accel += 18.0;
       }
       if (s.boosting) {
-        accel += 28.5;
+        accel += 44.0;
       }
       if (s.drafting) {
-        accel += 10.5;
+        accel += 18.5;
       }
       if (input.brake > 0) {
         if (fwdVel > 1.2) {
-          // Stronger progressive braking bite at high speed, eases smoothly into reverse
-          accel -= input.brake * (isBrakeDrift ? 23.0 : 46.0);
+          // Carbon-ceramic high-speed braking bite eases smoothly into reverse
+          accel -= input.brake * (isBrakeDrift ? 40.0 : 78.0);
         } else {
-          accel -= input.brake * 24.0; // punchy reverse recovery
+          accel -= input.brake * 34.0; // punchy reverse recovery
         }
       }
 
@@ -843,15 +910,17 @@ export class PlayerVehiclePhysics {
         }
       }
 
-      // Smooth blended aerodynamic & loose-regolith rolling drag (heavy feel without stalling!)
-      const packedDrag = isHandbrake ? 0.34 : s.drifting ? 0.24 : 0.2;
+      // Smooth blended aerodynamic & loose-regolith rolling drag (low aero drag above sonic threshold!)
+      const aeroSlip = s.supersonic ? 0.80 : 1.0;
+      const packedDrag = (isHandbrake ? 0.30 : s.drifting ? 0.21 : 0.16) * aeroSlip;
       const sandDrag = this.offRoadRoam ? LOOSE_SAND_PHYSICS.sandDragRoam : LOOSE_SAND_PHYSICS.sandDragClosed;
       const drag = packedDrag + (sandDrag - packedDrag) * sandMix;
       fwdVel += (accel - fwdVel * drag) * dt;
       fwdVel = Math.max(-PHYSICS_CONSTANTS.reverseMaxSpeed, Math.min(maxFwd, fwdVel));
 
-      // Smoothed lateral grip transition with confident bite on tarmac & loose regolith
-      const baseNormalGrip = 9.4 + (LOOSE_SAND_PHYSICS.sandLatGrip - 9.4) * sandMix;
+      // Smoothed lateral grip transition with supersonic downforce bite on sweeping corners
+      const downforceGrip = Math.min(2.6, Math.max(0, (absFwd - 45) / 85) * 2.6);
+      const baseNormalGrip = 9.8 + downforceGrip + (LOOSE_SAND_PHYSICS.sandLatGrip - (9.8 + downforceGrip)) * sandMix;
       const targetLatGrip = isHandbrake
         ? 1.85
         : isBrakeDrift
@@ -881,12 +950,12 @@ export class PlayerVehiclePhysics {
 
     // Clamp extreme velocities so multi-car pinches never tunnel or over-jump into orbit
     const hSpd = Math.hypot(s.vel.x, s.vel.z);
-    if (hSpd > 82) {
-      const k = 82 / hSpd;
+    if (hSpd > 168) {
+      const k = 168 / hSpd;
       s.vel.x *= k;
       s.vel.z *= k;
     }
-    s.vel.y = Math.max(-32, Math.min(10.5, s.vel.y));
+    s.vel.y = Math.max(-36, Math.min(12.2, s.vel.y));
 
     // Apply motion + tuned lunar gravity (extra planted downforce on accidental hops & descents!)
     s.pos.x += s.vel.x * dt;
@@ -959,7 +1028,7 @@ export class PlayerVehiclePhysics {
           const tx = surface.tangent.x / flatTanLen;
           const tz = surface.tangent.z / flatTanLen;
           const retain = isGlance ? 0.94 : 0.88;
-          const maxSlide = Math.min(46, Math.max(8, speedBefore * retain));
+          const maxSlide = Math.min(128, Math.max(8, speedBefore * retain));
           const curTan = s.vel.x * tx + s.vel.z * tz;
           if (curTan < -1.0) {
             // Preserve reverse if reversing intentionally
@@ -1064,7 +1133,7 @@ export class PlayerVehiclePhysics {
         const flatTanLen = Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z));
         const slopeRatio = surface.tangent.y / flatTanLen;
         const alongSpeed = s.vel.x * surface.tangent.x + s.vel.z * surface.tangent.z;
-        slopeVy = Math.min(7.4, Math.max(0, alongSpeed * slopeRatio));
+        slopeVy = Math.min(9.0, Math.max(0, alongSpeed * slopeRatio));
       } else if (this.offRoadRoam && s.offTrack) {
         // Gentle controlled rally hops on steep desert dunes (never launches 20m into space!)
         const rawSlopeVy = Math.tan(Math.max(-0.42, Math.min(0.42, probeNow.slopePitch))) * Math.max(0, fwdVel);
@@ -1074,7 +1143,7 @@ export class PlayerVehiclePhysics {
         const flatTanLen = Math.max(0.2, Math.hypot(surface.tangent.x, surface.tangent.z));
         const slopeRatio = surface.tangent.y / flatTanLen;
         const alongSpeed = s.vel.x * surface.tangent.x + s.vel.z * surface.tangent.z;
-        slopeVy = Math.min(1.6, Math.max(0, alongSpeed * slopeRatio * 0.55));
+        slopeVy = Math.min(1.8, Math.max(0, alongSpeed * slopeRatio * 0.55));
       }
       if (surface.isGap && s.vel.y > 0) {
         s.airborne = true;
@@ -1088,9 +1157,9 @@ export class PlayerVehiclePhysics {
       s.airTime += dt;
     }
 
-    // Controlled lift kick strictly at the crest of The Jump lip (~2.0s airtime, crisp height!)
-    if (surface.isGap && s.airTime < 0.08 && s.vel.y < 5.0 && Math.hypot(s.vel.x, s.vel.z) > 25) {
-      const lipBoost = Math.min(6.4, Math.hypot(s.vel.x, s.vel.z) * 0.105);
+    // Controlled lift kick strictly at the crest of The Jump lip (~1.6-2.0s airtime, crisp height!)
+    if (surface.isGap && s.airTime < 0.08 && s.vel.y < 6.5 && Math.hypot(s.vel.x, s.vel.z) > 25) {
+      const lipBoost = Math.min(8.2, Math.hypot(s.vel.x, s.vel.z) * 0.095);
       s.vel.y = Math.max(s.vel.y, lipBoost);
       s.airborne = true;
     }
@@ -1174,41 +1243,108 @@ export class PlayerVehiclePhysics {
     s.suspensionVel += springF * dt;
     s.suspensionCompression = Math.max(-0.26, Math.min(0.52, s.suspensionCompression + s.suspensionVel * dt));
 
-    // Derived speed & 5-speed sequential gearbox with hysteresis (prevents gear hunting!)
+    // Derived speed & 7-speed sequential hypercar gearbox (auto + instant manual Q/E paddles!)
     s.speedMs = Math.hypot(s.vel.x, s.vel.z);
     s.speedKmh = s.speedMs * 3.6;
     s.driftSlipAngle = Math.atan2(latVel, Math.max(4, Math.abs(fwdVel)));
     s.wheelSpin += (fwdVel / 0.52) * dt;
 
+    // Supersonic sound-barrier state with clean hysteresis + Mach meter readout
+    const wasSupersonic = s.supersonic;
+    if (!wasSupersonic && s.speedKmh >= PHYSICS_CONSTANTS.supersonicSpeedKmh) {
+      s.supersonic = true;
+      if (this.sonicBoomCooldown <= 0) {
+        s.sonicBoomEvent = true;
+        this.sonicBoomCooldown = 2.8;
+      }
+    } else if (wasSupersonic && s.speedKmh < PHYSICS_CONSTANTS.supersonicSpeedKmh - 42) {
+      s.supersonic = false;
+    }
+    s.machLevel =
+      s.speedKmh < 160
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              1.65,
+              s.speedKmh <= PHYSICS_CONSTANTS.supersonicSpeedKmh
+                ? ((s.speedKmh - 160) / (PHYSICS_CONSTANTS.supersonicSpeedKmh - 160)) * 1.0
+                : 1.0 + (s.speedKmh - PHYSICS_CONSTANTS.supersonicSpeedKmh) / 360
+            )
+          );
+
     const prevGear = s.gearNum;
+    const shiftReq = this.pendingShiftDelta;
+    this.pendingShiftDelta = 0;
+
     if (fwdVel < -1.2) {
       s.gear = 'R';
       s.gearNum = 0;
     } else {
-      const upSpeeds = [0, 42, 82, 126, 172];
-      const downSpeeds = [0, 36, 76, 120, 166];
       let nextGear = Math.max(1, prevGear);
-      while (nextGear < 5 && s.speedKmh >= upSpeeds[nextGear]) nextGear++;
-      while (nextGear > 1 && s.speedKmh < downSpeeds[nextGear - 1]) nextGear--;
+      if (shiftReq === 1 && nextGear < MAX_GEAR) {
+        // Active manual upshift! Hitting the glowing shift zone awards a visceral PERFECT SHIFT surge!
+        const hitOptimal =
+          s.engineRpm >= 0.78 && s.engineRpm <= 0.99 && input.throttle > 0.1 && s.speedKmh >= 35 && !s.airborne;
+        nextGear += 1;
+        s.upshiftEvent = true;
+        s.shiftKick = hitOptimal ? 1.15 : 0.85;
+        s.gearShiftPulse = 1.0;
+        this.shiftTimer = hitOptimal ? 0.092 : 0.075;
+        if (hitOptimal) {
+          s.perfectShiftEvent = true;
+          this.shiftBonusTimer = 0.44;
+          s.boost = Math.min(100, s.boost + 4.5);
+          fwdVel = Math.min(maxFwd, fwdVel + 5.6);
+          s.vel.x = nFwdX * fwdVel + nRightX * latVel;
+          s.vel.z = nFwdZ * fwdVel + nRightZ * latVel;
+        }
+        if (s.autoGear) this.manualHoldTimer = 1.6;
+      } else if (shiftReq === -1 && nextGear > 1) {
+        // Crisp rev-matched downshift!
+        nextGear -= 1;
+        s.downshiftEvent = true;
+        s.shiftKick = 0.52;
+        s.gearShiftPulse = 1.0;
+        this.shiftTimer = 0.06;
+        if (!s.airborne && input.throttle < 0.25 && fwdVel > 18) {
+          fwdVel = Math.max(0, fwdVel - 3.0);
+          s.vel.x = nFwdX * fwdVel + nRightX * latVel;
+          s.vel.z = nFwdZ * fwdVel + nRightZ * latVel;
+        }
+        if (s.autoGear) this.manualHoldTimer = 1.6;
+      } else if (s.autoGear && this.manualHoldTimer <= 0) {
+        while (nextGear < MAX_GEAR && s.speedKmh >= GEAR_UP_SPEEDS[nextGear]) nextGear++;
+        while (nextGear > 1 && s.speedKmh < GEAR_DOWN_SPEEDS[nextGear - 1]) nextGear--;
+        if (nextGear > prevGear && prevGear >= 1 && s.speedKmh > 35 && !s.airborne && input.throttle > 0.1) {
+          s.upshiftEvent = true;
+          s.shiftKick = 1.0;
+          s.gearShiftPulse = 1.0;
+          this.shiftTimer = 0.095;
+        } else if (nextGear < prevGear && prevGear >= 2 && s.speedKmh > 30 && !s.airborne) {
+          s.downshiftEvent = true;
+          s.shiftKick = 0.4;
+          s.gearShiftPulse = 0.82;
+        }
+      }
       s.gearNum = nextGear;
       s.gear = String(nextGear);
-      if (nextGear > prevGear && prevGear >= 1 && s.speedKmh > 30 && !s.airborne && input.throttle > 0.15) {
-        s.upshiftEvent = true;
-        s.shiftKick = 1.0;
-        this.shiftTimer = 0.085;
-      }
     }
 
-    // Authentic sequential RPM curve (0.14..0.98) across active gear band
+    // Authentic sequential RPM curve (0.14..0.99) sweeping across all 7 gears!
     if (s.gearNum === 0) {
       s.engineRpm = Math.min(0.92, 0.2 + (Math.abs(fwdVel) / PHYSICS_CONSTANTS.reverseMaxSpeed) * 0.65);
     } else {
-      const bandLow = s.gearNum === 1 ? 0 : s.gearNum === 2 ? 36 : s.gearNum === 3 ? 76 : s.gearNum === 4 ? 120 : 166;
-      const bandHigh = s.gearNum === 1 ? 42 : s.gearNum === 2 ? 82 : s.gearNum === 3 ? 126 : s.gearNum === 4 ? 172 : 242;
-      const rawBand = Math.max(0, Math.min(1, (s.speedKmh - bandLow) / Math.max(10, bandHigh - bandLow)));
-      const shiftDip = this.shiftTimer > 0.045 ? 0.18 : 0;
-      const targetRpm = Math.max(0.14, Math.min(0.98, 0.22 + rawBand * 0.72 + (s.boosting ? 0.06 : 0) - shiftDip));
-      s.engineRpm += (targetRpm - s.engineRpm) * (1 - Math.exp(-16.0 * dt));
+      const bandLow = s.gearNum === 1 ? 0 : GEAR_DOWN_SPEEDS[s.gearNum - 1];
+      const bandHigh = s.gearNum >= MAX_GEAR ? 560 : GEAR_UP_SPEEDS[s.gearNum];
+      const rawBand = Math.max(0, Math.min(1, (s.speedKmh - bandLow) / Math.max(12, bandHigh - bandLow)));
+      const shiftDip = this.shiftTimer > 0.048 ? 0.24 : 0;
+      const revMatchBlip = s.downshiftEvent ? 0.18 : 0;
+      const targetRpm = Math.max(
+        0.14,
+        Math.min(0.99, 0.22 + rawBand * 0.74 + (s.boosting ? 0.05 : 0) - shiftDip + revMatchBlip)
+      );
+      s.engineRpm += (targetRpm - s.engineRpm) * (1 - Math.exp(-(this.shiftTimer > 0.048 ? 26.0 : 18.0) * dt));
     }
 
     // Separate terrain-plane alignment (for wheels/root) from dynamic chassis pitch/roll (squat/dive/lean)!
@@ -1220,14 +1356,14 @@ export class PlayerVehiclePhysics {
     s.slopePitch += (targetSlopePitch - s.slopePitch) * slopeDamp;
     s.slopeRoll += (targetSlopeRoll - s.slopeRoll) * slopeDamp;
 
-    const launchFactor = 1 - Math.min(1, s.speedMs / 36);
+    const launchFactor = 1 - Math.min(1, s.speedMs / 72);
     const targetPitch = s.airborne
       ? targetSlopePitch
       : probeNow.slopePitch +
-        (s.boosting ? 0.056 : input.throttle * (0.018 + launchFactor * 0.014)) +
-        s.shiftKick * 0.022 -
-        input.brake * (0.036 + Math.min(0.018, s.speedMs / 180));
-    const rollSpeedScale = Math.min(1.28, s.speedMs / 26);
+        (s.boosting ? 0.068 : input.throttle * (0.022 + launchFactor * 0.018)) +
+        s.shiftKick * 0.032 -
+        input.brake * (0.042 + Math.min(0.022, s.speedMs / 320));
+    const rollSpeedScale = Math.min(1.28, s.speedMs / 52);
     const slipLean = Math.max(-0.088, Math.min(0.088, latVel * 0.0085));
     const cornerRoll = Math.max(
       -0.165,

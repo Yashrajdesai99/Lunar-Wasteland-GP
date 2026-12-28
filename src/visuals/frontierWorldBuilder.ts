@@ -8,6 +8,7 @@ import {
 } from '../track/meshRaycaster';
 import type { ProceduralTexturePack } from './textures';
 import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
+import { buildSectorLandmarks } from './sectorLandmarks';
 import type {
   BoostZone,
   BuildWorldOptions,
@@ -344,7 +345,7 @@ export function buildFrontierWorld(
   ): void => {
     if (!Number.isFinite(x) || !Number.isFinite(z) || !Number.isFinite(r) || r <= 0.15) return;
     const q = circuit.querySurface(x, z);
-    const minClear = q.halfWidth + (allowNearRoad ? 0.5 : 1.05);
+    const minClear = q.halfWidth + (allowNearRoad ? 4.5 : 8.5);
     if (
       Math.abs(q.lateralOffset) < minClear + r * 0.35 &&
       topY > q.groundY + 0.35 &&
@@ -414,7 +415,7 @@ export function buildFrontierWorld(
 
   // ── 1. Custom Desert Sky Dome (Rayleigh Azure Zenith -> Dusty Amber Horizon + Fresnel Sun Glow + Clouds) ──
   const earthGroup = new THREE.Group();
-  const skyGeo = track(new THREE.SphereGeometry(2800, 32, 18));
+  const skyGeo = track(new THREE.SphereGeometry(42000, 32, 18));
   const skyMat = track(
     new THREE.ShaderMaterial({
       uniforms: {
@@ -478,9 +479,10 @@ export function buildFrontierWorld(
   earthGroup.add(skyMesh);
   worldRoot.add(earthGroup);
 
-  // ── 2. Procedural Multi-Biome Wasteland Terrain (expanded 2.8×2.8 km playable interior!) ──
-  const tSegs = isLight ? 72 : 120;
-  const tSpan = 2800;
+  // ── 2. Procedural Multi-Biome Wasteland Terrain (expanded 28×28 km playable interior!) ──
+  const tSegs = isLight ? 96 : 168;
+  const tSpan = 28000;
+  const tSegSize = tSpan / tSegs;
   const tGeo = track(new THREE.PlaneGeometry(tSpan, tSpan, tSegs, tSegs));
   tGeo.rotateX(-Math.PI / 2);
   const tPos = tGeo.attributes.position as THREE.BufferAttribute;
@@ -496,13 +498,22 @@ export function buildFrontierWorld(
     const wz = tPos.getZ(i) + cz;
     const q = circuit.querySurface(wx, wz);
     let y = circuit.sampleTerrainBiome(wx, wz).height;
-    // Safeguard: NEVER allow any coarse terrain triangle to encroach over asphalt or the Alkali Oasis!
-    if (Math.abs(q.lateralOffset) < q.halfWidth + 20) {
-      y = Math.min(y, q.groundY - 1.35);
+    // Safeguard: clamp lateralOffset to road halfWidth so banked slopes never project upward to bury the asphalt!
+    const roadDist = Math.abs(q.lateralOffset);
+    const innerFlat = q.halfWidth + tSegSize * 0.72;
+    const outerLimit = q.halfWidth + tSegSize * 1.32;
+    if (roadDist < outerLimit) {
+      const roadY =
+        circuit.samples[q.sampleIndex].position.y +
+        Math.sin(q.bankAngle) * Math.max(-q.halfWidth, Math.min(q.halfWidth, q.lateralOffset));
+      const apronT = Math.max(0, Math.min(1, (roadDist - innerFlat) / Math.max(24, outerLimit - innerFlat)));
+      const smoothApron = apronT * apronT * (3 - 2 * apronT);
+      const maxBedY = (roadY - 2.6) * (1 - smoothApron) + y * smoothApron;
+      y = Math.min(y, maxBedY);
     }
     const dWater = Math.hypot((wx - crossing.x) * 0.85, wz - crossing.z);
-    if (dWater < crossing.halfWidth + 10) {
-      y = Math.min(y, crossing.waterY - crossing.bedDepth - 0.14);
+    if (dWater < crossing.halfWidth + 14) {
+      y = Math.min(y, crossing.waterY - crossing.bedDepth - 0.22);
     }
     tPos.setXYZ(i, wx, y, wz);
     heightGrid[i] = y;
@@ -681,25 +692,27 @@ export function buildFrontierWorld(
   // ── 3. Sculpted Cracked Asphalt Racing Ribbon (Blender PBR Albedo + Normal + Roughness + AO + Oasis Caustics!) ──
   const samples = circuit.samples;
   const rCount = samples.length;
-  const rPos = new Float32Array((rCount + 1) * 4 * 3);
-  const rUv = new Float32Array((rCount + 1) * 4 * 2);
+  const rPos = new Float32Array((rCount + 1) * 6 * 3);
+  const rUv = new Float32Array((rCount + 1) * 6 * 2);
   const rIdx: number[] = [];
 
   for (let i = 0; i <= rCount; i++) {
     const s = samples[i % rCount];
     const hw = s.halfWidth;
-    const offsets = [-(hw + 2.4), -hw, hw, hw + 2.4];
-    const us = [0.0, 0.04, 0.96, 1.0];
-    for (let c = 0; c < 4; c++) {
+    const offsets = [-(hw + 14.0), -(hw + 6.5), -hw, hw, hw + 6.5, hw + 14.0];
+    const us = [0.0, 0.03, 0.06, 0.94, 0.97, 1.0];
+    for (let c = 0; c < 6; c++) {
       const off = offsets[c];
       const vx = s.position.x + s.right.x * off;
       const vz = s.position.z + s.right.z * off;
-      const bankLift = off * Math.sin(s.bankAngle);
+      const bankLift = Math.max(-hw, Math.min(hw, off)) * Math.sin(s.bankAngle);
       const vy =
-        c === 0 || c === 3
-          ? s.position.y + bankLift - 1.35
-          : s.position.y + bankLift + (s.isGap ? -0.45 : 0.04);
-      const vi = i * 4 + c;
+        c === 0 || c === 5
+          ? s.position.y + bankLift - 18.0
+          : c === 1 || c === 4
+            ? s.position.y + bankLift - 0.35
+            : s.position.y + bankLift + (s.isGap ? -0.45 : 0.04);
+      const vi = i * 6 + c;
       rPos[vi * 3] = vx;
       rPos[vi * 3 + 1] = vy;
       rPos[vi * 3 + 2] = vz;
@@ -708,9 +721,9 @@ export function buildFrontierWorld(
     }
   }
   for (let i = 0; i < rCount; i++) {
-    const i0 = i * 4;
-    const i1 = (i + 1) * 4;
-    for (let c = 0; c < 3; c++) {
+    const i0 = i * 6;
+    const i1 = (i + 1) * 6;
+    for (let c = 0; c < 5; c++) {
       const a = i0 + c;
       const b = i0 + c + 1;
       const d = i1 + c;
@@ -789,10 +802,10 @@ export function buildFrontierWorld(
     circuit,
     positions: rPos,
     ringCount: rCount,
-    cols: 4,
+    cols: 6,
     closedSeamRepeated: true,
-    drivableColStart: 1,
-    drivableColEnd: 2,
+    drivableColStart: 2,
+    drivableColEnd: 3,
     skipGapRings: false,
     ringSearchRadius: 3,
   });
@@ -1100,18 +1113,20 @@ export function buildFrontierWorld(
   };
 
   // Hero 1: Blender Natural Sandstone Rock Arch spanning dead-straight over Alkali Oasis (-Z)!
-  loadHeroGlb('/models/frontier_canyon_arch.glb', 0, -11.5, -188, 0.0, 1.12);
-  addArchButtresses(0, -188, 0.0, 33.5);
-  registerCollider(-32, -188, 6.8, -12, 28, 'pillar', true);
-  registerCollider(32, -188, 6.8, -12, 28, 'pillar', true);
-  landmarks.push({ x: 0, z: -118, kind: 'arch' });
+  const s0Hw = samples[0].halfWidth;
+  const archHalfClear = s0Hw + 16.0;
+  loadHeroGlb('/models/frontier_canyon_arch.glb', 0, -11.5, -1880, 0.0, 1.48);
+  addArchButtresses(0, -1880, 0.0, archHalfClear + 8.0);
+  registerCollider(-archHalfClear - 6, -1880, 6.8, -12, 28, 'pillar', true);
+  registerCollider(archHalfClear + 6, -1880, 6.8, -12, 28, 'pillar', true);
+  landmarks.push({ x: 0, z: -1180, kind: 'arch' });
 
   // Hero 2: Blender Burning Refinery Complex at heart of expanded Northern Refinery Bowl!
-  const refX = 420;
-  const refZ = -340;
+  const refX = 4200;
+  const refZ = -3400;
   const refBaseY = sampleMeshHeight(refX, refZ);
-  loadHeroGlb('/models/frontier_refinery.glb', refX, refBaseY - 2.2, refZ, -0.45, 1.38);
-  registerCollider(refX, refZ, 20, -5, 68, 'structure');
+  loadHeroGlb('/models/frontier_refinery.glb', refX, refBaseY - 2.2, refZ, -0.45, 2.2);
+  registerCollider(refX, refZ, 32, -5, 110, 'structure');
   landmarks.push({ x: refX, z: refZ, kind: 'reactor' });
 
   // Hero 3: Blender Broken Suspension Bridge spanning across Black Canyon right after Bunker exit!
@@ -1123,16 +1138,16 @@ export function buildFrontierWorld(
     bridgeSmp.position.y - 10.5,
     bridgeSmp.position.z,
     bridgeYaw,
-    1.15
+    1.55
   );
   landmarks.push({ x: bridgeSmp.position.x, z: bridgeSmp.position.z, kind: 'arch' });
 
   // Hero 4: Blender Giant Scrapyard Tower framing Scrapyard Leap!
-  const towerX = -45;
-  const towerZ = 625;
-  loadHeroGlb('/models/frontier_scrap_tower.glb', towerX, sampleMeshHeight(towerX, towerZ) - 2.5, towerZ, 0.52, 1.24, (root) => {
+  const towerX = -450;
+  const towerZ = 6250;
+  loadHeroGlb('/models/frontier_scrap_tower.glb', towerX, sampleMeshHeight(towerX, towerZ) - 2.5, towerZ, 0.52, 2.0, (root) => {
     const lamp = new THREE.Mesh(
-      track(new THREE.SphereGeometry(1.05, 12, 10)),
+      track(new THREE.SphereGeometry(1.4, 12, 10)),
       track(new THREE.MeshBasicMaterial({ color: new THREE.Color(4.5, 1.8, 0.25) }))
     );
     lamp.position.set(0, 61.2, 0);
@@ -1140,29 +1155,32 @@ export function buildFrontierWorld(
     flareLights.push(lamp);
     const bp = new THREE.Group();
     bp.position.set(0, 61.2, 0);
-    const bl = new THREE.PointLight(0xff8e1a, 58, 175, 1.45);
+    const bl = new THREE.PointLight(0xff8e1a, 58, 260, 1.45);
     bp.add(bl);
     root.add(bp);
     beaconPivot = bp;
   });
-  registerCollider(towerX, towerZ, 12.5, -5, 68, 'structure');
+  registerCollider(towerX, towerZ, 20.0, -5, 110, 'structure');
   landmarks.push({ x: towerX, z: towerZ, kind: 'tower' });
 
-  // Hero 5: Blender War-Rig Fuel Tanker Wrecks (Alkali Oasis & Iron Graveyard!)
-  const tankerY = sampleMeshHeight(-27.5, -72);
-  loadHeroGlb('/models/frontier_tanker_wreck.glb', -27.5, tankerY - 0.85, -72, -0.35, 1.0, (root) => {
+  // Hero 5: Blender War-Rig Fuel Tanker Wrecks (Alkali Oasis & Iron Graveyard — strictly off asphalt!)
+  const tanker1X = -(s0Hw + 16.5);
+  const tanker1Z = -720;
+  const tankerY = sampleMeshHeight(tanker1X, tanker1Z);
+  loadHeroGlb('/models/frontier_tanker_wreck.glb', tanker1X, tankerY - 0.85, tanker1Z, -0.35, 1.15, (root) => {
     root.rotation.z = -0.05;
     root.rotation.x = 0.0;
   });
-  registerCollider(-27.5, -72, 5.2, -3, 6, 'structure', false);
+  registerCollider(tanker1X, tanker1Z, 5.8, -3, 6, 'structure', false);
 
   const gyTankSmp = circuit.getSampleAtS(circuit.totalLength * 0.555);
-  const gyTx = gyTankSmp.position.x + gyTankSmp.right.x * -24;
-  const gyTz = gyTankSmp.position.z + gyTankSmp.right.z * -24;
-  loadHeroGlb('/models/frontier_tanker_wreck.glb', gyTx, sampleMeshHeight(gyTx, gyTz) - 0.85, gyTz, 1.15, 1.08, (root) => {
+  const gyOff = -(gyTankSmp.halfWidth + 16.5);
+  const gyTx = gyTankSmp.position.x + gyTankSmp.right.x * gyOff;
+  const gyTz = gyTankSmp.position.z + gyTankSmp.right.z * gyOff;
+  loadHeroGlb('/models/frontier_tanker_wreck.glb', gyTx, sampleMeshHeight(gyTx, gyTz) - 0.85, gyTz, 1.15, 1.18, (root) => {
     root.rotation.z = 0.06;
   });
-  registerCollider(gyTx, gyTz, 5.6, -3, 6, 'structure', true);
+  registerCollider(gyTx, gyTz, 6.0, -3, 6, 'structure', false);
 
   // Second weathered Canyon Arch framing Iron Graveyard approach!
   const arch2Smp = circuit.getSampleAtS(circuit.totalLength * 0.506);
@@ -1173,9 +1191,9 @@ export function buildFrontierWorld(
     arch2Smp.position.y - 11.5,
     arch2Smp.position.z,
     arch2Yaw,
-    1.12
+    1.48
   );
-  addArchButtresses(arch2Smp.position.x, arch2Smp.position.z, arch2Yaw, 31.5);
+  addArchButtresses(arch2Smp.position.x, arch2Smp.position.z, arch2Yaw, arch2Smp.halfWidth + 24.0);
 
   // ── 5b. SECTOR 04 // INTERIOR BUNKER TUNNEL (Drive-through reinforced concrete arch vault!) ──
   const bunkerRanges = circuit.config.tunnelRanges ?? [];
@@ -1407,9 +1425,9 @@ export function buildFrontierWorld(
   const interiorGroup = new THREE.Group();
   interiorGroup.name = 'frontier_interior_pois';
 
-  // (A) Abandoned Helipad & Fuel Depot at (-215, -295)
-  const depotX = -215;
-  const depotZ = -295;
+  // (A) Abandoned Helipad & Fuel Depot at (-2150, -2950)
+  const depotX = -2150;
+  const depotZ = -2950;
   const depotY = sampleMeshHeight(depotX, depotZ);
   const depotGrp = new THREE.Group();
   depotGrp.position.set(depotX, depotY, depotZ);
@@ -1466,9 +1484,9 @@ export function buildFrontierWorld(
   interiorGroup.add(depotGrp);
   landmarks.push({ x: depotX, z: depotZ, kind: 'dome' });
 
-  // (B) Desert Radar Relay Array at (-240, 360)
-  const radX = -240;
-  const radZ = 360;
+  // (B) Desert Radar Relay Array at (-2400, 3600)
+  const radX = -2400;
+  const radZ = 3600;
   const radY = sampleMeshHeight(radX, radZ);
   const radGrp = new THREE.Group();
   radGrp.position.set(radX, radY, radZ);
@@ -1507,7 +1525,7 @@ export function buildFrontierWorld(
     const tFrac = 0.52 + (i / 20) * 0.085;
     const cs = circuit.getSampleAtS(circuit.totalLength * tFrac);
     const side = i % 2 === 0 ? -1 : 1;
-    const off = cs.halfWidth + 11.5 + contRng() * 14.0;
+    const off = cs.halfWidth + 16.5 + contRng() * 20.0;
     const cxP = cs.position.x + cs.right.x * side * off;
     const czP = cs.position.z + cs.right.z * side * off;
     const cyP = sampleMeshHeight(cxP, czP);
@@ -1528,14 +1546,14 @@ export function buildFrontierWorld(
 
   // (D) Packed Dirt Infield Rally Trail connecting Oasis <-> Depot <-> Refinery <-> Radar <-> Scrapyard!
   const trailNodes: Array<[number, number]> = [
-    [-215, -295],
-    [-40, -240],
-    [180, -290],
-    [420, -340],
-    [220, -40],
-    [120, 220],
-    [-240, 360],
-    [-45, 625],
+    [-2150, -2950],
+    [-400, -2400],
+    [1800, -2900],
+    [4200, -3400],
+    [2200, -400],
+    [1200, 2200],
+    [-2400, 3600],
+    [-450, 6250],
   ];
   const trailMat = track(
     new THREE.MeshStandardMaterial({
@@ -1690,7 +1708,8 @@ export function buildFrontierWorld(
   const gSteelMat = track(new THREE.MeshStandardMaterial({ map: rustAlb, normalMap: rustNrm, roughnessMap: rustRgh, color: 0x625a54, roughness: 0.72, metalness: 0.65 }));
   const gConcMat = track(new THREE.MeshStandardMaterial({ map: concAlb, normalMap: concNrm, roughness: 0.92, metalness: 0.02 }));
   const gLampMat = track(new THREE.MeshBasicMaterial({ color: new THREE.Color(4.2, 2.5, 0.75) }));
-  for (const sx of [-18.2, 18.2]) {
+  const gLegOff = s0Hw + 6.8;
+  for (const sx of [-gLegOff, gLegOff]) {
     const base = new THREE.Mesh(track(new THREE.BoxGeometry(3.2, 12.0, 3.2)), gConcMat);
     base.position.set(sx, -3.5, 0); // deeply anchored from y=-9.5 up to y=+2.5!
     base.castShadow = !isLight;
@@ -1702,7 +1721,7 @@ export function buildFrontierWorld(
     gantry.add(leg);
     registerCollider(sx, 0, 1.6, -2, 16, 'pillar', true);
   }
-  const beam = new THREE.Mesh(track(new THREE.BoxGeometry(42, 2.0, 1.5)), gSteelMat);
+  const beam = new THREE.Mesh(track(new THREE.BoxGeometry(gLegOff * 2 + 6, 2.0, 1.5)), gSteelMat);
   beam.position.set(0, 14.2, 0);
   beam.castShadow = !isLight;
   gantry.add(beam);
@@ -1781,9 +1800,10 @@ export function buildFrontierWorld(
   for (let i = 0; i < samples.length; i += 2) {
     const s = samples[i];
     if (isInsideTunnel(s.t)) continue;
+    if (Math.hypot(s.position.x - crossing.x, s.position.z - crossing.z) < crossing.halfWidth + 24) continue;
     for (const side of [-1, 1]) {
       if (rng() < 0.36) continue;
-      const off = s.halfWidth + 2.6 + rng() * 6.5;
+      const off = s.halfWidth + 8.5 + rng() * 18.0;
       const bx = s.position.x + s.right.x * side * off;
       const bz = s.position.z + s.right.z * side * off;
       const sc = 0.9 + Math.pow(rng(), 1.5) * 3.1;
@@ -1795,7 +1815,7 @@ export function buildFrontierWorld(
       bDummy.scale.set(sc * (0.9 + rng() * 0.4), sc * 0.75, sc * (0.85 + rng() * 0.4));
       bDummy.updateMatrix();
       bLists[(i + (side > 0 ? 1 : 0)) % 3].push(bDummy.matrix.clone());
-      if (sc > 1.8 && off > s.halfWidth + 3.2) {
+      if (sc > 1.8 && off > s.halfWidth + 9.5) {
         registerCollider(bx, bz, sc * 0.82, by - 1.5, by + sc * 1.1, 'rock', true);
       }
     }
@@ -1963,6 +1983,17 @@ export function buildFrontierWorld(
     boostZones.push({ id: `fr_boost_${idx}`, x: bx, y: by, z: bz, cooldown: 0, mesh: grp });
   });
 
+  // Streamed 2 km desert wasteland hero landmarks + GPU-instanced vistas across full 56.6 km Frontier loop
+  const sectorSet = buildSectorLandmarks({
+    circuit,
+    parent: worldRoot,
+    getRenderedY: sampleMeshHeight,
+    isLight,
+    registerCollider,
+  });
+  const frFrustum = new THREE.Frustum();
+  const frProjScreen = new THREE.Matrix4();
+
   // Return APEX ZERO GP WorldHandles contract cleanly (root + fog + backgroundHex enable atomic swaps!)
   return {
     root: worldRoot,
@@ -1973,7 +2004,7 @@ export function buildFrontierWorld(
     boostZones,
     colliders,
     landmarks,
-    worldRadius: 1260,
+    worldRadius: circuit.worldPlayableRadius,
     resolveSolidCollision,
     sampleGround,
     setFrameBoost: (mode: 'off' | 'balanced' | 'turbo' | 'max') => {
@@ -1984,10 +2015,18 @@ export function buildFrontierWorld(
       for (const sh of volumetricShafts) sh.visible = showVol;
       smokePts.visible = mode !== 'max';
     },
-    update: (time: number, cameraPos?: THREE.Vector3) => {
+    update: (time: number, cameraPos?: THREE.Vector3, _lodScale?: number, camera?: THREE.Camera) => {
       sharedUniforms.uTime.value = time;
       if (cameraPos) {
         earthGroup.position.set(cameraPos.x, 0, cameraPos.z);
+      }
+      if (camera) {
+        camera.updateMatrixWorld();
+        frProjScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        frFrustum.setFromProjectionMatrix(frProjScreen);
+        sectorSet.update(time, cameraPos, frFrustum);
+      } else {
+        sectorSet.update(time, cameraPos, null);
       }
       if (beaconPivot) {
         beaconPivot.rotation.y = time * 2.2;
@@ -2008,6 +2047,7 @@ export function buildFrontierWorld(
         flareLight.dispose();
         flareLight = null;
       }
+      sectorSet.dispose();
       scene.remove(worldRoot);
       for (const d of disposables) d.dispose();
       disposables.length = 0;

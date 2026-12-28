@@ -1,6 +1,6 @@
 import type { BotProfile, DifficultyConfig, Quat, Vec3 } from '../game/types';
 import { PHYSICS_CONSTANTS, wrapAnglePi } from '../game/types';
-import type { CraterCircuit } from '../track/circuit';
+import { TRACK_SCALE, type CraterCircuit } from '../track/circuit';
 import type { GroundHitOut, GroundSamplerFn } from '../track/meshRaycaster';
 import type { OpponentController, OpponentState, OpponentUpdateContext } from './OpponentController';
 
@@ -76,6 +76,16 @@ export class BotController implements OpponentController {
   private boosting = false;
   private braking = false;
   private drifting = false;
+  private drafting = false;
+  private draftTimer = 0;
+  private draftPassTimer = 0;
+  private draftPassSide = 1;
+  private driftCharge = 0;
+  private miniTurboTimer = 0;
+  private blockCooldown = 0;
+  private lastBlockSign = 0;
+  private isAce = false;
+  private aiIntent: 'race' | 'draft' | 'overtake' | 'block' | 'ram' | 'revenge' | 'overdrive' = 'race';
   private airborne = false;
   private steerAngle = 0;
   private wheelSpin = 0;
@@ -109,6 +119,10 @@ export class BotController implements OpponentController {
     this.difficulty = diff;
   }
 
+  public setAce(ace: boolean): void {
+    this.isAce = ace;
+  }
+
   public reset(position: Vec3, yaw: number, initialS: number): void {
     this.pos = { ...position };
     this.vel = { x: 0, y: 0, z: 0 };
@@ -123,10 +137,19 @@ export class BotController implements OpponentController {
     this.laneTimer = 0;
     this.revengeTimer = 0;
     this.revengeTargetId = null;
-    this.nitroCharge = this.archetype === 'nitro_addict' ? 100 : 45;
+    this.nitroCharge = this.archetype === 'nitro_addict' ? 100 : 50;
     this.boosting = false;
     this.braking = false;
     this.drifting = false;
+    this.drafting = false;
+    this.draftTimer = 0;
+    this.draftPassTimer = 0;
+    this.draftPassSide = this.profile.preferredLane >= 0 ? -1 : 1;
+    this.driftCharge = 0;
+    this.miniTurboTimer = 0;
+    this.blockCooldown = 0;
+    this.lastBlockSign = 0;
+    this.aiIntent = 'race';
     this.airborne = false;
     this.steerAngle = 0;
     this.wheelSpin = 0;
@@ -228,6 +251,9 @@ export class BotController implements OpponentController {
       this.revengeTimer = Math.max(0, this.revengeTimer - dt);
       if (this.revengeTimer === 0) this.revengeTargetId = null;
     }
+    if (this.miniTurboTimer > 0) this.miniTurboTimer = Math.max(0, this.miniTurboTimer - dt);
+    if (this.draftPassTimer > 0) this.draftPassTimer = Math.max(0, this.draftPassTimer - dt);
+    if (this.blockCooldown > 0) this.blockCooldown = Math.max(0, this.blockCooldown - dt);
 
     // Periodic lane personality decisions & mistakes
     this.laneTimer -= dt;
@@ -237,10 +263,12 @@ export class BotController implements OpponentController {
         this.targetLane = rnd * (surface.halfWidth * 0.75);
         this.laneTimer = 0.7 + Math.abs(rnd) * 1.1;
       } else if (this.archetype === 'clean_killer') {
-        // Takes optimal inside apex offset
-        const lookAhead = this.circuit.getSampleAtS(this.s + 55);
-        this.targetLane = clamp(-lookAhead.curvature * 140, -surface.halfWidth * 0.65, surface.halfWidth * 0.65);
-        this.laneTimer = 0.25;
+        // Late-apex racing line: wide entry, clip inside apex, unwind wide!
+        const entryAhead = this.circuit.getSampleAtS(this.s + 38 + this.speedMs * 0.45);
+        const apexAhead = this.circuit.getSampleAtS(this.s + 78 + this.speedMs * 0.7);
+        const curveBlend = apexAhead.curvature * 0.72 + entryAhead.curvature * 0.28;
+        this.targetLane = clamp(-curveBlend * 165 * TRACK_SCALE, -surface.halfWidth * 0.72, surface.halfWidth * 0.72);
+        this.laneTimer = 0.18;
       } else {
         this.targetLane = this.profile.preferredLane * surface.halfWidth * 0.55 + rnd * 2.2;
         this.laneTimer = 1.6 + Math.abs(rnd) * 1.4;
@@ -251,23 +279,26 @@ export class BotController implements OpponentController {
     if (this.mistakeTimer > 0) {
       this.mistakeTimer -= dt;
     } else if (
-      Math.abs(surface.curvature) > 0.004 &&
+      Math.abs(surface.curvature) > 0.004 / TRACK_SCALE &&
       hashNoise(ctx.raceTime * 3.1 + this.seedOffset * 2.3) > 1 - this.difficulty.botMistakeRate * (0.4 + this.profile.erraticness)
     ) {
       this.mistakeTimer = 0.6 + this.profile.erraticness * 0.6;
       this.mistakeBias = hashNoise(ctx.raceTime * 9.3 + this.seedOffset) * 5.0;
     }
 
-    // Rival awareness: aggressive ramming, proactive blocking, revenge hunting, & clean overtaking
+    // Tactical rival awareness: revenge hunt, ram lunge, defensive chop, slipstream draft, & slingshot overtake!
     let desiredLane = this.targetLane + (this.mistakeTimer > 0 ? this.mistakeBias : 0);
     let ramLunge = false;
     let tacticalIntercept = false;
+    let isDraftingNow = false;
+    this.aiIntent = 'race';
+
     for (const r of ctx.rivals) {
       if (r.id === this.id) continue;
       const dx = r.position.x - this.pos.x;
       const dz = r.position.z - this.pos.z;
       const dist = Math.hypot(dx, dz);
-      if (dist > 38 || dist < 0.2) continue;
+      if (dist > 64 || dist < 0.2) continue;
 
       const along = dx * surface.tangent.x + dz * surface.tangent.z;
       const side = dx * surface.right.x + dz * surface.right.z;
@@ -276,58 +307,107 @@ export class BotController implements OpponentController {
       // 1. Revenge / Aggressive Rammer door-slam & bumper-ram intercept!
       const isRevengeTarget = this.revengeTargetId === r.id;
       if (
-        (isRevengeTarget || (this.archetype === 'rammer' && (r.isPlayer || dist < 16))) &&
-        along > -4.5 &&
-        along < (isRevengeTarget ? 28 : 22) &&
-        Math.abs(side) < 11.5
+        (isRevengeTarget || (this.archetype === 'rammer' && (r.isPlayer || dist < 24))) &&
+        along > -5.5 &&
+        along < (isRevengeTarget ? 38 : 30) &&
+        Math.abs(side) < 13.5
       ) {
-        // Aim slightly past the rival's center when alongside to deliver a real side-swipe slam!
-        const slamLead = along > -3.5 && along < 6.5 ? Math.sign(side || 1) * 1.35 : 0;
+        const slamLead = along > -3.5 && along < 7.5 ? Math.sign(side || 1) * 1.45 : 0;
         desiredLane = rivalLat + slamLead;
-        ramLunge = along > 1.0 && along < 17 && Math.abs(side) < 4.8;
+        ramLunge = along > 1.0 && along < 22 && Math.abs(side) < 5.5;
         tacticalIntercept = true;
+        this.aiIntent = isRevengeTarget ? 'revenge' : 'ram';
         break;
       }
 
-      // 2. Blocker actively chops & mirrors faster chasing rival on straights & gentle curves!
+      // 2. Blocker proactively chops & mirrors faster chasing rival (with fair fake-out cooldown!)
       if (
         this.archetype === 'blocker' &&
         along < -1.5 &&
-        along > -32 &&
-        r.speed >= this.speedMs - 2.5 &&
-        Math.abs(surface.curvature) < 0.0075
+        along > -52 &&
+        r.speed >= this.speedMs - 3.5 &&
+        Math.abs(surface.curvature) < 0.0085
       ) {
-        desiredLane = clamp(
-          surface.lateralOffset + side * 0.88,
-          -surface.halfWidth * 0.68,
-          surface.halfWidth * 0.68
-        );
-        tacticalIntercept = true;
+        const blockSign = side >= 0 ? 1 : -1;
+        if (this.blockCooldown <= 0 || blockSign === this.lastBlockSign) {
+          if (this.lastBlockSign !== 0 && blockSign !== this.lastBlockSign) {
+            this.blockCooldown = 1.65; // fair counterplay window for fake-left, cut-right!
+          }
+          this.lastBlockSign = blockSign;
+          desiredLane = clamp(
+            surface.lateralOffset + side * 0.9,
+            -surface.halfWidth * 0.72,
+            surface.halfWidth * 0.72
+          );
+          tacticalIntercept = true;
+          this.aiIntent = 'block';
+          break;
+        }
+      }
+
+      // 3. Tactical Slipstream Drafting -> Slingshot Overtake pass!
+      if (
+        along > 7.5 &&
+        along < 60 &&
+        Math.abs(side) < 5.4 &&
+        this.speedMs > 28 &&
+        !this.airborne
+      ) {
+        if (this.draftPassTimer > 0 || along < 18.5) {
+          if (this.draftPassTimer <= 0) {
+            this.draftPassTimer = 1.45;
+            this.draftPassSide = rivalLat > 0 ? -1 : 1;
+          }
+          desiredLane = clamp(
+            rivalLat + this.draftPassSide * 6.8,
+            -surface.halfWidth * 0.76,
+            surface.halfWidth * 0.76
+          );
+          this.aiIntent = 'overtake';
+        } else {
+          desiredLane = rivalLat;
+          isDraftingNow = true;
+          this.aiIntent = 'draft';
+        }
         break;
       }
 
-      // 3. Clean overtake if blocked directly ahead
-      if (along > 3 && along < 19 && Math.abs(side) < 3.6) {
+      // 4. Clean overtake if blocked directly ahead
+      if (along > 3 && along < 24 && Math.abs(side) < 4.2) {
         desiredLane = clamp(
-          surface.lateralOffset + (side >= 0 ? -5.4 : 5.4),
-          -surface.halfWidth * 0.72,
-          surface.halfWidth * 0.72
+          surface.lateralOffset + (side >= 0 ? -6.2 : 6.2),
+          -surface.halfWidth * 0.74,
+          surface.halfWidth * 0.74
         );
+        this.aiIntent = 'overtake';
       }
     }
 
-    desiredLane = clamp(desiredLane, -surface.halfWidth * 0.78, surface.halfWidth * 0.78);
-    // Smooth lane transitions during cruising; crisp immediate response during tactical blocks & revenge intercepts!
-    if (tacticalIntercept || ramLunge || this.revengeTimer > 0) {
-      this.smoothedLane = desiredLane;
+    this.drafting = isDraftingNow;
+    if (isDraftingNow) {
+      this.draftTimer = Math.min(2.5, this.draftTimer + dt);
+      if (this.draftTimer >= 0.75) {
+        this.draftPassTimer = 1.4;
+        this.draftPassSide = surface.lateralOffset > 0 ? -1 : 1;
+        this.draftTimer = 0;
+        this.aiIntent = 'overtake';
+      }
     } else {
-      this.smoothedLane += (desiredLane - this.smoothedLane) * (1 - Math.exp(-5.0 * dt));
+      this.draftTimer = Math.max(0, this.draftTimer - dt * 1.4);
     }
 
-    // Compute look-ahead spline target
-    const lookDist = 20 + this.speedMs * 0.52;
+    desiredLane = clamp(desiredLane, -surface.halfWidth * 0.78, surface.halfWidth * 0.78);
+    // Smooth lane transitions during cruising; crisp immediate response during tactical blocks, drafts & revenge!
+    if (tacticalIntercept || ramLunge || this.revengeTimer > 0 || this.aiIntent === 'overtake') {
+      this.smoothedLane += (desiredLane - this.smoothedLane) * (1 - Math.exp(-16.0 * dt));
+    } else {
+      this.smoothedLane += (desiredLane - this.smoothedLane) * (1 - Math.exp(-6.0 * dt));
+    }
+
+    // Speed-scaled look-ahead spline target so supersonic bots read hairpins cleanly
+    const lookDist = 26 + this.speedMs * 0.62;
     const ahead = this.circuit.getSampleAtS(this.s + lookDist);
-    const farAhead = this.circuit.getSampleAtS(this.s + lookDist + 48);
+    const farAhead = this.circuit.getSampleAtS(this.s + lookDist + 65 + this.speedMs * 0.42);
     const tx = ahead.position.x + ahead.right.x * this.smoothedLane;
     const tz = ahead.position.z + ahead.right.z * this.smoothedLane;
 
@@ -347,16 +427,19 @@ export class BotController implements OpponentController {
       this.yaw = wrapAngle(this.yaw + turn * 0.25 * dt);
     }
 
-    // Subtle progressive rubber-banding (keeps pack tight & exciting without unfair snaps)
+    // Adaptive Pursuit Overdrive + fair progressive rubber-banding (exciting close duels!)
     const progDelta = this.progress - ctx.playerProgress; // positive = bot ahead of player
     const rubberBand = clamp(
-      -progDelta * 0.00011 * this.difficulty.rubberBandStrength * 10,
+      -progDelta * 0.00014 * this.difficulty.rubberBandStrength * 12,
       -0.085,
-      0.095
+      this.difficulty.id === 'warlord' ? 0.16 : this.difficulty.id === 'pro' ? 0.12 : 0.06
     );
+    const inOverdrive = progDelta < -180 && this.difficulty.id !== 'rookie' && !this.airborne;
+    if (inOverdrive && this.aiIntent === 'race') {
+      this.aiIntent = 'overdrive';
+    }
 
     // Personality-tuned late braking into corners!
-    // Nitro Addict, Wildcard & Rammer charge deeper before slamming brakes hard (tail-out dives).
     const lateBrakeFactor =
       this.archetype === 'nitro_addict' || this.archetype === 'wildcard'
         ? 0.56
@@ -368,28 +451,33 @@ export class BotController implements OpponentController {
     const nearCurve = Math.abs(ahead.curvature);
     const farCurve = Math.abs(farAhead.curvature) * lateBrakeFactor;
     const cornerSeverity = Math.max(nearCurve, farCurve);
-    const cornerLimit = clamp(1.0 - cornerSeverity * (118 - this.profile.cornerSkill * 40), 0.5, 1.0);
-    const mistakeSlow = this.mistakeTimer > 0 ? 0.85 : 1.0;
+    const cornerLimit = clamp(1.0 - cornerSeverity * TRACK_SCALE * (126 - this.profile.cornerSkill * 42), 0.56, 1.0);
+    const mistakeSlow = this.mistakeTimer > 0 ? 0.87 : 1.0;
 
     // Slight top-speed drag if heavily wrecked (damageStage 3)
     const dmgWear = this.damagePoints >= 84 ? 0.94 : 1.0;
 
-    // Nitro personality logic + revenge / ram lunge charge!
-    const isStraight = nearCurve < 0.0038 && Math.abs(yawDiff) < 0.24;
+    // Nitro personality logic + slingshot overtake + overdrive pursuit + revenge / ram lunge charge!
+    const isStraight = nearCurve < 0.0038 / TRACK_SCALE && Math.abs(yawDiff) < 0.24;
     const wantBoost =
       (this.archetype === 'nitro_addict' && isStraight && this.nitroCharge > 16) ||
-      (this.archetype === 'clean_killer' && ahead.section === 'earthrise_straight' && this.nitroCharge > 28) ||
-      (this.nitroCharge > 68 && isStraight && !this.airborne) ||
+      (this.archetype === 'clean_killer' && ahead.section === 'earthrise_straight' && this.nitroCharge > 24) ||
+      (this.nitroCharge > 60 && isStraight && !this.airborne) ||
+      (this.draftPassTimer > 0 && this.nitroCharge > 18 && isStraight) ||
+      (inOverdrive && isStraight && this.nitroCharge > 22) ||
       (ramLunge && this.nitroCharge > 14 && !this.airborne) ||
-      (this.revengeTargetId !== null && this.nitroCharge > 20 && nearCurve < 0.006);
+      (this.revengeTargetId !== null && this.nitroCharge > 18 && nearCurve < 0.006 / TRACK_SCALE);
 
-    this.boosting = wantBoost && this.nitroCharge > 2 && !this.airborne;
-    if (this.boosting) {
-      this.nitroCharge = Math.max(0, this.nitroCharge - 26 * dt);
+    this.boosting = (wantBoost && this.nitroCharge > 2 && !this.airborne) || this.miniTurboTimer > 0;
+    if (wantBoost && this.nitroCharge > 2 && !this.airborne) {
+      this.nitroCharge = Math.max(0, this.nitroCharge - 24 * dt);
     } else {
-      this.nitroCharge = Math.min(100, this.nitroCharge + (this.drifting ? 22 : 7.0) * dt);
+      const regen =
+        (this.drifting ? 26 : 8.5) + (this.drafting ? 18 : 0) + (inOverdrive ? 7 : 0);
+      this.nitroCharge = Math.min(100, this.nitroCharge + regen * dt);
     }
 
+    const draftBonus = this.drafting ? 11.5 : 0;
     const baseTarget =
       PHYSICS_CONSTANTS.baseTopSpeed *
       this.profile.baseSpeedFactor *
@@ -397,31 +485,50 @@ export class BotController implements OpponentController {
       (1 + rubberBand) *
       cornerLimit *
       mistakeSlow *
-      dmgWear;
+      dmgWear +
+      draftBonus;
     const targetSpeed = this.boosting
-      ? Math.max(baseTarget * 1.25, PHYSICS_CONSTANTS.boostTopSpeed * this.difficulty.botSpeedScale * 0.98)
+      ? Math.max(
+          baseTarget * 1.24,
+          PHYSICS_CONSTANTS.boostTopSpeed *
+            this.difficulty.botSpeedScale *
+            (this.miniTurboTimer > 0 ? 1.03 : 0.96)
+        )
       : baseTarget;
 
-    // Blend current forward velocity with heavy arcade traction
+    // Blend current forward velocity with supersonic arcade traction & corner-exit drift slingshot!
     const fwdX = -Math.sin(this.yaw);
     const fwdZ = -Math.cos(this.yaw);
 
     if (!this.airborne) {
-      const accel = this.boosting ? 34 : 21.5;
-      const brakeDecel = this.archetype === 'nitro_addict' || this.archetype === 'wildcard' ? 32 : 25;
+      const accel = (this.boosting ? 48 : 34) + (this.drafting ? 14 : 0) + (inOverdrive ? 6 : 0);
+      const brakeDecel = this.archetype === 'nitro_addict' || this.archetype === 'wildcard' ? 58 : 44;
       const currentForward = this.vel.x * fwdX + this.vel.z * fwdZ;
-      this.braking = currentForward > targetSpeed + 2.6;
-      const nextForward =
+      this.braking = currentForward > targetSpeed + 4.5;
+      let nextForward =
         currentForward < targetSpeed
           ? Math.min(targetSpeed, currentForward + accel * dt)
           : Math.max(targetSpeed, currentForward - brakeDecel * dt);
 
+      const wasDrifting = this.drifting;
       // Drift detection during aggressive cornering & late-braking dives
       const rightX = Math.cos(this.yaw);
       const rightZ = -Math.sin(this.yaw);
       const latVel = this.vel.x * rightX + this.vel.z * rightZ;
-      this.drifting = (Math.abs(yawDiff) > 0.25 || (this.braking && nearCurve > 0.0045)) && nextForward > 20;
-      const grip = this.drifting ? 3.1 : 6.8;
+      this.drifting =
+        (Math.abs(yawDiff) > 0.22 || (this.braking && nearCurve > 0.0042 / TRACK_SCALE)) &&
+        nextForward > 36;
+      if (this.drifting) {
+        this.driftCharge = Math.min(1, this.driftCharge + dt * 1.15);
+      } else if (wasDrifting && this.driftCharge >= 0.55) {
+        // Real bot drift-exit mini-turbo burst!
+        this.miniTurboTimer = Math.max(this.miniTurboTimer, 0.95);
+        nextForward += 11.5;
+        this.driftCharge = 0;
+      } else {
+        this.driftCharge = Math.max(0, this.driftCharge - dt * 1.4);
+      }
+      const grip = this.drifting ? 3.5 : 7.8;
       const newLat = latVel * Math.exp(-grip * dt);
 
       this.vel.x = fwdX * nextForward + rightX * newLat;
@@ -433,12 +540,12 @@ export class BotController implements OpponentController {
 
     // Clamp extreme velocities so multi-car pinches never tunnel through barriers
     const hSpd = Math.hypot(this.vel.x, this.vel.z);
-    if (hSpd > 80) {
-      const k = 80 / hSpd;
+    if (hSpd > 164) {
+      const k = 164 / hSpd;
       this.vel.x *= k;
       this.vel.z *= k;
     }
-    this.vel.y = clamp(this.vel.y, -32, 10.5);
+    this.vel.y = clamp(this.vel.y, -36, 12.2);
 
     // Integrate motion + lunar gravity (planted downforce off-jump)
     this.pos.x += this.vel.x * dt;
@@ -572,6 +679,10 @@ export class BotController implements OpponentController {
       damageStage: Math.min(3, Math.floor(this.damagePoints / 28)),
       braking: this.braking,
       revengeActive: this.revengeTargetId !== null && this.revengeTimer > 0,
+      drafting: this.drafting,
+      supersonic: this.speedMs * 3.6 >= PHYSICS_CONSTANTS.supersonicSpeedKmh,
+      isAce: this.isAce,
+      aiIntent: this.aiIntent,
     };
   }
 }

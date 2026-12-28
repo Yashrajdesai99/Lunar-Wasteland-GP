@@ -16,14 +16,14 @@ const FULL_THROTTLE: InputState = {
 describe('Expanded world terrain, mountain off-roading, and solid colliders', () => {
   it('exposes expanded playable radius and valid unit upward terrainNormalAt everywhere', () => {
     const circuit = new CraterCircuit();
-    assert.ok(circuit.worldPlayableRadius >= 1500, `Expected expanded radius >= 1500, got ${circuit.worldPlayableRadius}`);
+    assert.ok(circuit.worldPlayableRadius >= 15200, `Expected expanded radius >= 15200, got ${circuit.worldPlayableRadius}`);
 
     for (const [x, z] of [
       [0, -50],
-      [300, -200],
-      [900, 400],
-      [-1050, -600],
-      [1350, 100],
+      [3000, -2000],
+      [9000, 4000],
+      [-10500, -6000],
+      [13500, 1000],
     ]) {
       const n = circuit.terrainNormalAt(x, z);
       const len = Math.hypot(n.x, n.y, n.z);
@@ -33,7 +33,7 @@ describe('Expanded world terrain, mountain off-roading, and solid colliders', ()
 
     // Outer mountain foothills rise significantly above flat roadbed
     const flatH = circuit.terrainHeightAt(0, -50);
-    const foothillH = circuit.terrainHeightAt(circuit.terrainCenterX + 1250, circuit.terrainCenterZ);
+    const foothillH = circuit.terrainHeightAt(circuit.terrainCenterX + 12500, circuit.terrainCenterZ);
     assert.ok(foothillH > flatH + 25, `Expected outer mountains higher than roadbed (${flatH}), got ${foothillH}`);
   });
 
@@ -41,10 +41,10 @@ describe('Expanded world terrain, mountain off-roading, and solid colliders', ()
     const circuit = new CraterCircuit();
     const physics = new PlayerVehiclePhysics(circuit);
     physics.offRoadRoam = true;
-    physics.worldRadius = 1520;
+    physics.worldRadius = 15200;
 
     // Place car far outside the road shoulder onto open outer terrain slope
-    const tx = circuit.terrainCenterX + 950;
+    const tx = circuit.terrainCenterX + 9500;
     const tz = circuit.terrainCenterZ;
     const ty = circuit.terrainHeightAt(tx, tz);
     physics.reset({ x: tx, y: ty + 0.1, z: tz }, Math.PI / 2, 0); // heading -X downhill / toward center
@@ -58,7 +58,7 @@ describe('Expanded world terrain, mountain off-roading, and solid colliders', ()
     assert.ok(physics.state.pos.y >= actualGround - 0.15, 'Car must ride on mountain surface without sinking under terrain');
 
     // Outer worldRadius containment prevents escaping sculpted terrain
-    const farX = circuit.terrainCenterX + 1650;
+    const farX = circuit.terrainCenterX + 16500;
     physics.reset({ x: farX, y: circuit.terrainHeightAt(farX, tz), z: tz }, -Math.PI / 2, 0);
     physics.state.vel.x = 30;
     physics.step(1 / 60, FULL_THROTTLE, true);
@@ -73,7 +73,7 @@ describe('Expanded world terrain, mountain off-roading, and solid colliders', ()
     const circuit = new CraterCircuit();
     const physics = new PlayerVehiclePhysics(circuit);
     physics.offRoadRoam = true;
-    const dome = { x: 420, z: -200, r: 16 };
+    const dome = { x: 4200, z: -2000, r: 16 };
     physics.solidResolver = (x, _y, z, radius, out: SolidCollisionOut) => {
       const dx = x - dome.x;
       const dz = z - dome.z;

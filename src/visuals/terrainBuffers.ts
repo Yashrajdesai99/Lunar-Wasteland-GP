@@ -1,6 +1,6 @@
 import { Color } from 'three';
 import type { MapId } from '../game/types';
-import { CraterCircuit } from '../track/circuit';
+import { CraterCircuit, DEFAULT_TRACK_SAMPLES, TRACK_SCALE } from '../track/circuit';
 
 export interface LunarTerrainBufferJob {
   kind: 'lunarTerrain';
@@ -109,7 +109,7 @@ export function buildLunarTerrainBuffers(
   mapId: MapId,
   isSoftwareGl: boolean
 ): LunarTerrainBuffers {
-  const circuit = new CraterCircuit(480, mapId);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES, mapId);
   const pal = circuit.config.palette;
   const sunOff = circuit.config.sunOffset;
   const sunLen = Math.hypot(sunOff.x, sunOff.y, sunOff.z) || 1;
@@ -123,7 +123,7 @@ export function buildLunarTerrainBuffers(
   );
   const terrainCx = circuit.terrainCenterX;
   const terrainCz = circuit.terrainCenterZ;
-  const terrainSize = Math.max(3840, Math.ceil((mapSpan + 2600) / 320) * 320);
+  const terrainSize = Math.max(3840 * TRACK_SCALE, Math.ceil((mapSpan + 18000) / 1000) * 1000);
   const terrainSegs = isSoftwareGl ? 96 : 168;
   const rowLen = terrainSegs + 1;
   const vertCount = rowLen * rowLen;
@@ -153,17 +153,20 @@ export function buildLunarTerrainBuffers(
       const x = xLocal + terrainCx;
       const b = circuit.sampleTerrainBiome(x, z);
       let h = b.height;
-      if (b.roadDist <= b.trackEdge + 44) {
+      if (b.roadDist <= b.trackEdge + segSize * 1.35) {
         const qSafe = circuit.querySurface(x, z);
         const roadY =
           circuit.samples[qSafe.sampleIndex].position.y +
           Math.sin(qSafe.bankAngle) * Math.max(-qSafe.halfWidth, Math.min(qSafe.halfWidth, qSafe.lateralOffset));
-        const apronT = Math.max(0, Math.min(1, (b.roadDist - (b.trackEdge + 18)) / 26));
-        const maxBedY = (roadY - 1.35) * (1 - apronT) + h * apronT;
+        const innerFlat = b.trackEdge + segSize * 0.72;
+        const outerFade = Math.max(26, segSize * 0.63);
+        const apronT = Math.max(0, Math.min(1, (b.roadDist - innerFlat) / outerFade));
+        const smoothApron = apronT * apronT * (3 - 2 * apronT);
+        const maxBedY = (roadY - 2.6) * (1 - smoothApron) + h * smoothApron;
         h = Math.min(h, maxBedY);
       }
-      const over = Math.max(0, b.roadDist - (b.trackEdge + 8));
-      const offMask = Math.min(1, over / 28);
+      const over = Math.max(0, b.roadDist - (b.trackEdge + segSize * 0.72));
+      const offMask = Math.min(1, over / Math.max(28, segSize * 0.5));
       const smoothOff = offMask * offMask * (3 - 2 * offMask);
       if (smoothOff > 0.001) {
         if (b.rimFactor > 0.08 && b.rimFactor < 0.85) {
@@ -346,7 +349,7 @@ export function buildLunarTerrainBuffers(
 }
 
 export function buildMdxFloorBuffers(mapId: MapId, isLight: boolean): MdxFloorBuffers {
-  const circuit = new CraterCircuit(480, mapId);
+  const circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES, mapId);
   const crossing = circuit.config.streamCrossing ?? {
     x: 0,
     z: 0,

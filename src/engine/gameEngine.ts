@@ -44,7 +44,7 @@ import { BotController } from '../opponents/BotController';
 import { NetworkController } from '../opponents/NetworkController';
 import type { OpponentController } from '../opponents/OpponentController';
 import type { CarNetState, MultiplayerSession } from '../multiplayer/roomManager';
-import { CraterCircuit, EARTH_DIRECTION } from '../track/circuit';
+import { CraterCircuit, DEFAULT_TRACK_SAMPLES, EARTH_DIRECTION } from '../track/circuit';
 import {
   DEFAULT_VEHICLE_COLLIDER,
   PlayerVehiclePhysics,
@@ -258,7 +258,7 @@ export class LunarGameEngine {
   private readonly callbacks: GameEngineCallbacks;
 
   private mapId: MapId = 'crater_circuit';
-  private circuit: CraterCircuit = new CraterCircuit(480, 'crater_circuit');
+  private circuit: CraterCircuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES, 'crater_circuit');
   private cachedPois: MapPoi[] = getCircuitPois(this.circuit);
   private exploreMode = false;
   private mpActive = false;
@@ -437,8 +437,12 @@ export class LunarGameEngine {
   private launchToastTimer = 0;
   private toastText = '';
   private toastTimer = 0;
+  private perfectShiftTimer = 0;
   private shunts = 0;
   private overtakeCooldown = new Map<string, number>();
+  private botSonicCooldown = new Map<string, number>();
+  private dodgeCooldown = new Map<string, number>();
+  private aceBotId = '';
 
   // Rolling FPS monitor & adaptive quality tier hysteresis (120 FPS desktop / 60 FPS Android)
   private readonly isAndroid = typeof navigator !== 'undefined' && isAndroidDevice(navigator.userAgent);
@@ -659,7 +663,7 @@ export class LunarGameEngine {
     autostart: boolean;
   }): Promise<void> {
     this.mapId = opts.mapId ?? 'crater_circuit';
-    this.circuit = new CraterCircuit(this.mapId === 'frontier' ? 600 : 480, this.mapId);
+    this.circuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES, this.mapId);
     this.cachedPois = getCircuitPois(this.circuit);
     this.playerPhysics.setCircuit(this.circuit);
     const sunCfg = this.circuit.config.sunOffset;
@@ -770,7 +774,7 @@ export class LunarGameEngine {
     this.scene = new THREE.Scene();
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.35, 6800);
+    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.55, 42000);
 
     // Authentic Lunar Space PMREM Environment: pitch-black zenith space, blazing small Apollo
     // sun disc, luminous sapphire-blue Earthshine fill, and dim warm-ash regolith ground bounce
@@ -1933,7 +1937,12 @@ export class LunarGameEngine {
     this.launchToastTimer = 0;
     this.toastText = '';
     this.toastTimer = 0;
+    this.perfectShiftTimer = 0;
     this.shunts = 0;
+    this.overtakeCooldown.clear();
+    this.botSonicCooldown.clear();
+    this.dodgeCooldown.clear();
+    this.aceBotId = '';
     this.cameraTrauma = 0;
     this.shakeDirX = 0;
     this.shakeDirY = 1;
@@ -2003,7 +2012,7 @@ export class LunarGameEngine {
 
       // 2. Heavy terrain / canyon floor geometry in Web Worker
       this.transition.progress(trSeq, 'map', label, 28);
-      const nextCircuit = new CraterCircuit(mapId === 'frontier' ? 600 : 480, mapId);
+      const nextCircuit = new CraterCircuit(DEFAULT_TRACK_SAMPLES, mapId);
       const isMdx = nextCircuit.config.environment === 'mdx';
       const isFrontier = nextCircuit.config.environment === 'frontier';
       const [preTerrain, preMdxFloor] = isMdx
@@ -3539,6 +3548,24 @@ export class LunarGameEngine {
     }
   }
 
+  public shiftUp(): void {
+    if (this.phase !== 'playing' && this.phase !== 'countdown') return;
+    this.audio.unlock();
+    this.playerPhysics.requestShiftUp();
+  }
+
+  public shiftDown(): void {
+    if (this.phase !== 'playing' && this.phase !== 'countdown') return;
+    this.audio.unlock();
+    this.playerPhysics.requestShiftDown();
+  }
+
+  public toggleAutoGear(): void {
+    const auto = this.playerPhysics.toggleAutoGear();
+    this.showToast(auto ? 'GEARBOX: AUTO' : 'GEARBOX: MANUAL [Q/E]');
+    this.emitHud();
+  }
+
   public setTouchControl(key: keyof InputState, value: number | boolean): void {
     this.audio.unlock();
     if (key === 'throttle' || key === 'brake' || key === 'steer') {
@@ -3614,6 +3641,18 @@ export class LunarGameEngine {
     }
     if (e.code === 'KeyR' && this.phase === 'playing') {
       this.triggerReset();
+      return;
+    }
+    if (e.code === 'KeyG' && (this.phase === 'playing' || this.phase === 'countdown')) {
+      this.toggleAutoGear();
+      return;
+    }
+    if (e.code === 'KeyQ' && (this.phase === 'playing' || this.phase === 'countdown')) {
+      this.shiftDown();
+      return;
+    }
+    if (e.code === 'KeyE' && (this.phase === 'playing' || this.phase === 'countdown')) {
+      this.shiftUp();
       return;
     }
     if (e.code === 'KeyF') {
@@ -4008,6 +4047,7 @@ export class LunarGameEngine {
     this.simTime += frameDt;
     if (this.toastTimer > 0) this.toastTimer = Math.max(0, this.toastTimer - frameDt);
     if (this.launchToastTimer > 0) this.launchToastTimer = Math.max(0, this.launchToastTimer - frameDt);
+    if (this.perfectShiftTimer > 0) this.perfectShiftTimer = Math.max(0, this.perfectShiftTimer - frameDt);
     if (this.impactFlash > 0) this.impactFlash = Math.max(0, this.impactFlash - frameDt * 2.8);
     if (this.energyPulse > 0) this.energyPulse = Math.max(0, this.energyPulse - frameDt * 2.4);
 
@@ -4187,10 +4227,15 @@ export class LunarGameEngine {
     this.audioPayload.engineProfile = this.playerCarIsGlb ? 'rotary' : 'v8';
     this.audio.update(this.audioPayload);
 
-    // Render frame through cinematic post-processing pipeline
+    // Render frame through cinematic supersonic post-processing pipeline
     const targetBlur =
       this.phase === 'playing'
-        ? Math.min(1, Math.max(0, (ps.speedKmh - 85) / 140) * 0.58 + (ps.boosting ? 0.52 : 0))
+        ? Math.min(
+            1,
+            Math.max(0, (ps.speedKmh - 160) / 300) * 0.62 +
+              (ps.supersonic ? 0.24 : 0) +
+              (ps.boosting ? 0.44 : 0)
+          )
         : 0;
     this.blurStrength += (targetBlur - this.blurStrength) * (1 - Math.exp(-8 * frameDt));
     const targetBoostVis = this.phase === 'playing' && ps.boosting ? 1 : 0;
@@ -4557,31 +4602,94 @@ export class LunarGameEngine {
       this.playerPhysics.addBoost(dt * 10);
     }
 
-    // Live exhaust backfire pop on high-speed gear upshift & plasma spark spray under boost!
+    // Live exhaust backfire pop on high-speed gear upshift, dogbox shift clack & supersonic Mach vapor cone!
     const vfxActive =
       this.graphicsSettings.particles && this.graphicsSettings.particleQuality !== 'off';
-    if (vfxActive && ps.gearNum > this.lastGearNum && ps.speedMs > 12 && !ps.airborne) {
-      const bx = Math.sin(ps.yaw);
-      const bz = Math.cos(ps.yaw);
-      this.particles.emitGlowBurst(
-        ps.pos.x + bx * 2.25,
-        ps.pos.y + 0.56,
-        ps.pos.z + bz * 2.25,
-        7,
-        bx * 0.9,
-        bz * 0.9,
-        9,
-        0,
-        ps.groundY
-      );
-      this.energyPulse = Math.max(this.energyPulse, 0.24);
-    }
     if (ps.upshiftEvent) {
-      this.boostKick = Math.max(this.boostKick, 0.22);
-      this.landingFovSnap = Math.max(this.landingFovSnap, 1.05);
-      this.pulseGamepadRumble(0.12, 0.28, 55);
+      this.audio.playGearShiftClack(ps.gearNum, ps.perfectShiftEvent, false);
+      this.boostKick = Math.max(this.boostKick, ps.perfectShiftEvent ? 0.78 : 0.34);
+      this.landingFovSnap = Math.max(this.landingFovSnap, ps.perfectShiftEvent ? 2.4 : 1.35);
+      this.pulseGamepadRumble(ps.perfectShiftEvent ? 0.36 : 0.16, ps.perfectShiftEvent ? 0.58 : 0.32, ps.perfectShiftEvent ? 95 : 58);
+      if (ps.perfectShiftEvent) {
+        this.perfectShiftTimer = 0.85;
+        this.showToast('PERFECT SHIFT +NITRO');
+        this.energyPulse = Math.max(this.energyPulse, 0.68);
+      } else {
+        this.energyPulse = Math.max(this.energyPulse, 0.26);
+      }
+      if (vfxActive && !ps.airborne) {
+        const bx = Math.sin(ps.yaw);
+        const bz = Math.cos(ps.yaw);
+        this.particles.emitGlowBurst(
+          ps.pos.x + bx * 2.25,
+          ps.pos.y + 0.56,
+          ps.pos.z + bz * 2.25,
+          ps.perfectShiftEvent ? 18 : 9,
+          bx * 0.95,
+          bz * 0.95,
+          ps.perfectShiftEvent ? 16 : 10,
+          ps.perfectShiftEvent ? 1 : 0,
+          ps.groundY
+        );
+        if (ps.perfectShiftEvent) {
+          this.particles.emitSonicBurst(
+            ps.pos.x + bx * 2.35,
+            ps.pos.y + 0.62,
+            ps.pos.z + bz * 2.35,
+            -bx,
+            0.04,
+            -bz,
+            { colorHexA: 0x62d2d0, colorHexB: 0xffffff, maxScale: 7.4, life: 0.3, strength: 1.0 }
+          );
+        }
+      }
+    } else if (ps.downshiftEvent) {
+      this.audio.playGearShiftClack(ps.gearNum, false, true);
+      if (vfxActive && ps.speedMs > 28 && !ps.airborne) {
+        const bx = Math.sin(ps.yaw);
+        const bz = Math.cos(ps.yaw);
+        this.particles.emitGlowBurst(
+          ps.pos.x + bx * 2.25,
+          ps.pos.y + 0.54,
+          ps.pos.z + bz * 2.25,
+          6,
+          bx * 0.85,
+          bz * 0.85,
+          8,
+          0,
+          ps.groundY
+        );
+      }
     }
     this.lastGearNum = ps.gearNum;
+
+    if (ps.sonicBoomEvent) {
+      this.audio.playSonicBoom();
+      this.showToast('MACH 1 · SONIC BOOM');
+      this.boostKick = Math.max(this.boostKick, 1.42);
+      this.landingFovSnap = Math.max(this.landingFovSnap, 4.4);
+      this.energyPulse = Math.max(this.energyPulse, 1.0);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.42);
+      this.pulseGamepadRumble(0.76, 0.9, 175);
+      if (vfxActive) {
+        const fx = -Math.sin(ps.yaw);
+        const fz = -Math.cos(ps.yaw);
+        this.particles.emitSonicBurst(ps.pos.x - fx * 0.8, ps.pos.y + 1.05, ps.pos.z - fz * 0.8, fx, 0.04, fz, {
+          colorHexA: 0xffffff,
+          colorHexB: 0x8ef2ff,
+          maxScale: 15.5,
+          life: 0.52,
+          strength: 1.45,
+        });
+        this.particles.emitSonicBurst(ps.pos.x - fx * 2.6, ps.pos.y + 1.05, ps.pos.z - fz * 2.6, fx, 0.04, fz, {
+          colorHexA: 0x26d4ff,
+          colorHexB: 0xffffff,
+          maxScale: 12.2,
+          life: 0.42,
+          strength: 1.3,
+        });
+      }
+    }
 
     if (ps.driftTierUp === 1 || ps.driftTierUp === 2) {
       const isTier2 = ps.driftTierUp === 2;
@@ -4842,6 +4950,8 @@ export class LunarGameEngine {
       }
     }
 
+    let bestBotProg = -1e9;
+    let nextAceId = '';
     for (let i = 0; i < this.opponents.length; i++) {
       const op = this.opponents[i];
       const rp = this.racersProgress[i + 1];
@@ -4858,6 +4968,36 @@ export class LunarGameEngine {
         op.lap = rp.lap;
         op.checkpoint = rp.checkpointsPassed;
         op.progress = rp.progress;
+        if (rp.progress > bestBotProg) {
+          bestBotProg = rp.progress;
+          nextAceId = op.id;
+        }
+      }
+      // Nearby supersonic AI bots burst Mach vapor cones as they tear past!
+      const bCd = this.botSonicCooldown.get(op.id) ?? 0;
+      if (bCd > 0) {
+        this.botSonicCooldown.set(op.id, Math.max(0, bCd - dt));
+      } else if (vfxActive && st.supersonic) {
+        const bd = Math.hypot(st.position.x - ps.pos.x, st.position.z - ps.pos.z);
+        if (bd < 72) {
+          const bfx = -Math.sin(st.yaw);
+          const bfz = -Math.cos(st.yaw);
+          this.particles.emitSonicBurst(st.position.x, st.position.y + 1.0, st.position.z, bfx, 0.04, bfz, {
+            colorHexA: 0x62d2d0,
+            colorHexB: 0xffffff,
+            maxScale: 10.5,
+            life: 0.36,
+            strength: 1.05,
+          });
+          this.botSonicCooldown.set(op.id, 6.0);
+        }
+      }
+    }
+    this.aceBotId = nextAceId;
+    for (let i = 0; i < this.opponents.length; i++) {
+      const op = this.opponents[i];
+      if (op instanceof BotController) {
+        op.setAce(op.id === this.aceBotId);
       }
     }
 
@@ -4939,14 +5079,29 @@ export class LunarGameEngine {
       const dy = Math.abs(ps.pos.y - ost.position.y);
       const dist = Math.hypot(dx, dz);
 
-      // Reward close overtake with nitro boost!
+      // Reward close overtake & ACE bounty pass / ram dodge with nitro boost!
+      const isAceBot = op.id === this.aceBotId;
       const cd = this.overtakeCooldown.get(op.id) ?? 0;
       if (cd > 0) {
         this.overtakeCooldown.set(op.id, cd - dt);
-      } else if (dist > 3.2 && dist < 8.5 && ps.speedMs > ost.speedMs + 6 && dy < 3.0) {
-        this.playerPhysics.addBoost(8);
-        this.overtakeCooldown.set(op.id, 6.0);
-        this.showToast('CLOSE PASS +NITRO');
+      } else if (dist > 3.2 && dist < 10.0 && ps.speedMs > ost.speedMs + 6 && dy < 3.0) {
+        this.playerPhysics.addBoost(isAceBot ? 30 : 10);
+        this.overtakeCooldown.set(op.id, 6.5);
+        this.showToast(isAceBot ? 'ACE PASS! +30 NITRO' : 'CLOSE PASS +10 NITRO');
+      }
+      const dCd = this.dodgeCooldown.get(op.id) ?? 0;
+      if (dCd > 0) {
+        this.dodgeCooldown.set(op.id, dCd - dt);
+      } else if (
+        dist >= minSep + 0.3 &&
+        dist < 7.8 &&
+        dy < 2.6 &&
+        (ost.aiIntent === 'ram' || ost.aiIntent === 'revenge') &&
+        Math.abs(ps.speedMs - ost.speedMs) > 3.0
+      ) {
+        this.playerPhysics.addBoost(14);
+        this.dodgeCooldown.set(op.id, 5.5);
+        this.showToast('DODGED RAM! +14 NITRO');
       }
 
       if (dist < minSep && dy < 2.2 && dist > 0.001) {
@@ -4996,8 +5151,9 @@ export class LunarGameEngine {
         if (isShunt) {
           this.shunts += 1;
           this.energyPulse = Math.max(this.energyPulse, 1.0);
-          this.playerPhysics.addBoost(28);
-          this.showToast('SHUNT! +28 NITRO');
+          const shuntBonus = isAceBot ? 42 : 28;
+          this.playerPhysics.addBoost(shuntBonus);
+          this.showToast(isAceBot ? `ACE SHUNT! +${shuntBonus} NITRO` : `SHUNT! +${shuntBonus} NITRO`);
         }
       }
     }
@@ -5632,42 +5788,47 @@ export class LunarGameEngine {
     const rightX = Math.cos(camYaw);
     const rightZ = -Math.sin(camYaw);
 
-    // Decoupled longitudinal weight-transfer camera spring: pulls back on launch/shift/nitro, leans in under braking!
+    // Decoupled longitudinal weight-transfer camera spring: dramatic lunge on shift/launch/nitro, leans in under braking!
     const fInput = this.cachedFrameInput;
     const targetAccelLag =
-      (Math.max(0, fInput.throttle * (1 - Math.min(1, ps.speedMs / 62))) * 0.85 +
-        ps.shiftKick * 0.42 -
-        fInput.brake * Math.min(1, ps.speedMs / 24) * 0.92) *
+      (Math.max(0, fInput.throttle * (1 - Math.min(1, ps.speedMs / 135))) * 1.15 +
+        ps.shiftKick * 0.72 -
+        fInput.brake * Math.min(1, ps.speedMs / 44) * 1.08) *
       chaseWeight *
       motionScale;
-    this.camAccelLag += (targetAccelLag - this.camAccelLag) * (1 - Math.exp(-(targetAccelLag < this.camAccelLag ? 8.5 : 5.8) * dt));
+    this.camAccelLag += (targetAccelLag - this.camAccelLag) * (1 - Math.exp(-(targetAccelLag < this.camAccelLag ? 9.5 : 6.4) * dt));
     const effDist =
       this.camBlendDist +
       this.camAccelLag +
-      (this.boostKick * 0.96 * motionScale + this.boostVisual * 0.44) * chaseWeight;
+      (this.boostKick * 1.12 * motionScale + this.boostVisual * 0.56 + (ps.supersonic ? 0.34 : 0)) * chaseWeight;
 
     // Gentle outward apex camera lead opens visibility down the corner ahead
     const targetLatLead =
-      THREE.MathUtils.clamp(ps.driftSlipAngle * 4.8 + fInput.steer * Math.min(1, ps.speedMs / 32) * 0.65, -3.1, 3.1) *
+      THREE.MathUtils.clamp(ps.driftSlipAngle * 4.8 + fInput.steer * Math.min(1, ps.speedMs / 56) * 0.75, -3.1, 3.1) *
       chaseWeight;
     this.camLatLead += (targetLatLead - this.camLatLead) * (1 - Math.exp(-7.2 * dt));
     const airLift = (ps.airborne ? 0.62 : 0) * chaseWeight;
+    // Supersonic ground-hug drop dramatically intensifies road-rush sensation!
+    const sonicDrop =
+      ps.airborne
+        ? 0
+        : -Math.min(0.38, Math.max(0, (ps.speedKmh - 190) / 290) * 0.38) * chaseWeight * motionScale;
 
     // Velocity-blended apex look-ahead: glides eye smoothly into sweeping corners instead of snapping on steering taps
-    const speedBlend = THREE.MathUtils.clamp((ps.speedMs - 8) / 26, 0, 0.58) * chaseWeight;
-    const travelYaw = ps.speedMs > 5 ? Math.atan2(-ps.vel.x, -ps.vel.z) : ps.yaw;
+    const speedBlend = THREE.MathUtils.clamp((ps.speedMs - 14) / 56, 0, 0.58) * chaseWeight;
+    const travelYaw = ps.speedMs > 8 ? Math.atan2(-ps.vel.x, -ps.vel.z) : ps.yaw;
     const deltaTravel = wrapAnglePi(travelYaw - ps.yaw);
-    const aheadSmp = this.circuit.getSampleAtS(ps.s + 38);
+    const aheadSmp = this.circuit.getSampleAtS(ps.s + 52 + ps.speedMs * 0.28);
     const curveYaw = Math.atan2(-aheadSmp.tangent.x, -aheadSmp.tangent.z);
     const deltaCurve = wrapAnglePi(curveYaw - ps.yaw);
     const desiredLookYaw = ps.yaw + deltaTravel * speedBlend * 0.68 + THREE.MathUtils.clamp(deltaCurve, -0.45, 0.45) * 0.30 * speedBlend;
     const dLookYaw = wrapAnglePi(desiredLookYaw - this.camLookYaw);
-    this.camLookYaw = wrapAnglePi(this.camLookYaw + dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 22 : 9.2) * dt)));
+    this.camLookYaw = wrapAnglePi(this.camLookYaw + dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 22 : 9.6) * dt)));
 
     const hoodPitchLook = ps.airborne ? ps.airPitchOffset * 4.5 * this.camBlendHood : 0;
     this.camDesiredPos.set(
       ps.pos.x + backX * effDist + rightX * this.camLatLead,
-      ps.pos.y + this.camBlendHeight + airLift,
+      ps.pos.y + this.camBlendHeight + airLift + sonicDrop,
       ps.pos.z + backZ * effDist + rightZ * this.camLatLead
     );
     this.camLookAt.set(
@@ -5719,15 +5880,16 @@ export class LunarGameEngine {
     this.camera.position.y = Math.max(Math.max(camGround, actualCamGround) + 1.35, this.camSmoothY);
     this.camCurrentLook.lerp(this.camLookAt, 1 - Math.exp(-lookK * dt));
 
-    // Decaying trauma^2 directional impact shake + ultra-silky speed/boost vibration
+    // Decaying trauma^2 directional impact shake + visceral supersonic rumble & boost vibration
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.65);
-    const speedNorm = Math.min(1, ps.speedKmh / 190);
+    const speedNorm = Math.min(1, ps.speedKmh / 460);
     const traumaSq = this.cameraTrauma * this.cameraTrauma;
     const speedShake = ps.airborne
       ? 0
-      : Math.max(0, (ps.speedKmh - 92) / 115) * (ps.offTrack ? 0.12 : 0.036);
+      : Math.max(0, (ps.speedKmh - 190) / 280) * (ps.offTrack ? 0.14 : 0.056) +
+        (ps.supersonic ? 0.036 : 0);
     const curbBuzz = ps.airborne ? 0 : ps.curbRumble * 0.078;
-    const totalShake = (traumaSq * 0.56 + speedShake + curbBuzz + (ps.boosting ? 0.052 : 0)) * motionScale;
+    const totalShake = (traumaSq * 0.56 + speedShake + curbBuzz + (ps.boosting ? 0.068 : 0)) * motionScale;
 
     this.tmpVec.copy(this.camCurrentLook);
     if (totalShake > 0.002) {
@@ -5755,19 +5917,19 @@ export class LunarGameEngine {
     this.camera.up.copy(this.camUpVec);
     this.camera.lookAt(this.tmpVec);
 
-    // Non-linear speed-reactive FOV curve + boost ignition kick + landing compression snap
+    // Non-linear supersonic speed-reactive FOV curve + boost ignition kick + gear shift punch + landing snap
     this.landingFovSnap += (0 - this.landingFovSnap) * (1 - Math.exp(-9.0 * dt));
-    const speedFov = Math.pow(speedNorm, 1.32) * 14.5 * (this.reducedMotion ? 0.5 : 1.0);
+    const speedFov = Math.pow(speedNorm, 1.24) * 21.0 * (this.reducedMotion ? 0.5 : 1.0);
     const boostFov =
-      this.boostVisual * (this.reducedMotion ? 6.5 : 15.5) +
-      this.boostKick * (this.reducedMotion ? 0 : 4.2);
+      this.boostVisual * (this.reducedMotion ? 6.5 : 15.0) +
+      this.boostKick * (this.reducedMotion ? 0 : 4.8);
     const targetFov =
       this.camBlendFov +
       this.graphicsSettings.fovOffset +
       speedFov +
       boostFov +
       this.landingFovSnap * (this.reducedMotion ? 0.25 : 1.0);
-    const fovRate = ps.boosting ? 9.5 : 5.2;
+    const fovRate = ps.boosting || ps.supersonic ? 10.5 : 5.8;
     this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-fovRate * dt));
     this.camera.updateProjectionMatrix();
   }
@@ -5833,6 +5995,12 @@ export class LunarGameEngine {
     ];
 
     const rivalMarkers: HudSnapshot['rivalMarkers'] = [];
+    let closestRivalGapM: number | undefined;
+    let closestRivalLabel = '';
+    let closestRivalThreat = '';
+    let minAbsGap = 1e9;
+    const pFwdX = -Math.sin(ps.yaw);
+    const pFwdZ = -Math.cos(ps.yaw);
     if (this.camera && (this.phase === 'playing' || this.phase === 'countdown')) {
       const vw = this.container.clientWidth || window.innerWidth;
       const vh = this.container.clientHeight || window.innerHeight;
@@ -5842,8 +6010,30 @@ export class LunarGameEngine {
       for (let i = 0; i < this.opponents.length; i++) {
         const op = this.opponents[i];
         const st = this.cachedBotStates[i] ?? op.getState();
-        const dist = Math.hypot(st.position.x - ps.pos.x, st.position.z - ps.pos.z);
-        if (dist < 4.5 || dist > 95) continue;
+        const dx = st.position.x - ps.pos.x;
+        const dz = st.position.z - ps.pos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < minAbsGap && dist > 1.5 && dist < 180) {
+          minAbsGap = dist;
+          const along = dx * pFwdX + dz * pFwdZ;
+          closestRivalGapM = Math.round(along >= 0 ? dist : -dist);
+          closestRivalLabel = op.name.replace('THE ', '');
+          closestRivalThreat =
+            st.revengeActive
+              ? 'REVENGE'
+              : st.aiIntent === 'ram'
+                ? 'RAMMING'
+                : st.aiIntent === 'block'
+                  ? 'BLOCKING'
+                  : st.aiIntent === 'overdrive'
+                    ? 'OVERDRIVE'
+                    : st.aiIntent === 'draft'
+                      ? 'DRAFTING'
+                      : st.isAce
+                        ? 'ACE'
+                        : '';
+        }
+        if (dist < 4.5 || dist > 140) continue;
         this.tmpVec.set(st.position.x, st.position.y + 3.5, st.position.z);
         this.tmpVec.project(this.camera);
         if (
@@ -5862,6 +6052,8 @@ export class LunarGameEngine {
             sy: (-this.tmpVec.y * 0.5 + 0.5) * vh,
             dist: Math.round(dist),
             revenge: st.revengeActive,
+            intent: st.aiIntent,
+            isAce: st.isAce,
           });
         }
       }
@@ -5905,6 +6097,21 @@ export class LunarGameEngine {
       bestLapTime: pProg ? pProg.bestLap : null,
       speedKmh: Math.round(ps.speedKmh),
       gear: ps.gear,
+      gearNum: ps.gearNum,
+      engineRpm: ps.engineRpm,
+      autoGear: ps.autoGear,
+      supersonic: ps.supersonic,
+      machLevel: ps.machLevel,
+      shiftLight:
+        ps.engineRpm >= 0.94
+          ? 'redline'
+          : ps.engineRpm >= 0.78
+            ? 'optimal'
+            : ps.engineRpm >= 0.65
+              ? 'amber'
+              : 'off',
+      gearShiftPulse: ps.gearShiftPulse,
+      perfectShiftFlash: this.perfectShiftTimer > 0,
       boost: Math.round(ps.boost),
       boosting: ps.boosting,
       drifting: ps.drifting,
@@ -5937,6 +6144,9 @@ export class LunarGameEngine {
       altitudeM: Math.round(ps.pos.y),
       nearestLandmark,
       nearestLandmarkDist: Number.isFinite(nearestLandmarkDist) ? Math.round(nearestLandmarkDist) : 0,
+      closestRivalGapM,
+      closestRivalLabel,
+      closestRivalThreat,
       muted: this.audio.isMuted(),
       mpWaiting: this.mpActive && this.mpWaitingForSync,
       launchQuality: this.launchToastTimer > 0 ? this.launchQuality : '',

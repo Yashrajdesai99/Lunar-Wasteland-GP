@@ -81,12 +81,12 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     shortName: 'CRATER',
     subtitle: 'Scrap colony start, banked basalt bowl, canyon pinch & The Jump.',
     biomeLabel: 'BONE HIGHLANDS',
-    lengthLabel: '2.9 KM',
+    lengthLabel: '28.7 KM',
     difficultyTag: 'BALANCED',
     difficultyRank: 1,
-    laps: 3,
+    laps: 1,
     bankDeg: 18,
-    elevationM: 14,
+    elevationM: 25,
     accentHex: '#C75B21',
     secondaryHex: '#F2C200',
     sunColorHex: '#FFF4DF',
@@ -101,12 +101,12 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     shortName: 'CANYON',
     subtitle: 'Obsidian basin switchbacks, oxide S-gorge & high-speed Abyss Leap.',
     biomeLabel: 'VOLCANIC MARE',
-    lengthLabel: '3.1 KM',
+    lengthLabel: '31.3 KM',
     difficultyTag: 'TECHNICAL',
     difficultyRank: 3,
-    laps: 3,
+    laps: 1,
     bankDeg: 21,
-    elevationM: 18,
+    elevationM: 32,
     accentHex: '#E05A2B',
     secondaryHex: '#FF9E2C',
     sunColorHex: '#FFD2A0',
@@ -121,12 +121,12 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     shortName: 'TYCHO',
     subtitle: 'Silver alpine climbs, exposed ejecta spine & colossal Crater Vault.',
     biomeLabel: 'SILVER ALPINE',
-    lengthLabel: '3.1 KM',
+    lengthLabel: '30.5 KM',
     difficultyTag: 'AIRBORNE',
     difficultyRank: 2,
-    laps: 3,
+    laps: 1,
     bankDeg: 18,
-    elevationM: 27,
+    elevationM: 47,
     accentHex: '#7CC4FA',
     secondaryHex: '#F2C200',
     sunColorHex: '#F2F7FF',
@@ -141,12 +141,12 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     shortName: 'MARS',
     subtitle: 'Butterscotch dust haze, terracotta mesas, twin moons & Valles Leap.',
     biomeLabel: 'RED CANYON',
-    lengthLabel: '3.3 KM',
+    lengthLabel: '32.6 KM',
     difficultyTag: 'EXTREME',
     difficultyRank: 3,
-    laps: 3,
+    laps: 1,
     bankDeg: 21,
-    elevationM: 22,
+    elevationM: 39,
     accentHex: '#E86A33',
     secondaryHex: '#32D2F2',
     sunColorHex: '#FFD4A3',
@@ -161,12 +161,12 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     shortName: 'EUROPA',
     subtitle: 'Glacial ice plains, tholin fractures, Jupiter horizon & Geyser Vault.',
     biomeLabel: 'GLACIAL RIFT',
-    lengthLabel: '3.2 KM',
+    lengthLabel: '31.4 KM',
     difficultyTag: 'TECHNICAL',
     difficultyRank: 2,
-    laps: 3,
+    laps: 1,
     bankDeg: 19,
-    elevationM: 20,
+    elevationM: 35,
     accentHex: '#38BDF8',
     secondaryHex: '#D4ECFC',
     sunColorHex: '#EAF6FF',
@@ -181,12 +181,12 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     shortName: 'CANYON APEX',
     subtitle: 'Gantry Straight, Cliffside Sweep, Dust Devil Ridge, Apex Hairpin & Canyon S-Bends.',
     biomeLabel: 'MEXICO CANYON',
-    lengthLabel: '2.9 KM',
+    lengthLabel: '28.6 KM',
     difficultyTag: 'BALANCED',
     difficultyRank: 2,
-    laps: 3,
+    laps: 1,
     bankDeg: 18,
-    elevationM: 16,
+    elevationM: 28,
     accentHex: '#17B2C4',
     secondaryHex: '#E85A26',
     sunColorHex: '#FFE0B5',
@@ -199,14 +199,14 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
     planetLabel: 'FRONTIER',
     name: 'THE LAST FRONTIER',
     shortName: 'FRONTIER',
-    subtitle: 'Extended 5.7 km desert wasteland: Alkali Oasis, Burning Refinery, Interior Bunker Tunnel, Black Canyon bridge & Scrapyard Leap.',
+    subtitle: 'Extended 56.6 km desert wasteland: Alkali Oasis, Burning Refinery, Interior Bunker Tunnel, Black Canyon bridge & Scrapyard Leap.',
     biomeLabel: 'SCARRED WASTELAND',
-    lengthLabel: '5.7 KM',
+    lengthLabel: '56.6 KM',
     difficultyTag: 'EXTREME',
     difficultyRank: 3,
-    laps: 3,
+    laps: 1,
     bankDeg: 21,
-    elevationM: 26,
+    elevationM: 46,
     accentHex: '#D97A36',
     secondaryHex: '#F2C200',
     sunColorHex: '#FFE9C8',
@@ -702,11 +702,12 @@ export const BOT_PROFILES: readonly BotProfile[] = [
 export const PHYSICS_CONSTANTS = {
   fixedDt: 1 / 60,
   gravity: 5.5, // Tuned lunar sweet spot (~2s airtime on jump; real Moon = 1.62)
-  baseTopSpeed: 50.0, // 180 km/h (m/s)
-  boostTopSpeed: 64.0, // 230.4 km/h (m/s)
-  offTrackMaxSpeed: 29.0, // ~104 km/h penalty on loose regolith
-  reverseMaxSpeed: 15.0,
-  totalLaps: 3,
+  baseTopSpeed: 105.0, // 378 km/h (m/s) - calibrated for 10x scaled hyper-circuits
+  boostTopSpeed: 146.0, // 525.6 km/h (m/s) - overdrive nitro supersonic top end
+  supersonicSpeedKmh: 380.0, // Sound-barrier Mach cone / sonic boom threshold
+  offTrackMaxSpeed: 58.0, // ~208.8 km/h penalty on loose regolith
+  reverseMaxSpeed: 22.0,
+  totalLaps: 1,
   checkpointCount: 8,
   carRadius: 1.55,
   carLength: 4.9,
@@ -768,6 +769,14 @@ export interface HudSnapshot {
   bestLapTime: number | null;
   speedKmh: number;
   gear: string;
+  gearNum?: number;
+  engineRpm?: number;
+  autoGear?: boolean;
+  supersonic?: boolean;
+  machLevel?: number;
+  shiftLight?: 'off' | 'amber' | 'optimal' | 'redline';
+  gearShiftPulse?: number;
+  perfectShiftFlash?: boolean;
   boost: number; // 0..100
   boosting: boolean;
   drifting: boolean;
@@ -800,12 +809,25 @@ export interface HudSnapshot {
   altitudeM?: number;
   nearestLandmark?: string;
   nearestLandmarkDist?: number;
+  closestRivalGapM?: number;
+  closestRivalLabel?: string;
+  closestRivalThreat?: string;
   muted: boolean;
   mpWaiting?: boolean;
   launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL';
   launchRpm?: number; // 0..1 live rev needle during countdown sweet-spot launch
   impactFlash: number; // 0..1 red-rust ram flash
-  rivalMarkers: Array<{ id: string; label: string; color: string; sx: number; sy: number; dist: number; revenge?: boolean }>;
+  rivalMarkers: Array<{
+    id: string;
+    label: string;
+    color: string;
+    sx: number;
+    sy: number;
+    dist: number;
+    revenge?: boolean;
+    intent?: 'race' | 'draft' | 'overtake' | 'block' | 'ram' | 'revenge' | 'overdrive';
+    isAce?: boolean;
+  }>;
   minimapRacers: Array<{ id: string; name?: string; x: number; z: number; yaw: number; s?: number; color: string; isPlayer: boolean }>;
 }
 
