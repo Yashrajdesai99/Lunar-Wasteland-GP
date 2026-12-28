@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="56" viewBox="0 0 1280 56" role="img" aria-label="Scrolling technology ticker">
+<defs>
+  <linearGradient id="fade" x2="1">
+    <stop stop-color="#09090b"/>
+    <stop offset=".08" stop-color="#09090b" stop-opacity="0"/>
+    <stop offset=".92" stop-color="#09090b" stop-opacity="0"/>
+    <stop offset="1" stop-color="#09090b"/>
+  </linearGradient>
+  <clipPath id="c"><rect width="1280" height="56" rx="10"/></clipPath>
+</defs>
+<g clip-path="url(#c)">
+  <rect width="1280" height="56" fill="#0f0d0f"/>
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="3">
+    <g>
+      <animateTransform attributeName="transform" type="translate" values="0 0;-3000 0" dur="34s" repeatCount="indefinite"/>
+      <text x="0" y="34" fill="#ff6c70">THREE.JS R188<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="200" y="34" fill="#e9dfe0">WEBGL2<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="360" y="34" fill="#ff6c70">REACT 19<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="530" y="34" fill="#e9dfe0">TYPESCRIPT 7<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="740" y="34" fill="#ff6c70">VITE 8<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="890" y="34" fill="#e9dfe0">7 WORLDS<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="1070" y="34" fill="#ff6c70">56.6 KM FRONTIER<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="1310" y="34" fill="#e9dfe0">2 KM STREAMING<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="1540" y="34" fill="#ff6c70">16-TAP VOGEL<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="1745" y="34" fill="#e9dfe0">DUAL-LOBE SSS<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="1960" y="34" fill="#ff6c70">HDRI SKIES<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="2140" y="34" fill="#e9dfe0">7-SPEED GEARBOX<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="2370" y="34" fill="#ff6c70">PEERJS WEBRTC<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="2595" y="34" fill="#e9dfe0">WEB WORKERS<tspan fill="#f04444"> ◆</tspan></text>
+      <text x="2800" y="34" fill="#ff6c70">78/78 TESTS<tspan fill="#f04444"> ◆</tspan></text>
+      <g transform="translate(3000 0)">
+        <text x="0" y="34" fill="#ff6c70">THREE.JS R188<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="200" y="34" fill="#e9dfe0">WEBGL2<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="360" y="34" fill="#ff6c70">REACT 19<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="530" y="34" fill="#e9dfe0">TYPESCRIPT 7<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="740" y="34" fill="#ff6c70">VITE 8<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="890" y="34" fill="#e9dfe0">7 WORLDS<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="1070" y="34" fill="#ff6c70">56.6 KM FRONTIER<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="1310" y="34" fill="#e9dfe0">2 KM STREAMING<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="1540" y="34" fill="#ff6c70">16-TAP VOGEL<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="1745" y="34" fill="#e9dfe0">DUAL-LOBE SSS<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="1960" y="34" fill="#ff6c70">HDRI SKIES<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="2140" y="34" fill="#e9dfe0">7-SPEED GEARBOX<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="2370" y="34" fill="#ff6c70">PEERJS WEBRTC<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="2595" y="34" fill="#e9dfe0">WEB WORKERS<tspan fill="#f04444"> ◆</tspan></text>
+        <text x="2800" y="34" fill="#ff6c70">78/78 TESTS<tspan fill="#f04444"> ◆</tspan></text>
+      </g>
+    </g>
+  </g>
+  <rect width="1280" height="56" fill="url(#fade)"/>
+  <rect width="1280" height="1.5" fill="#f04444" opacity=".5"/>
+  <rect y="54.5" width="1280" height="1.5" fill="#f04444" opacity=".5"/>
+</g>
+<rect x=".5" y=".5" width="1279" height="55" rx="10" fill="none" stroke="#fff" stroke-opacity=".12"/>
+<style>@media(prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+</svg>

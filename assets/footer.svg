@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="176" viewBox="0 0 1280 176" role="img" aria-label="Built to race. Engineered to scale.">
+<defs>
+  <linearGradient id="fbg" x1="0" y1="0" x2="1" y2="1">
+    <stop stop-color="#0b0b0d"/>
+    <stop offset=".5" stop-color="#141013"/>
+    <stop offset="1" stop-color="#09090b"/>
+  </linearGradient>
+  <radialGradient id="fglow">
+    <stop stop-color="#f04444" stop-opacity=".24"/>
+    <stop offset="1" stop-color="#09090b" stop-opacity="0"/>
+  </radialGradient>
+  <clipPath id="fclip"><rect width="1280" height="176" rx="16"/></clipPath>
+</defs>
+<g clip-path="url(#fclip)">
+  <rect width="1280" height="176" fill="url(#fbg)"/>
+  <ellipse cx="640" cy="176" rx="520" ry="120" fill="url(#fglow)"/>
+  <path d="M220 176L640 52L1060 176M400 176L640 52L880 176M540 176L640 52L740 176" stroke="#f04444" stroke-opacity=".16" fill="none"/>
+  <g text-anchor="middle" font-family="Arial,Helvetica,sans-serif">
+    <text x="640" y="76" fill="#ff5d61" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" letter-spacing="4">LUNAR WASTELAND GP  /  SYSTEM 007</text>
+    <text x="640" y="122" fill="#f7f1f1" font-size="38" font-weight="800" letter-spacing="-1">Built to race. Engineered to scale<tspan fill="#f04444">.</tspan></text>
+    <text x="640" y="150" fill="#81777a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" letter-spacing="2.2">THREE.JS R188  ·  REACT 19  ·  TYPESCRIPT 7  ·  VITE 8</text>
+  </g>
+</g>
+<rect x=".5" y=".5" width="1279" height="175" rx="16" fill="none" stroke="#fff" stroke-opacity=".12"/>
+<path d="M16 42V16H42M1238 16H1264V42M16 134V160H42M1238 160H1264V134" fill="none" stroke="#f04444" stroke-width="1.6"/>
+<style>@media(prefers-reduced-motion:reduce){*{animation:none!important}}</style>
+</svg>
