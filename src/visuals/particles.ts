@@ -985,7 +985,8 @@ export class WastelandParticlePool {
           vColor = aColor;
           vAlpha = aAlpha;
           vMode = aMode;
-          gl_PointSize = clamp(aSize * (uScale / max(0.8, -mv.z)), 2.0, 68.0);
+          float maxPt = aMode < 0.5 ? 18.0 : aMode < 1.5 ? 9.5 : 28.0;
+          gl_PointSize = clamp(aSize * (uScale / max(0.8, -mv.z)), 1.2, maxPt);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -998,29 +999,26 @@ export class WastelandParticlePool {
           vec2 p = gl_PointCoord - 0.5;
           float r = length(p);
           if (r > 0.5) discard;
-          // Realistic turbulent combustion fire-tongues (mode 0) vs plasma (mode 1) & water (mode 2)!
+          // Smooth physical bokeh spark/ember glow (mode 0) — ZERO repeating starfish petals!
           float isWater = step(1.5, vMode);
           float isPlasma = step(0.5, vMode) * (1.0 - isWater);
           float isFire = 1.0 - step(0.5, vMode);
-          float ang = atan(p.y, p.x);
-          float flameTurb = 1.0 + isFire * (0.28 * sin(ang * 5.0 + r * 9.0) + 0.16 * cos(ang * 9.0 - r * 14.0));
-          float rf = r * mix(1.0, flameTurb, 0.72);
-          float core = exp(-rf * rf * mix(44.0, 22.0, isWater));
-          float halo = pow(clamp(1.0 - rf * 2.0, 0.0, 1.0), mix(2.25, 1.6, isWater));
+          float core = exp(-r * r * mix(64.0, 26.0, isWater));
+          float halo = exp(-r * r * mix(16.0, 9.0, isWater)) * pow(clamp(1.0 - r * 2.0, 0.0, 1.0), 1.35);
           float ringDist = (r - 0.24) / 0.055;
-          float shockRing = isPlasma * exp(-ringDist * ringDist) * 0.18;
-          // Restrict cross-flare strictly to electric plasma sparks so fire explosions never blind the camera
+          float shockRing = isPlasma * exp(-ringDist * ringDist) * 0.16;
+          // Restrict subtle cross-flare strictly to electric plasma sparks
           float crossGlint = isPlasma * (
-            exp(-abs(p.x) * 32.0) * exp(-abs(p.y) * 8.0) * 0.42
-            + exp(-abs(p.y) * 40.0) * exp(-abs(p.x) * 3.8) * 0.56
+            exp(-abs(p.x) * 32.0) * exp(-abs(p.y) * 8.0) * 0.36
+            + exp(-abs(p.y) * 40.0) * exp(-abs(p.x) * 3.8) * 0.48
           );
-          float energy = core * mix(0.82, 0.96, isPlasma) + halo * mix(0.24, 0.30, isWater) + crossGlint * 0.20 + shockRing * 0.35;
-          float maxAlpha = mix(0.42, 0.56, max(isPlasma, isWater));
+          float energy = core * mix(0.88, 0.96, isPlasma) + halo * mix(0.28, 0.34, isWater) + crossGlint * 0.18 + shockRing * 0.30;
+          float maxAlpha = mix(0.52, 0.60, max(isPlasma, isWater));
           float a = clamp(energy * vAlpha * uDensity, 0.0, maxAlpha);
           if (a < 0.008) discard;
-          // Deepen outer fire edges toward smoky ember crimson while keeping small core molten gold
-          vec3 fireCol = mix(vColor * vec3(0.72, 0.36, 0.16), vColor, clamp(core * 1.45, 0.0, 1.0));
-          vec3 col = mix(vColor * (0.68 + core * 0.72), fireCol * (0.65 + core * 0.65), isFire);
+          // Natural blackbody fire ember: pinpoint pale-gold heart fading cleanly to rich amber-crimson
+          vec3 fireCol = mix(vColor * vec3(0.75, 0.30, 0.10), vColor * vec3(1.18, 0.94, 0.68), clamp(core * 1.35, 0.0, 1.0));
+          vec3 col = mix(vColor * (0.72 + core * 0.68), fireCol, isFire);
           gl_FragColor = vec4(col, a);
         }
       `,
@@ -1146,7 +1144,7 @@ export class WastelandParticlePool {
     const baseQuadRadius = new Float32Array(streakCount * 6);
     for (let i = 0; i < streakCount; i++) {
       const ang = rand() * Math.PI * 2;
-      const rad = 4.6 + rand() * 14.0;
+      const rad = 11.5 + rand() * 13.0;
       const sd = rand();
       // Local unit quad centered on streak: x in [-0.5, 0.5] (width), y in [0, 1] (length along travel)
       const qv = [
@@ -1215,8 +1213,8 @@ export class WastelandParticlePool {
           vec3 ringDir = right * cos(aAngle) + up * sin(aAngle);
           vec3 tanDir = -right * sin(aAngle) + up * cos(aAngle);
 
-          float len = (2.6 + aSeed * 3.8) * (0.45 + uIntensity * 0.95 + uBoost * 1.15);
-          float width = (0.032 + aSeed * 0.028) * (1.0 + uBoost * 0.55);
+          float len = (1.8 + aSeed * 2.6) * (0.45 + uIntensity * 0.75 + uBoost * 0.75);
+          float width = (0.012 + aSeed * 0.010) * (1.0 + uBoost * 0.35);
 
           vec3 wp = uCamPos + fwd * zDist + ringDir * rad + tanDir * (position.x * width) - fwd * (position.y * len);
           vFade = smoothstep(0.0, 0.16, zCycle) * (1.0 - smoothstep(0.72, 1.0, zCycle));
@@ -1230,16 +1228,16 @@ export class WastelandParticlePool {
         varying float vFade;
         varying float vSeed;
         void main() {
-          float tip = smoothstep(0.0, 0.24, vUv.y) * smoothstep(1.0, 0.16, vUv.y);
-          float sd = (vUv.x - 0.5) * 3.1;
-          float core = exp(-sd * sd);
-          float hotCore = exp(-sd * sd * 6.5);
-          float a = tip * core * vFade * uIntensity * (0.42 + uBoost * 0.62);
-          if (a < 0.008) discard;
-          vec3 windCol = vec3(1.22, 1.12, 0.96);
-          vec3 plasmaCol = mix(vec3(0.28, 1.75, 3.15), vec3(2.85, 1.95, 0.68), step(0.62, vSeed));
-          vec3 col = mix(windCol, plasmaCol, clamp(uBoost * 0.95, 0.0, 1.0));
-          col += vec3(1.4, 1.5, 1.8) * hotCore * (0.45 + uBoost * 0.95);
+          float tip = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.22, vUv.y);
+          float sd = (vUv.x - 0.5) * 3.4;
+          float core = exp(-sd * sd * 1.4);
+          float hotCore = exp(-sd * sd * 8.0);
+          float a = tip * core * vFade * uIntensity * (0.14 + uBoost * 0.18);
+          if (a < 0.006) discard;
+          vec3 windCol = vec3(0.95, 0.92, 0.88);
+          vec3 plasmaCol = mix(vec3(0.32, 0.88, 1.38), vec3(1.15, 0.98, 0.78), step(0.68, vSeed));
+          vec3 col = mix(windCol, plasmaCol, clamp(uBoost * 0.65, 0.0, 1.0));
+          col += vec3(0.85, 0.92, 1.1) * hotCore * (0.22 + uBoost * 0.35);
           gl_FragColor = vec4(col, a);
         }
       `,
@@ -1385,15 +1383,15 @@ export class WastelandParticlePool {
     slot.swirlPhase = Math.random() * Math.PI * 2;
 
     if (kind === 'hoodSmoke') {
-      slot.baseSize = 2.8 + Math.random() * 1.25;
-      slot.grow = 10.6;
-      slot.baseAlpha = 0.56;
-      slot.gravity = -2.6;
-      slot.drag = 0.78;
-      slot.swirlAmp = 3.2;
+      slot.baseSize = 2.6 + Math.random() * 1.15;
+      slot.grow = 9.2;
+      slot.baseAlpha = 0.54;
+      slot.gravity = -2.2;
+      slot.drag = 0.92;
+      slot.swirlAmp = 2.8;
       slot.isDarkSmoke = 1.0;
-      slot.heatInit = Math.random() > 0.52 ? 0.58 : 0.16;
-      slot.heatDecay = 3.2;
+      slot.heatInit = Math.random() > 0.68 ? 0.38 : 0.08;
+      slot.heatDecay = 3.4;
       const tone = 0.11 + Math.random() * 0.07;
       this.dustColors[idx * 3] = tone * 1.08;
       this.dustColors[idx * 3 + 1] = tone * 0.98;
@@ -1574,17 +1572,18 @@ export class WastelandParticlePool {
       this.glowCursor = (gi + 1) % this.maxGlowSparks;
       s.active = true;
       s.age = 0;
-      s.life = mode === 2 ? 0.42 + Math.random() * 0.38 : 0.24 + Math.random() * 0.46;
-      s.x = x + (Math.random() - 0.5) * 0.45;
-      s.y = y + (Math.random() - 0.5) * 0.3;
-      s.z = z + (Math.random() - 0.5) * 0.45;
-      const cone = mode === 1 ? 8 + Math.random() * 14 : 4 + Math.random() * 10;
-      s.vx = dirX * cone + (Math.random() - 0.5) * spread;
-      s.vy = (mode === 2 ? 4.2 : 3.2) + Math.random() * (spread * 0.55);
-      s.vz = dirZ * cone + (Math.random() - 0.5) * spread;
-      s.baseSize = mode === 2 ? 0.72 + Math.random() * 0.65 : mode === 1 ? 0.82 + Math.random() * 0.78 : 0.62 + Math.random() * 0.85;
-      s.gravity = mode === 2 ? 12.2 : mode === 1 ? 4.2 : 11.4;
-      s.drag = mode === 1 ? 2.1 : 1.05;
+      s.life = mode === 2 ? 0.42 + Math.random() * 0.38 : mode === 1 ? 0.16 + Math.random() * 0.24 : 0.24 + Math.random() * 0.46;
+      s.x = x + (Math.random() - 0.5) * (mode === 1 ? 0.28 : 0.45);
+      s.y = y + (Math.random() - 0.5) * (mode === 1 ? 0.18 : 0.3);
+      s.z = z + (Math.random() - 0.5) * (mode === 1 ? 0.28 : 0.45);
+      const cone = mode === 1 ? 14 + Math.random() * 14 : 2.5 + Math.random() * 5.8;
+      const effSpread = mode === 1 ? Math.min(spread, 4.2) : mode === 0 ? Math.min(spread, 10.5) : spread;
+      s.vx = dirX * cone + (Math.random() - 0.5) * effSpread;
+      s.vy = (mode === 2 ? 4.2 : mode === 0 ? 1.8 : 0.45) + Math.random() * (effSpread * (mode === 1 ? 0.32 : mode === 0 ? 0.42 : 0.55));
+      s.vz = dirZ * cone + (Math.random() - 0.5) * effSpread;
+      s.baseSize = mode === 2 ? 0.72 + Math.random() * 0.65 : mode === 1 ? 0.07 + Math.random() * 0.07 : 0.14 + Math.random() * 0.18;
+      s.gravity = mode === 2 ? 12.2 : mode === 1 ? 2.8 : 16.0;
+      s.drag = mode === 1 ? 2.8 : mode === 0 ? 1.95 : 1.05;
       s.groundY = groundY;
       s.restitution = mode === 2 ? 0.15 : 0.46;
       s.mode = mode;
@@ -1658,15 +1657,15 @@ export class WastelandParticlePool {
     // Offset burst outward along impact normal so fire & smoke frame the car rather than blinding it
     const ox = x + nx * (isShunt ? 1.4 : 0.7);
     const oz = z + nz * (isShunt ? 1.4 : 0.7);
-    this.emitSparks(ox, y, oz, isShunt ? 36 : 22, nx, nz, groundY);
+    this.emitSparks(ox, y, oz, isShunt ? 28 : 16, nx, nz, groundY);
     this.emitGlowBurst(
       ox,
       y + 0.15,
       oz,
-      isShunt ? 16 : 10,
-      nx * 0.7,
-      nz * 0.7,
-      isShunt ? 19 : 13,
+      isShunt ? 10 : 6,
+      nx * 0.65,
+      nz * 0.65,
+      isShunt ? 11 : 8,
       0,
       groundY
     );
@@ -1810,9 +1809,9 @@ export class WastelandParticlePool {
       const rightZ = -Math.sin(yaw);
       const backX = Math.sin(yaw);
       const backZ = Math.cos(yaw);
-      const halfSpan = 0.72;
-      const yOff = 0.46;
-      const zBack = 2.42;
+      const halfSpan = 0.90;
+      const yOff = 0.58;
+      const zBack = 3.02;
       const h = this.ribbonHead;
       this.ribbonLeftX[h] = carX - rightX * halfSpan + backX * zBack;
       this.ribbonLeftY[h] = carY + yOff;
@@ -1850,7 +1849,7 @@ export class WastelandParticlePool {
     const segs = this.ribbonSegs;
     let outIdx = 0;
     let anyVis = false;
-    const maxW = boosting ? 0.12 : drifting ? 0.085 : 0.045;
+    const maxW = boosting ? 0.052 : drifting ? 0.042 : 0.028;
 
     for (let side = 0; side < 2; side++) {
       const xs = side === 0 ? this.ribbonLeftX : this.ribbonRightX;
@@ -1884,7 +1883,7 @@ export class WastelandParticlePool {
           const cr = isCore ? r * 0.42 + 0.82 : r * 0.72;
           const cg = isCore ? g * 0.42 + 0.82 : g * 0.72;
           const cb = isCore ? b * 0.42 + 0.88 : b * 0.72;
-          const cMul = isCore ? 0.78 : 0.46;
+          const cMul = isCore ? 0.34 : 0.18;
           const c0r = cr * a0 * cMul;
           const c0g = cg * a0 * cMul;
           const c0b = cb * a0 * cMul;
@@ -2006,25 +2005,23 @@ export class WastelandParticlePool {
       this.sparkCursor = (this.sparkCursor + 1) % this.maxSparks;
       slot.active = true;
       slot.age = 0;
-      slot.life = 0.28 + Math.random() * 0.46;
+      slot.life = 0.24 + Math.random() * 0.38;
       slot.x = x;
       slot.y = y;
       slot.z = z;
-      const cone = 6 + Math.random() * 14;
-      slot.vx = dirX * cone + (Math.random() - 0.5) * 28;
-      slot.vy = 4.0 + Math.random() * 14.5;
-      slot.vz = dirZ * cone + (Math.random() - 0.5) * 28;
+      const cone = 2.8 + Math.random() * 6.4;
+      slot.vx = dirX * cone + (Math.random() - 0.5) * 13;
+      slot.vy = 1.6 + Math.random() * 5.2;
+      slot.vz = dirZ * cone + (Math.random() - 0.5) * 13;
       slot.groundY = groundY;
-      slot.restitution = 0.42 + Math.random() * 0.24;
-      slot.tailScale = 0.062 + Math.random() * 0.048;
-      slot.intensity = 0.92 + Math.random() * 0.36;
+      slot.restitution = 0.38 + Math.random() * 0.24;
+      slot.tailScale = 0.015 + Math.random() * 0.012;
+      slot.intensity = 0.90 + Math.random() * 0.34;
     }
     if (count > 0) this.sparkLive = true;
-    if (count >= 14) {
-      this.emitDebris(x, y, z, dirX * 5.5, 4.8, dirZ * 5.5, Math.min(6, Math.floor(count / 5)), groundY);
-      this.emitGlowBurst(x, y, z, Math.min(14, Math.floor(count * 0.55)), dirX * 0.4, dirZ * 0.4, 16, 0, groundY);
-    } else if (count >= 4) {
-      this.emitGlowBurst(x, y, z, Math.min(5, count), dirX * 0.3, dirZ * 0.3, 10, 0, groundY);
+    if (count >= 18) {
+      this.emitDebris(x, y, z, dirX * 5.0, 4.4, dirZ * 5.0, Math.min(6, Math.floor(count / 5)), groundY);
+      this.emitGlowBurst(x, y, z, Math.min(8, Math.floor(count * 0.3)), dirX * 0.35, dirZ * 0.35, 10, 0, groundY);
     }
   }
 
@@ -2193,24 +2190,38 @@ export class WastelandParticlePool {
           anySparkDirty = true;
           continue;
         }
-        s.vy -= 12.6 * dt;
+        s.vy -= 18.5 * dt;
+        const dragF = Math.exp(-2.6 * dt);
+        s.vx *= dragF;
+        s.vz *= dragF;
         s.x += s.vx * dt;
         s.y += s.vy * dt;
         s.z += s.vz * dt;
         if (s.y < s.groundY + 0.05 && s.vy < 0) {
           s.y = s.groundY + 0.05;
           s.vy *= -s.restitution;
-          const jitter = (Math.random() - 0.5) * 4.6;
-          s.vx = s.vx * 0.78 + jitter;
-          s.vz = s.vz * 0.78 - jitter * 0.7;
-          s.intensity = Math.min(1.4, s.intensity * 1.12);
+          const jitter = (Math.random() - 0.5) * 2.4;
+          s.vx = s.vx * 0.72 + jitter;
+          s.vz = s.vz * 0.72 - jitter * 0.7;
+          s.intensity = Math.min(1.28, s.intensity * 1.08);
         }
         const t = s.age / s.life;
         const fade = 1 - t;
-        const tailLen = s.tailScale * (0.72 + fade * 0.68);
-        const tx = s.x - s.vx * tailLen;
-        const ty = s.y - s.vy * tailLen;
-        const tz = s.z - s.vz * tailLen;
+        const rawTail = s.tailScale * (0.65 + fade * 0.55);
+        let dx = s.vx * rawTail;
+        let dy = s.vy * rawTail;
+        let dz = s.vz * rawTail;
+        // Hard-cap spark streak length in world space so close-up sparks stay crisp arcs, never screen laser lines!
+        const streakLen = Math.hypot(dx, dy, dz);
+        if (streakLen > 0.65) {
+          const clampK = 0.65 / streakLen;
+          dx *= clampK;
+          dy *= clampK;
+          dz *= clampK;
+        }
+        const tx = s.x - dx;
+        const ty = s.y - dy;
+        const tz = s.z - dz;
         const base = i * 6;
         this.sparkPositions[base] = s.x;
         this.sparkPositions[base + 1] = s.y;

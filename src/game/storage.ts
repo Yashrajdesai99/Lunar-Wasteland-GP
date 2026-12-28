@@ -3,8 +3,10 @@ import {
   FRAME_BOOST_MODES,
   GRAPHICS_PRESETS,
   MAP_IDS,
+  PLAYER_PAINTS,
   PLAYER_VEHICLES,
   QUALITY_TIERS,
+  type CarFinishSettings,
   type DrawDistanceLevel,
   type FpsCapOption,
   type FrameBoostMode,
@@ -14,6 +16,7 @@ import {
   type MapRecord,
   type ParticleQualityLevel,
   type PersistedSettings,
+  type PlayerPaintId,
   type PlayerVehicleId,
   type QualityTier,
   type ShadowQualityLevel,
@@ -75,6 +78,17 @@ function sanitizeGraphics(raw: unknown, fallbackPreset: GraphicsPresetMode): Gra
   };
 }
 
+function sanitizeCarFinish(raw: unknown): CarFinishSettings {
+  const fb = DEFAULT_SETTINGS.carFinish;
+  if (!raw || typeof raw !== 'object') return { ...fb };
+  const f = raw as Partial<CarFinishSettings>;
+  return {
+    rustLevel: clampNum(f.rustLevel, fb.rustLevel, 0, 1),
+    mudLevel: clampNum(f.mudLevel, fb.mudLevel, 0, 1),
+    glossLevel: clampNum(f.glossLevel, fb.glossLevel, 0, 1),
+  };
+}
+
 export function loadSettings(): PersistedSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -117,19 +131,21 @@ export function loadSettings(): PersistedSettings {
         parsed.difficulty === 'rookie' || parsed.difficulty === 'pro' || parsed.difficulty === 'warlord'
           ? parsed.difficulty
           : DEFAULT_SETTINGS.difficulty,
-      paint:
-        parsed.paint === 'rust' || parsed.paint === 'bone' || parsed.paint === 'obsidian'
-          ? parsed.paint
-          : DEFAULT_SETTINGS.paint,
+      paint: PLAYER_PAINTS.some((p) => p.id === parsed.paint)
+        ? (parsed.paint as PlayerPaintId)
+        : DEFAULT_SETTINGS.paint,
       vehicle: PLAYER_VEHICLES.some((v) => v.id === parsed.vehicle)
         ? (parsed.vehicle as PlayerVehicleId)
         : DEFAULT_SETTINGS.vehicle,
+      carFinish: sanitizeCarFinish(parsed.carFinish),
       quality,
       graphics: sanitizeGraphics(parsed.graphics, quality),
       muted: Boolean(parsed.muted),
       bestRaceTime: activeRec?.raceTime ?? (mapId === 'crater_circuit' ? legacyRace : null),
       bestLapTime: activeRec?.bestLap ?? (mapId === 'crater_circuit' ? legacyLap : null),
       bestRecordsByMap,
+      credits: Math.round(clampNum(parsed.credits, DEFAULT_SETTINGS.credits, 0, 99999999)),
+      driverLevel: Math.round(clampNum(parsed.driverLevel, DEFAULT_SETTINGS.driverLevel, 1, 999)),
     };
   } catch {
     return { ...DEFAULT_SETTINGS, graphics: { ...DEFAULT_SETTINGS.graphics } };

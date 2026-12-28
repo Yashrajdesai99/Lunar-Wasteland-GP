@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BotArchetype } from '../game/types';
 import type { ProceduralTexturePack } from '../visuals/textures';
+import {
+  DEFAULT_CAR_FINISH,
+  WORLD_MUD_PALETTES,
+  type CarFinishTuning,
+} from '../visuals/carMaterials';
 
 export interface WarCarRig {
   root: THREE.Group; // world position + yaw
@@ -164,7 +169,51 @@ export const CAR_ENV_UNIFORMS = {
   uCarGiIntensity: { value: CAR_ENV_PRESETS.lunar.giIntensity },
   uCarSsrIntensity: { value: CAR_ENV_PRESETS.lunar.ssrIntensity },
   uCarAoIntensity: { value: CAR_ENV_PRESETS.lunar.aoIntensity },
+  // World-synced tire mud, dust, and interactive car finish controls
+  uCarMudColor: { value: new THREE.Color(...WORLD_MUD_PALETTES.lunar.dryMud) },
+  uCarWetMudColor: { value: new THREE.Color(...WORLD_MUD_PALETTES.lunar.wetMud) },
+  uCarDustColor: { value: new THREE.Color(...WORLD_MUD_PALETTES.lunar.dust) },
+  uCarMudWetness: { value: WORLD_MUD_PALETTES.lunar.wetness },
+  uCarRustLevel: { value: DEFAULT_CAR_FINISH.rustLevel },
+  uCarMudLevel: { value: DEFAULT_CAR_FINISH.mudLevel },
+  uCarGlossLevel: { value: DEFAULT_CAR_FINISH.glossLevel },
+  // Live metallic paint override for ALL cars (including RX-7, VeilSide & MadMax stock liveries!)
+  uCarPaintTint: { value: new THREE.Color('#B84418') },
+  uCarPaintTintMix: { value: 0.0 },
 };
+
+/**
+ * Sets or clears a live metallic body-paint tint on stock GLB showcase cars (O(1), zero recompile).
+ * Pass mix=0 to restore the vehicle's authentic factory/stock livery.
+ */
+export function setCarPaintTint(hex: string | null, mixAmount = 0.86): void {
+  if (!hex || mixAmount <= 0.001) {
+    CAR_ENV_UNIFORMS.uCarPaintTintMix.value = 0.0;
+    return;
+  }
+  CAR_ENV_UNIFORMS.uCarPaintTint.value.set(hex);
+  CAR_ENV_UNIFORMS.uCarPaintTintMix.value = clamp01Car(mixAmount);
+}
+
+function clamp01Car(v: number): number {
+  return Number.isFinite(v) ? (v < 0 ? 0 : v > 1 ? 1 : v) : 0;
+}
+
+/**
+ * Updates shared car material finish uniforms (rust patina, tire mud & wet clay sheen,
+ * and clearcoat automotive reflection gloss) across ALL cars in O(1) with zero recompiles.
+ */
+export function setCarFinishTuning(tuning: Partial<CarFinishTuning>): void {
+  if (tuning.rustLevel !== undefined) {
+    CAR_ENV_UNIFORMS.uCarRustLevel.value = clamp01Car(tuning.rustLevel);
+  }
+  if (tuning.mudLevel !== undefined) {
+    CAR_ENV_UNIFORMS.uCarMudLevel.value = clamp01Car(tuning.mudLevel);
+  }
+  if (tuning.glossLevel !== undefined) {
+    CAR_ENV_UNIFORMS.uCarGlossLevel.value = clamp01Car(tuning.glossLevel);
+  }
+}
 
 function assignEnvColor(target: THREE.Color, val: string | number | THREE.Color | undefined): void {
   if (val === undefined) return;
@@ -195,6 +244,11 @@ export function setCarEnvironmentLighting(opts: CarEnvironmentLightingOptions): 
     CAR_ENV_UNIFORMS.uCarGiIntensity.value = p.giIntensity;
     CAR_ENV_UNIFORMS.uCarSsrIntensity.value = p.ssrIntensity;
     CAR_ENV_UNIFORMS.uCarAoIntensity.value = p.aoIntensity;
+    const mud = WORLD_MUD_PALETTES[opts.preset];
+    CAR_ENV_UNIFORMS.uCarMudColor.value.setRGB(mud.dryMud[0], mud.dryMud[1], mud.dryMud[2]);
+    CAR_ENV_UNIFORMS.uCarWetMudColor.value.setRGB(mud.wetMud[0], mud.wetMud[1], mud.wetMud[2]);
+    CAR_ENV_UNIFORMS.uCarDustColor.value.setRGB(mud.dust[0], mud.dust[1], mud.dust[2]);
+    CAR_ENV_UNIFORMS.uCarMudWetness.value = mud.wetness;
   }
   if (opts.sunDir) {
     const { x, y, z } = opts.sunDir;
@@ -1596,31 +1650,31 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
         color: new THREE.Color(bodyHex),
         map: textures.paintWearMap,
         normalMap: textures.paintWearNormal,
-        normalScale: new THREE.Vector2(0.42, 0.42),
+        normalScale: new THREE.Vector2(0.58, 0.58),
         roughnessMap: textures.paintWearRoughness,
         roughness: 1.0,
         metalnessMap: textures.paintWearMetalness,
         metalness: 1.0,
         aoMap: textures.paintWearAO,
-        aoMapIntensity: 0.68,
-        envMapIntensity: 1.06,
+        aoMapIntensity: 0.72,
+        envMapIntensity: 1.58,
       })
     : new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(bodyHex),
         map: textures.paintWearMap,
         normalMap: textures.paintWearNormal,
-        normalScale: new THREE.Vector2(0.42, 0.42),
+        normalScale: new THREE.Vector2(0.58, 0.58),
         roughnessMap: textures.paintWearRoughness,
         roughness: 1.0,
         metalnessMap: textures.paintWearMetalness,
         metalness: 1.0,
         aoMap: textures.paintWearAO,
-        aoMapIntensity: 0.68,
-        clearcoat: Math.max(ccAmt, 0.36),
-        clearcoatRoughness: Math.min(ccRough, 0.34),
-        specularIntensity: 0.68,
-        specularColor: new THREE.Color(0xf6ebda),
-        envMapIntensity: 1.12,
+        aoMapIntensity: 0.72,
+        clearcoat: Math.max(ccAmt, 0.92),
+        clearcoatRoughness: Math.min(ccRough, 0.085),
+        specularIntensity: 1.0,
+        specularColor: new THREE.Color(0xfff5e4),
+        envMapIntensity: 1.92,
       });
   if (!lightweight) {
     applyWeatheringShader(bodyMat, {
@@ -1805,10 +1859,10 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
   });
 
   const chromeMat = new THREE.MeshStandardMaterial({
-    color: 0xc8bfb2,
-    roughness: 0.28,
-    metalness: 0.88,
-    envMapIntensity: 1.32,
+    color: 0xd8d0c4,
+    roughness: 0.11,
+    metalness: 0.97,
+    envMapIntensity: 2.15,
   });
 
   const shockMat = new THREE.MeshStandardMaterial({
@@ -1872,31 +1926,39 @@ export function buildWarCar(opts: WarCarOptions): WarCarRig {
 
   const wheelMats = {
     tire: new THREE.MeshStandardMaterial({
-      color: 0x1c1814,
+      color: 0x181512,
+      map: textures.regolithMap,
       bumpMap: textures.regolithBump,
-      bumpScale: 0.055,
+      bumpScale: 0.09,
+      roughnessMap: textures.regolithRoughness,
       roughness: 0.94,
-      metalness: 0.04,
-      envMapIntensity: 0.30,
+      metalness: 0.03,
+      envMapIntensity: 0.42,
     }),
     lug: new THREE.MeshStandardMaterial({
-      color: 0x2c251f,
-      roughness: 0.98,
+      color: 0x3b2c1e,
+      bumpMap: textures.regolithBump,
+      bumpScale: 0.11,
+      roughness: 0.96,
       metalness: 0.02,
-      envMapIntensity: 0.25,
+      envMapIntensity: 0.34,
     }),
     rim: new THREE.MeshStandardMaterial({
-      color: 0x625040,
+      color: 0x735b46,
+      map: textures.rustPlateMap,
+      normalMap: textures.rustNormal,
+      normalScale: new THREE.Vector2(0.75, 0.75),
       roughnessMap: textures.rustRoughness,
-      roughness: 0.88,
-      metalness: 0.76,
-      envMapIntensity: 0.92,
+      roughness: 0.92,
+      metalnessMap: textures.rustMetalness,
+      metalness: 0.88,
+      envMapIntensity: 1.48,
     }),
     bead: new THREE.MeshStandardMaterial({
-      color: 0xa68a60,
-      roughness: 0.54,
-      metalness: 0.56,
-      envMapIntensity: 0.96,
+      color: 0xb09062,
+      roughness: 0.36,
+      metalness: 0.78,
+      envMapIntensity: 1.52,
     }),
     chrome: chromeMat,
     iron: darkIronMat,
@@ -3422,6 +3484,9 @@ transformed.z += (flagPrimary + flagSecondary) * flagDist + flagTipWhip;`
     lod1AndUp.push(...keptLod1);
   }
 
+  const VISUAL_SCALE = 1.25;
+  root.scale.setScalar(VISUAL_SCALE);
+
   // ── 14. Zero-GC Stateful Animation Closure ──
   let rattlePhase = 0;
   let dynamicPitch = -0.025;
@@ -3537,12 +3602,13 @@ transformed.z += (flagPrimary + flagSecondary) * flagDist + flagTipWhip;`
       chassis.rotation.x += dynamicPitch + dmgPitchShake;
 
       // Ground contact shadow & cobalt plasma ground glow flush on sand/road surface
-      contactShadow.position.y = Math.max(-14, groundYOffset + 0.075);
+      const localGroundOffset = groundYOffset / VISUAL_SCALE;
+      contactShadow.position.y = Math.max(-14 / VISUAL_SCALE, localGroundOffset + 0.075);
       const shadowScale = 1 + Math.min(1.6, Math.abs(groundYOffset) * 0.08);
       contactShadow.scale.setScalar(shadowScale);
       (contactShadow.material as THREE.MeshBasicMaterial).opacity = Math.max(0.14, 0.92 - Math.abs(groundYOffset) * 0.06);
 
-      boostGroundGlow.position.y = Math.max(-14, groundYOffset + 0.13);
+      boostGroundGlow.position.y = Math.max(-14 / VISUAL_SCALE, localGroundOffset + 0.13);
       const bGlowMat = boostGroundGlow.material as THREE.MeshBasicMaterial;
       bGlowMat.opacity = boostPower > 0.04 ? (0.36 + Math.sin(time * 48) * 0.08) * boostPower : 0.0;
       boostGroundGlow.visible = bGlowMat.opacity > 0.01;

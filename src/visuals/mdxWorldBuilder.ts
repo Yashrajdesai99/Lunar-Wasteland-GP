@@ -102,9 +102,9 @@ const MDX_CAUSTICS_GLSL = `
 const MDX_WORLD_LIGHT_GLSL = `
   vec3 mdxCanyonGI(vec3 N, vec3 albedo) {
     float skyHem = N.y * 0.5 + 0.5;
-    vec3 coolSky = vec3(0.11, 0.18, 0.28);
-    vec3 warmSand = vec3(0.32, 0.145, 0.058);
-    return albedo * mix(warmSand, coolSky, skyHem) * 0.38;
+    vec3 coolSky = vec3(0.14, 0.25, 0.42);
+    vec3 warmSand = vec3(0.35, 0.145, 0.052);
+    return albedo * mix(warmSand, coolSky, skyHem) * 0.42;
   }
   vec3 mdxFresnelRim(vec3 N, vec3 V, vec3 L, float strength) {
     float ndotv = clamp(dot(N, V), 0.0, 1.0);
@@ -150,6 +150,234 @@ function makeContactShadowTex(): THREE.CanvasTexture {
   ctx.fillRect(0, 0, 64, 64);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Generates crisp white/charcoal Horizon Festival sponsor barrier canvas texture
+function makeSponsorBarrierTex(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 1024;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#ece9e2';
+  ctx.fillRect(0, 0, 1024, 256);
+  ctx.fillStyle = '#182026';
+  ctx.fillRect(0, 0, 1024, 34);
+  ctx.fillRect(0, 222, 1024, 34);
+  ctx.fillStyle = '#17b2c4';
+  ctx.fillRect(0, 34, 1024, 14);
+  ctx.fillStyle = '#182026';
+  ctx.fillRect(42, 76, 104, 104);
+  ctx.fillStyle = '#ece9e2';
+  ctx.font = '900 72px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('H', 94, 132);
+  ctx.fillStyle = '#1a2026';
+  ctx.font = '900 74px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('HORIZON FESTIVAL', 176, 132);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Step 01 Geometry: craggy sheared stratified sandstone rock slab (replaces cylindrical pillars!)
+function buildCliffButtressGeometry(seed: number): THREE.BufferGeometry {
+  const rng = mulberry32(seed);
+  const g = new THREE.BoxGeometry(11.5, 29, 10.5, 6, 12, 5);
+  g.translate(0, 14.5, 0);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    const y = pos.getY(i);
+    let z = pos.getZ(i);
+    const hFrac = y / 29;
+    // Broad base tapering into stepped sandstone benches + vertical fracture fissures
+    const taper = 1.18 - hFrac * 0.42;
+    const ledge = Math.floor(hFrac * 7.0) * 0.045;
+    const nSlab = noise2(x * 0.26 + seed * 0.13, hFrac * 5.2);
+    const nCrack = noise2(z * 0.34 - seed * 0.07, hFrac * 3.8);
+    const shelf = 1.0 - ledge + Math.sin(hFrac * 24.0 + nSlab * 2.1) * 0.085;
+    x = x * taper * shelf * (0.84 + nCrack * 0.34) + (rng() - 0.5) * 0.35;
+    z = z * taper * shelf * (0.82 + nSlab * 0.36) + (rng() - 0.5) * 0.35;
+    pos.setX(i, x);
+    pos.setZ(i, z);
+  }
+  g.computeVertexNormals();
+  return g;
+}
+
+// Generates weathered checkered Start/Finish strip painted flush onto the dirt road
+function makeCheckeredLineTex(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  const cols = 16;
+  const rows = 4;
+  const cw = c.width / cols;
+  const ch = c.height / rows;
+  for (let r = 0; r < rows; r++) {
+    for (let col = 0; col < cols; col++) {
+      ctx.fillStyle = (r + col) % 2 === 0 ? 'rgba(240,234,220,0.88)' : 'rgba(30,28,26,0.78)';
+      ctx.fillRect(col * cw, r * ch, cw, ch);
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Generates black-and-yellow corner chevron warning board texture
+function makeChevronTex(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#181a1d';
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.fillStyle = '#f2c200';
+  ctx.beginPath();
+  ctx.moveTo(40, 18);
+  ctx.lineTo(132, 18);
+  ctx.lineTo(222, 128);
+  ctx.lineTo(132, 238);
+  ctx.lineTo(40, 238);
+  ctx.lineTo(130, 128);
+  ctx.closePath();
+  ctx.fill();
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Generates giant trackside Jumbotron live screen canvas
+function makeJumbotronTex(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#5a94c8');
+  grad.addColorStop(0.55, '#d6b48c');
+  grad.addColorStop(1, '#7c4424');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 512, 256);
+  ctx.fillStyle = '#141b22';
+  ctx.fillRect(0, 0, 512, 42);
+  ctx.fillStyle = '#17b2c4';
+  ctx.fillRect(0, 38, 512, 6);
+  ctx.fillStyle = '#e84a2a';
+  ctx.beginPath();
+  ctx.arc(28, 20, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f4f8fa';
+  ctx.font = '800 20px sans-serif';
+  ctx.fillText('LIVE · CANYON APEX CIRCUIT', 46, 27);
+  ctx.fillStyle = 'rgba(20,27,34,0.82)';
+  ctx.fillRect(0, 204, 512, 52);
+  ctx.fillStyle = '#f2c200';
+  ctx.font = '900 28px sans-serif';
+  ctx.fillText('HORIZON DIRT SERIES · 3 LAPS', 24, 239);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Builds LED race timing board texture hung beneath the APEX gantry bridge
+function makeLedBoardTex(label: string, value: string, accent: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#0e1318';
+  ctx.fillRect(0, 0, 512, 128);
+  ctx.strokeStyle = '#2e3842';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(4, 4, 504, 120);
+  ctx.fillStyle = accent;
+  ctx.font = '700 28px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, 256, 38);
+  ctx.fillStyle = '#fff5dc';
+  ctx.font = '900 58px monospace';
+  ctx.fillText(value, 256, 98);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// Builds a spiky desert agave rosette geometry (1-draw-call InstancedMesh trackside accent)
+function buildAgaveGeometry(): THREE.BufferGeometry {
+  const leafCount = 11;
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const idx: number[] = [];
+  for (let i = 0; i < leafCount; i++) {
+    const ring = i < 6 ? 0 : 1;
+    const ang = (i / (ring === 0 ? 6 : 5)) * Math.PI * 2 + ring * 0.62;
+    const tilt = ring === 0 ? 0.92 : 0.48;
+    const len = ring === 0 ? 1.38 : 1.08;
+    const w = ring === 0 ? 0.24 : 0.19;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const tx = -sa;
+    const tz = ca;
+    const b = pos.length / 3;
+    const dx = ca * Math.sin(tilt);
+    const dz = sa * Math.sin(tilt);
+    const dy = Math.cos(tilt);
+    pos.push(
+      tx * w, 0.02, tz * w,
+      -tx * w, 0.02, -tz * w,
+      dx * len * 0.55 + tx * w * 0.62, dy * len * 0.55 + 0.06, dz * len * 0.55 + tz * w * 0.62,
+      dx * len * 0.55 - tx * w * 0.62, dy * len * 0.55 + 0.06, dz * len * 0.55 - tz * w * 0.62,
+      dx * len, dy * len - 0.08, dz * len
+    );
+    const nx = ca * 0.35;
+    const ny = 0.88;
+    const nz = sa * 0.35;
+    for (let k = 0; k < 5; k++) norm.push(nx, ny, nz);
+    idx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2, b + 2, b + 3, b + 4);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+// Generates colorful Horizon Festival hot-air balloon striped gore texture
+function makeBalloonTex(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const stripes = ['#e65322', '#f4f0e6', '#169cb0', '#f2b824', '#222831', '#f4f0e6', '#c8352a', '#169cb0'];
+  const sw = c.width / stripes.length;
+  for (let i = 0; i < stripes.length; i++) {
+    ctx.fillStyle = stripes[i];
+    ctx.fillRect(i * sw, 0, sw + 1, c.height);
+  }
+  // Crisp white/dark equatorial festival band
+  ctx.fillStyle = '#181e24';
+  ctx.fillRect(0, 108, 256, 36);
+  ctx.fillStyle = '#1bc6da';
+  ctx.fillRect(0, 114, 256, 6);
+  ctx.fillRect(0, 132, 256, 6);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = THREE.RepeatWrapping;
   t.needsUpdate = true;
   return t;
 }
@@ -510,12 +738,20 @@ export function buildMdxWorld(
           float v = clamp(0.14 + pow(max(0.0, elev), 0.78) * 0.85, 0.02, 0.99);
 
           vec3 texCol = texture2D(uSkyMap, vec2(u, v)).rgb;
-          // Texture is SRGB-decoded -> linear; lift sunny sky slightly for crisp ACES highlights
-          vec3 col = texCol * 1.12;
-          // Add gentle animated solar corona pulse near the real sun direction
-          float sunHalo = pow(max(0.0, cosTheta), 18.0) * 0.24;
-          float sunCore = smoothstep(0.9980, 0.9995, cosTheta);
-          col += vec3(1.15, 0.68, 0.30) * sunHalo + vec3(2.1, 1.48, 0.88) * sunCore;
+          // Crisp bright Forza Horizon daylight sky: azure blue zenith + bright sunlit white cumulus!
+          vec3 dayBlue = mix(vec3(0.76, 0.80, 0.86), vec3(0.16, 0.48, 0.92), smoothstep(0.0, 0.58, elev));
+          float luma = dot(texCol, vec3(0.30, 0.44, 0.26));
+          float cloudMask = smoothstep(0.30, 0.66, luma);
+          vec3 crispCloud = mix(vec3(0.72, 0.76, 0.84), vec3(1.18, 1.15, 1.08), smoothstep(0.34, 0.74, luma));
+          vec3 clearSky = mix(texCol * 0.85, dayBlue, smoothstep(0.04, 0.46, elev) * 0.78);
+          vec3 col = mix(clearSky, crispCloud, cloudMask * 0.78);
+          // Warm golden horizon strip right above distant cliffs
+          col = mix(vec3(0.94, 0.82, 0.68), col, smoothstep(-0.02, 0.14, elev));
+          // Step 04: Tamed solar corona + subtle golden anamorphic sun-line lens streak
+          float sunHalo = pow(max(0.0, cosTheta), 26.0) * 0.14;
+          float sunCore = smoothstep(0.9985, 0.9996, cosTheta);
+          float streakH = exp(-abs(d.y - L.y) * 28.0) * pow(max(0.0, cosTheta), 8.0) * 0.12;
+          col += vec3(1.08, 0.86, 0.56) * sunHalo + vec3(2.2, 1.9, 1.35) * sunCore + vec3(1.15, 0.92, 0.62) * streakH;
 
           // Ground-hemisphere warm sand bounce so planar reflection/grazing cracks never sample black
           vec3 groundBounce = vec3(0.32, 0.13, 0.05);
@@ -739,23 +975,27 @@ export function buildMdxWorld(
         // Subtle cliff-foot contact AO darkening where valley walls sit on sand
         diffuseColor.rgb *= (1.0 - mdxTalus * 0.28);
 
-        // Distinct compacted darker racing groove down center lane for high-speed depth perception
-        float mdxGroove = 1.0 - smoothstep(0.06, 0.21, abs(vMdxRoadUv.x - 0.5));
-        float mdxTrackMarks = smoothstep(0.015, 0.055, abs(abs(vMdxRoadUv.x - 0.5) - 0.075));
-        diffuseColor.rgb *= (1.0 - mdxGroove * 0.24 - (1.0 - mdxTrackMarks) * 0.14);
+        // Grounded dusty packed-gravel racing soil (rich brown-ochre contrast, zero washed-out caramel!)
+        float mdxGroove = 1.0 - smoothstep(0.055, 0.22, abs(vMdxRoadUv.x - 0.5));
+        float mdxRutL = exp(-pow((vMdxRoadUv.x - 0.415) / 0.048, 2.0));
+        float mdxRutR = exp(-pow((vMdxRoadUv.x - 0.585) / 0.048, 2.0));
+        float mdxTrackMarks = clamp(mdxRutL + mdxRutR, 0.0, 1.0);
+        diffuseColor.rgb *= mix(0.84, 0.72, edgeMix) * (1.0 - mdxGroove * 0.20 - mdxTrackMarks * 0.24);
+        // Subtle crisp gravel speckle across compacted dirt lane
+        diffuseColor.rgb *= (1.0 + (mdxGrainN - 0.5) * 0.30 * mdxGrainFade);
 
-        // Painted weathered cream shoulder edge lines + dashed center speed ticks!
+        // Weathered dusty cream shoulder lines + subtle center dashes (authentic Horizon gravel look)
         float mdxShoulderDist = abs(mdxLatAbs - 0.305);
-        float mdxEdgeLine = (1.0 - smoothstep(0.008, 0.017, mdxShoulderDist)) * (0.68 + 0.32 * mdxMidN);
+        float mdxEdgeLine = (1.0 - smoothstep(0.008, 0.017, mdxShoulderDist)) * (0.48 + 0.38 * mdxMidN);
         float mdxDashPattern = step(0.54, fract(vMdxRoadUv.y * 1.45));
-        float mdxCenterDash = (1.0 - smoothstep(0.004, 0.009, abs(vMdxRoadUv.x - 0.5))) * mdxDashPattern * 0.55;
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.78, 0.62), max(mdxEdgeLine * 0.72, mdxCenterDash * 0.52));
+        float mdxCenterDash = (1.0 - smoothstep(0.004, 0.009, abs(vMdxRoadUv.x - 0.5))) * mdxDashPattern * 0.42;
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.76, 0.68, 0.56), max(mdxEdgeLine * 0.42, mdxCenterDash * 0.35));
 
-        // Alternating red/white painted desert rumble curb strips flanking the shoulder edges
-        float mdxCurbZone = (1.0 - smoothstep(0.018, 0.032, abs(mdxLatAbs - 0.335))) * (0.85 + 0.15 * mdxMidN);
+        // Weathered muted red/cream rumble curb strips dusted with sand
+        float mdxCurbZone = (1.0 - smoothstep(0.018, 0.032, abs(mdxLatAbs - 0.335))) * (0.72 + 0.28 * mdxMidN);
         float mdxCurbStripe = step(0.5, fract(vMdxRoadUv.y * 3.1));
-        vec3 mdxCurbCol = mix(vec3(0.76, 0.14, 0.09), vec3(0.90, 0.86, 0.78), mdxCurbStripe);
-        diffuseColor.rgb = mix(diffuseColor.rgb, mdxCurbCol, mdxCurbZone * 0.72);
+        vec3 mdxCurbCol = mix(vec3(0.58, 0.14, 0.10), vec3(0.78, 0.74, 0.66), mdxCurbStripe);
+        diffuseColor.rgb = mix(diffuseColor.rgb, mdxCurbCol, mdxCurbZone * 0.38);
 
         // Subtle warm-ochre to deep terracotta color variation so dry canyon sand never looks flat or plastic
         vec3 mdxDeepTerra = vec3(0.80, 0.70, 0.65);
@@ -763,19 +1003,19 @@ export function buildMdxWorld(
         vec3 mdxSandTint = mix(mdxDeepTerra, mdxWarmOchre, clamp(mdxMacroN * 0.70 + mdxMidN * 0.30, 0.0, 1.0));
         diffuseColor.rgb *= mdxSandTint;
 
-        // Domain-warped diagonal wind ripples (patched in/out organically, distance-faded to stay moire-free on iGPU)
-        float mdxRipplePhase = dot(mdxPW, vec2(0.58, 0.81)) * 1.85 + mdxMacroN * 2.8 + mdxPatchN * 1.5;
-        float mdxRWave = sin(mdxRipplePhase);
-        float mdxRipple = mdxRWave * 0.56 + (mdxRWave * mdxRWave - 0.5) * 0.18;
-        float mdxRippleMask = smoothstep(0.28, 0.72, mdxPatchN) * (0.42 + 0.58 * edgeMix);
-        diffuseColor.rgb *= (1.0 + vec3(1.06, 0.98, 0.88) * (mdxRipple * 0.17 * mdxRippleMask * mdxRippleFade));
+        // Step 02 PBR: Fine multi-scale loose gravel grit + compacted clay ridges (replaces uniform wavy ripples!)
+        float mdxGritFine = mdxNoise(mdxPW * 5.8 + vec2(mdxMidN * 1.4, -mdxPatchN * 1.1));
+        float mdxClump = smoothstep(0.32, 0.78, mdxPatchN * 0.55 + mdxMidN * 0.45);
+        float mdxShoulderGrit = smoothstep(0.18, 0.42, mdxLatAbs);
+        diffuseColor.rgb *= (1.0 + (mdxGritFine - 0.5) * 0.28 * mdxGrainFade + (mdxClump - 0.5) * 0.16 * mdxRippleFade);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.08, 1.01, 0.89), mdxShoulderGrit * mdxClump * 0.26);
 
         // Scattered dark iron-oxide / mineral gravel patches
-        float mdxMineral = smoothstep(0.56, 0.80, mdxPatchN * 0.62 + mdxMidN * 0.38);
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.46, 0.38, 0.33), mdxMineral * (0.36 + 0.24 * edgeMix));
+        float mdxMineral = smoothstep(0.54, 0.78, mdxPatchN * 0.60 + mdxMidN * 0.40);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.46, 0.37, 0.31), mdxMineral * (0.38 + 0.24 * edgeMix));
 
         // Fine sand grain & mid-scale soil clumping (zero shimmer far away)
-        diffuseColor.rgb *= (1.0 + (mdxMidN - 0.5) * 0.17 + (mdxGrainN - 0.5) * 0.22 * mdxGrainFade);
+        diffuseColor.rgb *= (1.0 + (mdxMidN - 0.5) * 0.19 + (mdxGrainN - 0.5) * 0.26 * mdxGrainFade);
 
         // Dark wet sand ring hugging the single shallow water crossing!
         vec2 sd = (vMdxPosW.xz - uStreamCenter) / uStreamHalfSize;
@@ -799,8 +1039,9 @@ export function buildMdxWorld(
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        // Break up sunlit flat road streak via granular roughness modulation, then wet glossy shoreline!
-        roughnessFactor = clamp(roughnessFactor + (mdxMidN - 0.5) * 0.09 + (mdxGrainN - 0.5) * 0.06 * mdxGrainFade + mdxTalus * 0.06, 0.70, 0.98);
+        // Distinct PBR roughness separation: compacted clay tire ruts (0.60) vs loose dusty gravel (0.95)
+        float mdxRutSmooth = clamp(exp(-pow((vMdxRoadUv.x - 0.415) / 0.055, 2.0)) + exp(-pow((vMdxRoadUv.x - 0.585) / 0.055, 2.0)), 0.0, 1.0);
+        roughnessFactor = clamp(mix(0.86 + (mdxMidN - 0.5) * 0.12 + mdxTalus * 0.09, 0.60 + (mdxGrainN - 0.5) * 0.10 * mdxGrainFade, mdxRutSmooth * 0.85), 0.54, 0.98);
         roughnessFactor = mix(roughnessFactor, 0.24, mdxWet * 0.90);
         roughnessFactor = mix(roughnessFactor, 0.84, mdxSubmerged * 0.42);`
       )
@@ -832,7 +1073,7 @@ export function buildMdxWorld(
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vMdxPosW, cameraPosition, uWaterY));`
       );
   };
-  floorMat.customProgramCacheKey = () => 'mdx-canyon-floor-v5-dlsss';
+  floorMat.customProgramCacheKey = () => 'mdx-canyon-floor-v7-aaa';
 
   const floorMesh = new THREE.Mesh(floorGeo, floorMat);
   floorMesh.receiveShadow = true;
@@ -894,10 +1135,10 @@ export function buildMdxWorld(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       normalMap: mdxTex.cliffNormal,
-      normalScale: new THREE.Vector2(0.72, 0.72),
-      roughness: 0.94,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughness: 0.92,
       metalness: 0.0,
-      envMapIntensity: 0.14,
+      envMapIntensity: 0.10,
       side: THREE.FrontSide,
     })
   );
@@ -957,17 +1198,19 @@ export function buildMdxWorld(
 
         vec3 texRaw = texture2D(uCliffMap, vec2(along * 0.016, sy * 0.026)).rgb;
         vec3 texWall = pow(max(texRaw, vec3(0.0)), vec3(2.2));
-        // Cohesive horizontal geological sandstone layers (zero stark white/black zebra stripes!)
-        float band1 = sin(sy * 0.22) * 0.5 + 0.5;
-        float band2 = sin(sy * 0.58 + 1.4) * 0.5 + 0.5;
-        float band3 = sin(sy * 1.15 + 0.7) * 0.5 + 0.5;
-        vec3 cRust   = vec3(0.24, 0.062, 0.022);
-        vec3 cOrange = vec3(0.42, 0.155, 0.052);
-        vec3 cTan    = vec3(0.36, 0.205, 0.095);
-        vec3 cUmber  = vec3(0.11, 0.042, 0.018);
-        vec3 strataCol = mix(cRust, cOrange, smoothstep(0.20, 0.80, band1));
-        strataCol = mix(strataCol, cTan, smoothstep(0.50, 0.92, band2) * 0.58);
-        strataCol = mix(strataCol, cUmber, smoothstep(0.76, 0.99, band3) * 0.42);
+        // Deep rich Monument Valley sedimentary sandstone layers + sharp crevice AO lines
+        float band1 = sin(sy * 0.28) * 0.5 + 0.5;
+        float band2 = sin(sy * 0.74 + 1.4) * 0.5 + 0.5;
+        float band3 = sin(sy * 1.65 + 0.7) * 0.5 + 0.5;
+        float ledgeCrevice = 1.0 - pow(max(0.0, sin(sy * 1.05 + strataWarp * 0.35)), 12.0) * 0.42;
+        vec3 cRust   = vec3(0.18, 0.044, 0.015);
+        vec3 cOrange = vec3(0.32, 0.112, 0.036);
+        vec3 cTan    = vec3(0.27, 0.148, 0.068);
+        vec3 cUmber  = vec3(0.068, 0.025, 0.011);
+        vec3 strataCol = mix(cRust, cOrange, smoothstep(0.22, 0.76, band1));
+        strataCol = mix(strataCol, cTan, smoothstep(0.50, 0.88, band2) * 0.52);
+        strataCol = mix(strataCol, cUmber, smoothstep(0.70, 0.97, band3) * 0.58);
+        strataCol *= ledgeCrevice;
 
         // Soft vertical weathering crevices + Hydraulic Erosion rainwater drainage gullies & desert varnish!
         float vf = abs(sin(along * 0.085 + cfNoise(vec2(along * 0.04, sy * 0.03)) * 2.1));
@@ -1022,13 +1265,13 @@ export function buildMdxWorld(
           ${getWorldSssProfile('mdx').distortion.toFixed(3)},
           ${getWorldSssProfile('mdx').power.toFixed(3)},
           ${getWorldSssProfile('mdx').wrap.toFixed(3)},
-          ${(getWorldSssProfile('mdx').intensity * 0.90).toFixed(3)}
+          ${(getWorldSssProfile('mdx').intensity * 0.34).toFixed(3)}
         );
-        gl_FragColor.rgb += mdxFresnelRim(cfN, cfV, cfL, 0.34 * cfRimFade);
+        gl_FragColor.rgb += mdxFresnelRim(cfN, cfV, cfL, 0.16 * cfRimFade);
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vCliffPosW, cameraPosition, uWaterY));`
       );
   };
-  cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v4-dlsss';
+  cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v5-horizon';
 
   // Helper using circuit's 2D spatial grid (only values < 14m matter; max halfWidth = 19.5m -> radius 36m is exact)
   const nearIdxTmp: number[] = [];
@@ -2083,7 +2326,7 @@ export function buildMdxWorld(
           float beam = across * along * viewFade * (0.48 + 0.52 * drift);
           float distFade = smoothstep(22.0, 56.0, length(cameraPosition - vWorldPos))
                          * (1.0 - smoothstep(240.0, 480.0, length(cameraPosition - vWorldPos)));
-          float a = beam * distFade * 0.22;
+          float a = beam * distFade * 0.07;
           if (a < 0.002) discard;
           vec3 gold = vec3(1.0, 0.78, 0.48);
           gl_FragColor = vec4(gold * a, a);
@@ -2122,7 +2365,7 @@ export function buildMdxWorld(
       map: mdxTex.dustWisp,
       color: 0xe3a870,
       transparent: true,
-      opacity: 0.24,
+      opacity: 0.09,
       depthWrite: false,
       side: THREE.DoubleSide,
     })
@@ -2144,10 +2387,10 @@ export function buildMdxWorld(
   // ── 9. Architectural Truss Start/Finish Gantry, Speed Markers, Guardrails, Tire Barriers & Sponsors! ──
   const steelMat = track(
     new THREE.MeshStandardMaterial({
-      color: 0xdce2e8,
-      roughness: 0.46,
-      metalness: 0.28,
-      envMapIntensity: 0.95,
+      color: 0x26292e,
+      roughness: 0.58,
+      metalness: 0.72,
+      envMapIntensity: 0.78,
     })
   );
   const concreteMat = track(
@@ -2218,8 +2461,8 @@ export function buildMdxWorld(
       const penGeo = track(new THREE.PlaneGeometry(1.5, 5.2, 2, 6));
       const penMat = track(
         new THREE.MeshStandardMaterial({
-          color: side < 0 ? 0xf2c200 : 0xd93829,
-          roughness: 0.85,
+          color: side < 0 ? 0x17b2c4 : 0xe8f4f6,
+          roughness: 0.78,
           side: THREE.DoubleSide,
         })
       );
@@ -2259,38 +2502,39 @@ export function buildMdxWorld(
       }
     }
 
-    // Crisp overhead race banner canvas (high-contrast legible from both sides!)
+    // High-res 2048x384 Horizon Festival overhead banner (bold readable APEX + crisp teal wings!)
     const bannerTexCanvas = document.createElement('canvas');
-    bannerTexCanvas.width = 1024;
-    bannerTexCanvas.height = 192;
+    bannerTexCanvas.width = 2048;
+    bannerTexCanvas.height = 384;
     const bctx = bannerTexCanvas.getContext('2d')!;
-    bctx.fillStyle = '#12161c';
-    bctx.fillRect(0, 0, 1024, 192);
-    bctx.fillStyle = '#f2c200';
-    bctx.fillRect(0, 0, 1024, 16);
-    bctx.fillRect(0, 176, 1024, 16);
-    // Checkered flanks
-    for (let r = 0; r < 4; r++) {
-      for (let c = 0; c < 3; c++) {
-        bctx.fillStyle = (r + c) % 2 === 0 ? '#efe6d4' : '#12161c';
-        bctx.fillRect(18 + c * 32, 32 + r * 32, 32, 32);
-        bctx.fillRect(910 + c * 32, 32 + r * 32, 32, 32);
-      }
-    }
-    bctx.fillStyle = '#f4f6f8';
-    bctx.font = '900 84px sans-serif';
+    bctx.fillStyle = '#141b22';
+    bctx.fillRect(0, 0, 2048, 384);
+    bctx.fillStyle = '#1ac2d6';
+    bctx.fillRect(0, 0, 2048, 32);
+    bctx.fillRect(0, 352, 2048, 32);
+    bctx.fillRect(28, 32, 520, 320);
+    bctx.fillRect(1500, 32, 520, 320);
+    bctx.fillStyle = '#0c1820';
+    bctx.font = '900 72px sans-serif';
     bctx.textAlign = 'center';
     bctx.textBaseline = 'middle';
-    bctx.fillText('APEX ZERO GP', 512, 98);
+    bctx.fillText('HORIZON', 288, 148);
+    bctx.fillText('FESTIVAL', 288, 240);
+    bctx.fillText('CANYON', 1760, 148);
+    bctx.fillText('APEX GP', 1760, 240);
+    bctx.fillStyle = '#f8fbfc';
+    bctx.font = '900 208px sans-serif';
+    bctx.fillText('APEX', 1024, 198);
     const gantryBannerTex = track(new THREE.CanvasTexture(bannerTexCanvas));
     gantryBannerTex.colorSpace = THREE.SRGBColorSpace;
-    const boardGeo = track(new THREE.BoxGeometry(16.5, 2.3, 0.25));
+    gantryBannerTex.anisotropy = 4;
+    const boardGeo = track(new THREE.BoxGeometry(22.0, 2.75, 0.28));
     const boardMat = track(
       new THREE.MeshStandardMaterial({
         map: gantryBannerTex,
-        emissive: 0x222018,
-        emissiveIntensity: 0.45,
-        roughness: 0.52,
+        emissive: 0x0b161a,
+        emissiveIntensity: 0.06,
+        roughness: 0.56,
         metalness: 0.22,
       })
     );
@@ -2345,6 +2589,17 @@ export function buildMdxWorld(
       bBulb.position.set(bx, 8.35, -0.56);
       bBulb.rotation.y = Math.PI;
       gantry.add(bBulb);
+    }
+
+    // Step 05: Dual LED Race Timing & Telemetry Boards flanking the 5-lamp countdown pod!
+    const ledLeftTex = track(makeLedBoardTex('LAP RECORD', '01:08.42', '#1ac2d6'));
+    const ledRightTex = track(makeLedBoardTex('HEAT 01', '6 RACERS', '#f2a824'));
+    const ledGeo = track(new THREE.BoxGeometry(4.2, 1.08, 0.24));
+    for (const [lx, tex] of [[-6.8, ledLeftTex], [6.8, ledRightTex]] as const) {
+      const lm = track(new THREE.MeshStandardMaterial({ map: tex, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.65, roughness: 0.35 }));
+      const led = new THREE.Mesh(ledGeo, lm);
+      led.position.set(lx, 8.45, 0.56);
+      gantry.add(led);
     }
 
     worldRoot.add(gantry);
@@ -2809,6 +3064,153 @@ export function buildMdxWorld(
     scrubMeshRef = scrubInst;
   }
 
+  // ── 11b. Forza Horizon Desert Flora (1-draw-call Agave Rosettes + Saguaro Cacti!) ──
+  const balloonEnvs: Array<{ x: number; y: number; z: number; phase: number; scale: number }> = [];
+  let balloonInst: THREE.InstancedMesh | null = null;
+  let basketInst: THREE.InstancedMesh | null = null;
+  const balloonDummy = new THREE.Object3D();
+  {
+    // Spiky blue-green agave rosettes hugging trackside rocks & shoulders
+    const agaveCount = isLight ? 32 : 72;
+    const agaveGeo = track(buildAgaveGeometry());
+    const agaveMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0x456250,
+        roughness: 0.86,
+        metalness: 0.02,
+        side: THREE.DoubleSide,
+      })
+    );
+    const agaveInst = track(new THREE.InstancedMesh(agaveGeo, agaveMat, agaveCount));
+    const agDummy = new THREE.Object3D();
+    let agPlaced = 0;
+    for (let attempt = 0; attempt < agaveCount * 4 && agPlaced < agaveCount; attempt++) {
+      const smp = circuit.samples[Math.floor(rng() * n)];
+      if (smp.isGap) continue;
+      const side = rng() > 0.5 ? 1 : -1;
+      const off = smp.halfWidth + 2.2 + rng() * 9.5;
+      const ax = smp.position.x + smp.right.x * side * off;
+      const az = smp.position.z + smp.right.z * side * off;
+      const q = circuit.querySurface(ax, az);
+      if (Math.abs(q.lateralOffset) < q.halfWidth + 1.8) continue;
+      const ay = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + Math.max(0, off - smp.halfWidth) * 0.14 - 0.05;
+      const sc = 0.85 + rng() * 1.15;
+      agDummy.position.set(ax, ay, az);
+      agDummy.rotation.set(0, rng() * Math.PI * 2, 0);
+      agDummy.scale.setScalar(sc);
+      agDummy.updateMatrix();
+      agaveInst.setMatrixAt(agPlaced++, agDummy.matrix);
+    }
+    agaveInst.count = agPlaced;
+    agaveInst.instanceMatrix.needsUpdate = true;
+    agaveInst.castShadow = !isLight;
+    agaveInst.receiveShadow = true;
+    worldRoot.add(agaveInst);
+
+    // Tall Saguaro cacti trunks (single instanced pass + shorter arm pass for crisp Arizona silhouettes)
+    const cacCount = isLight ? 20 : 42;
+    const cacTrunkGeo = track(new THREE.CylinderGeometry(0.28, 0.34, 5.2, 7));
+    cacTrunkGeo.translate(0, 2.6, 0);
+    const cacArmGeo = track(new THREE.CylinderGeometry(0.20, 0.22, 1.85, 6));
+    cacArmGeo.translate(0, 0.92, 0);
+    const cacMat = track(
+      new THREE.MeshStandardMaterial({
+        color: 0x3b5830,
+        roughness: 0.92,
+        metalness: 0.0,
+      })
+    );
+    const cacTrunks = track(new THREE.InstancedMesh(cacTrunkGeo, cacMat, cacCount));
+    const cacArms = track(new THREE.InstancedMesh(cacArmGeo, cacMat, cacCount * 2));
+    let cPlaced = 0;
+    let aPlaced = 0;
+    for (let attempt = 0; attempt < cacCount * 5 && cPlaced < cacCount; attempt++) {
+      const smp = circuit.samples[Math.floor(rng() * n)];
+      if (smp.isGap) continue;
+      const side = rng() > 0.5 ? 1 : -1;
+      const off = smp.halfWidth + 4.2 + rng() * 14.0;
+      const cx = smp.position.x + smp.right.x * side * off;
+      const cz = smp.position.z + smp.right.z * side * off;
+      const q = circuit.querySurface(cx, cz);
+      if (Math.abs(q.lateralOffset) < q.halfWidth + 3.4) continue;
+      const cy = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth + Math.max(0, off - smp.halfWidth) * 0.16 - 0.12;
+      const sc = 0.78 + rng() * 0.95;
+      const yaw = rng() * Math.PI * 2;
+      agDummy.position.set(cx, cy, cz);
+      agDummy.rotation.set((rng() - 0.5) * 0.06, yaw, (rng() - 0.5) * 0.06);
+      agDummy.scale.setScalar(sc);
+      agDummy.updateMatrix();
+      cacTrunks.setMatrixAt(cPlaced++, agDummy.matrix);
+      // Left & right upright cactus arms
+      for (const armSide of [-1, 1]) {
+        if (rng() > 0.78 && armSide === 1) continue;
+        const cosY = Math.cos(yaw);
+        const sinY = Math.sin(yaw);
+        const offX = armSide * 0.62 * sc;
+        const armH = (armSide < 0 ? 1.85 + rng() * 0.7 : 2.35 + rng() * 0.8) * sc;
+        agDummy.position.set(cx + cosY * offX, cy + armH, cz - sinY * offX);
+        agDummy.rotation.set(0, yaw, armSide * -0.14);
+        agDummy.scale.setScalar(sc);
+        agDummy.updateMatrix();
+        cacArms.setMatrixAt(aPlaced++, agDummy.matrix);
+      }
+    }
+    cacTrunks.count = cPlaced;
+    cacArms.count = aPlaced;
+    cacTrunks.instanceMatrix.needsUpdate = true;
+    cacArms.instanceMatrix.needsUpdate = true;
+    cacTrunks.castShadow = !isLight;
+    cacTrunks.receiveShadow = true;
+    cacArms.castShadow = !isLight;
+    worldRoot.add(cacTrunks);
+    worldRoot.add(cacArms);
+
+    // 6 Forza Horizon Festival Hot-Air Balloons gently bobbing high over the canyon ridge!
+    const balloonTex = track(makeBalloonTex());
+    const balloonGeo = track(new THREE.SphereGeometry(7.2, 16, 14));
+    balloonGeo.scale(1, 1.24, 1);
+    const balloonMat = track(
+      new THREE.MeshStandardMaterial({
+        map: balloonTex,
+        roughness: 0.72,
+        metalness: 0.04,
+      })
+    );
+    const basketGeo = track(new THREE.BoxGeometry(2.2, 1.8, 2.2));
+    const basketMat = track(
+      new THREE.MeshStandardMaterial({ color: 0x5c3c22, roughness: 0.92 })
+    );
+    const bDefs: ReadonlyArray<[number, number, number, number]> = [
+      [crossing.x - 95, 76, crossing.z - 210, 1.05],
+      [crossing.x + 82, 92, crossing.z - 255, 0.92],
+      [crossing.x + 150, 68, crossing.z - 120, 1.15],
+      [crossing.x - 165, 84, crossing.z - 135, 0.86],
+      [crossing.x + 28, 108, crossing.z - 320, 1.22],
+      [crossing.x - 190, 96, crossing.z + 180, 0.96],
+    ];
+    balloonInst = track(new THREE.InstancedMesh(balloonGeo, balloonMat, bDefs.length));
+    basketInst = track(new THREE.InstancedMesh(basketGeo, basketMat, bDefs.length));
+    balloonInst.frustumCulled = false;
+    basketInst.frustumCulled = false;
+    for (let i = 0; i < bDefs.length; i++) {
+      const [bx, by, bz, bs] = bDefs[i];
+      balloonEnvs.push({ x: bx, y: by, z: bz, phase: i * 1.31, scale: bs });
+      balloonDummy.position.set(bx, by, bz);
+      balloonDummy.rotation.set(0, i * 0.85, 0);
+      balloonDummy.scale.setScalar(bs);
+      balloonDummy.updateMatrix();
+      balloonInst.setMatrixAt(i, balloonDummy.matrix);
+      balloonDummy.position.set(bx, by - 10.6 * bs, bz);
+      balloonDummy.scale.setScalar(bs);
+      balloonDummy.updateMatrix();
+      basketInst.setMatrixAt(i, balloonDummy.matrix);
+    }
+    balloonInst.instanceMatrix.needsUpdate = true;
+    basketInst.instanceMatrix.needsUpdate = true;
+    worldRoot.add(balloonInst);
+    worldRoot.add(basketInst);
+  }
+
   // ── 12. AAA Hero Wasteland GLB Landmarks (async cached, zero boot stall, strictly outside racing lane!) ──
   const patchMdxLandmark = (root: THREE.Group, castShadow: boolean) => {
     root.traverse((obj) => {
@@ -2850,10 +3252,10 @@ export function buildMdxWorld(
       });
   };
 
-  // Hero 1: Monumental Canyon Arch spanning cleanly over the water crossing horizon ahead of start grid!
-  const archZ = crossing.z - 52;
+  // Hero 1: Monumental Canyon Arch pushed further downrange to frame the sunlit canyon sky, balloons & helicopter!
+  const archZ = crossing.z - 108;
   const archQ = circuit.querySurface(crossing.x, archZ);
-  placeMdxHeroGlb('/models/frontier_canyon_arch.glb', crossing.x, archQ.groundY - 11.2, archZ, 0.0, 1.16);
+  placeMdxHeroGlb('/models/frontier_canyon_arch.glb', crossing.x, archQ.groundY - 12.2, archZ, 0.0, 1.38);
   landmarks.push({ x: crossing.x, z: archZ, kind: 'arch' });
 
   // Hero 2: Half-buried War-Rig Fuel Tanker Wreck framing the left canyon apron approaching the crossing
@@ -2911,10 +3313,10 @@ export function buildMdxWorld(
     { castShadow: false }
   );
 
-  // ── 13. Forza-Style Towering Crimson Signal Flare Smoke Plumes marking the Water Crossing! ──
+    // ── 13. Alternating Blue & Orange Vertical Corner Smoke Flare Plumes across Canyon Apex Circuit! ──
   {
-    const flareGeo = track(new THREE.PlaneGeometry(18, 44, 1, 8));
-    flareGeo.translate(0, 22, 0);
+    const flareGeo = track(new THREE.PlaneGeometry(16, 42, 1, 8));
+    flareGeo.translate(0, 21, 0);
     const flareMat = track(
       new THREE.ShaderMaterial({
         uniforms: {
@@ -2922,21 +3324,23 @@ export function buildMdxWorld(
           uSunDir: sharedUniforms.uSunDir,
         },
         vertexShader: `
+          attribute float aIsBlue;
           uniform float uTime;
           varying vec2 vUv;
           varying float vPhase;
+          varying float vIsBlue;
           void main() {
             vUv = uv;
+            vIsBlue = aIsBlue;
             vec4 instOrigin = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
             float phase = instOrigin.x * 0.37 + instOrigin.z * 0.19;
             vPhase = phase;
             float h = uv.y;
             vec3 p = position;
-            // Billow wider and lean naturally downwind as smoke climbs!
-            float spread = 0.55 + pow(h, 0.85) * 1.95;
+            float spread = 0.45 + pow(h, 0.85) * 1.85;
             p.x *= spread;
-            p.x += sin(uTime * 1.1 + h * 4.2 + phase) * (0.8 + h * 2.8) + h * h * 6.5;
-            p.z += cos(uTime * 0.85 + h * 3.1 + phase) * (0.5 + h * 1.4);
+            p.x += sin(uTime * 1.1 + h * 4.2 + phase) * (0.7 + h * 2.4) + h * h * 5.2;
+            p.z += cos(uTime * 0.85 + h * 3.1 + phase) * (0.4 + h * 1.2);
             gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(p, 1.0);
           }
         `,
@@ -2944,6 +3348,7 @@ export function buildMdxWorld(
           uniform float uTime;
           varying vec2 vUv;
           varying float vPhase;
+          varying float vIsBlue;
           float flHash(vec2 p) {
             p = fract(p * vec2(127.1, 311.7));
             p += dot(p, p + 34.5);
@@ -2969,14 +3374,16 @@ export function buildMdxWorld(
             float width = mix(0.28, 0.96, pow(uv.y, 0.75));
             float radial = 1.0 - smoothstep(width * 0.25, width, abs(dx) + (turb - 0.5) * 0.38);
             float vert = smoothstep(0.0, 0.08, uv.y) * smoothstep(1.0, 0.24, uv.y);
-            float alpha = radial * vert * clamp(0.45 + turb * 0.85, 0.0, 1.0) * 0.78;
+            float alpha = radial * vert * clamp(0.45 + turb * 0.85, 0.0, 1.0) * 0.38;
             if (alpha < 0.015) discard;
-            // Rich sunlit crimson-oxide smoke with warm amber-red core near base flare!
-            vec3 baseFlare = vec3(1.15, 0.22, 0.08);
-            vec3 darkPlume = vec3(0.26, 0.032, 0.025);
-            vec3 litEdge = vec3(0.76, 0.14, 0.085);
-            vec3 col = mix(darkPlume, litEdge, clamp(turb * 0.95 + smoothstep(0.0, 0.7, dx) * 0.35, 0.0, 1.0));
-            col = mix(baseFlare, col, smoothstep(0.0, 0.20, uv.y));
+            vec3 orangeBase = vec3(1.25, 0.42, 0.08);
+            vec3 orangeMid  = vec3(0.95, 0.36, 0.09);
+            vec3 blueBase   = vec3(0.16, 0.56, 1.25);
+            vec3 blueMid    = vec3(0.18, 0.46, 0.98);
+            vec3 baseC = mix(orangeBase, blueBase, vIsBlue);
+            vec3 midC  = mix(orangeMid, blueMid, vIsBlue);
+            vec3 col = mix(midC * 0.45, midC, clamp(turb * 0.95 + smoothstep(0.0, 0.7, dx) * 0.35, 0.0, 1.0));
+            col = mix(baseC, col, smoothstep(0.0, 0.20, uv.y));
             gl_FragColor = vec4(col, alpha);
             #include <tonemapping_fragment>
             #include <colorspace_fragment>
@@ -2987,53 +3394,70 @@ export function buildMdxWorld(
         side: THREE.DoubleSide,
       })
     );
-    const flareDefs: ReadonlyArray<[number, number, number, number]> = [
-      [crossing.x - 16.5, crossing.waterY + 0.2, crossing.z - 22, 0.18],
-      [crossing.x + 17.5, crossing.waterY + 0.2, crossing.z - 26, -0.22],
-      [crossing.x - 15.8, crossing.waterY + 0.2, crossing.z - 21, 1.32],
-      [crossing.x + 16.8, crossing.waterY + 0.2, crossing.z - 25, 1.12],
+    const flareFracs: ReadonlyArray<[number, number, number]> = [
+      [0.06, -1, 1], [0.16, 1, 0], [0.27, -1, 1], [0.38, 1, 0], [0.56, -1, 0], [0.71, 1, 1], [0.85, -1, 1], [0.93, 1, 0],
     ];
-    const flareInst = track(new THREE.InstancedMesh(flareGeo, flareMat, flareDefs.length));
+    const isBlueArr = new Float32Array(flareFracs.length * 2);
+    const flareInst = track(new THREE.InstancedMesh(flareGeo, flareMat, flareFracs.length * 2));
     const fd = new THREE.Object3D();
-    for (let i = 0; i < flareDefs.length; i++) {
-      const [fx, fy, fz, fyaw] = flareDefs[i];
-      fd.position.set(fx, fy, fz);
-      fd.rotation.set(0, fyaw, 0);
-      fd.scale.setScalar(1);
-      fd.updateMatrix();
-      flareInst.setMatrixAt(i, fd.matrix);
+    let fli = 0;
+    for (let i = 0; i < flareFracs.length; i++) {
+      const [frac, side, isBlue] = flareFracs[i];
+      const smp = circuit.getSampleAtS(circuit.totalLength * frac);
+      const off = smp.halfWidth + 4.8;
+      const fx = smp.position.x + smp.right.x * side * off;
+      const fz = smp.position.z + smp.right.z * side * off;
+      const fy = smp.position.y + 0.2;
+      for (const ang of [0.18, 1.48]) {
+        fd.position.set(fx, fy, fz);
+        fd.rotation.set(0, ang, 0);
+        fd.scale.setScalar(1);
+        fd.updateMatrix();
+        flareInst.setMatrixAt(fli, fd.matrix);
+        isBlueArr[fli] = isBlue;
+        fli++;
+      }
     }
+    flareGeo.setAttribute('aIsBlue', new THREE.InstancedBufferAttribute(isBlueArr, 1));
     flareInst.instanceMatrix.needsUpdate = true;
     flareInst.renderOrder = 3;
-    flareInst.frustumCulled = true;
+    flareInst.frustumCulled = false;
     worldRoot.add(flareInst);
   }
 
-  // ── 14. Instanced Weathered Concrete Jersey Barriers along Start Straight & Crossing Approach (1 draw call!) ──
+  // ── 14. Horizon Festival Start Straight: Sponsor Barriers, Cheering Crowds, Tents, Cliff Buttresses, Flora, Pebbles & Helicopter! ──
+  const crowdTorsos: Array<{ x: number; y: number; z: number; yaw: number; phase: number; scale: number }> = [];
+  let crowdTorsoInst: THREE.InstancedMesh | null = null;
+  let crowdHeadInst: THREE.InstancedMesh | null = null;
+  const crowdDummy = new THREE.Object3D();
+  let crowdLastUpdate = -1;
+  let heliGroup: THREE.Group | null = null;
+  let heliMainRotor: THREE.Mesh | null = null;
+  let heliTailRotor: THREE.Mesh | null = null;
   {
-    const jbGeo = track(new THREE.BoxGeometry(0.95, 1.05, 4.4));
+    const sponsorTex = track(makeSponsorBarrierTex());
+    const jbGeo = track(new THREE.BoxGeometry(0.70, 1.24, 5.8));
     const jbMat = track(
       new THREE.MeshStandardMaterial({
-        color: 0xa49482,
-        map: mdxTex.rustedIron,
-        roughness: 0.88,
+        map: sponsorTex,
+        roughness: 0.72,
         metalness: 0.08,
       })
     );
     const jbEntries: Array<{ x: number; y: number; z: number; yaw: number }> = [];
-    for (let i = 1; i < n; i += 2) {
+    // Seamless unbroken sponsor barrier walls (step by 1 sample!) along the entire start straight
+    for (let i = 1; i < n; i++) {
       const smp = circuit.samples[i];
       if (smp.isGap) continue;
-      // Frame the high-speed start straight & crossing approach densely for visceral speed parallax!
-      const inShowcase = smp.position.z <= 28 && smp.position.z >= crossing.z + 18 && Math.abs(smp.position.x) < 34;
+      const inShowcase = smp.position.z <= 58 && smp.position.z >= crossing.z + 18 && Math.abs(smp.position.x) < 34;
       if (!inShowcase) continue;
       const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
       for (const side of [-1, 1]) {
-        const off = smp.halfWidth + 2.45;
+        const off = smp.halfWidth + 2.35;
         const x = smp.position.x + smp.right.x * side * off;
         const z = smp.position.z + smp.right.z * side * off;
         const y = smp.position.y + Math.sin(smp.bankAngle) * side * smp.halfWidth;
-        if (y < crossing.waterY + 0.12) continue;
+        if (Math.abs(z - crossing.z) < crossing.halfLength + 4 || y < crossing.waterY + 0.01) continue;
         jbEntries.push({ x, y, z, yaw });
       }
     }
@@ -3042,18 +3466,422 @@ export function buildMdxWorld(
       const jd = new THREE.Object3D();
       for (let i = 0; i < jbEntries.length; i++) {
         const je = jbEntries[i];
-        jd.position.set(je.x, je.y + 0.50, je.z);
+        jd.position.set(je.x, je.y + 0.56, je.z);
         jd.rotation.set(0, je.yaw, 0);
         jd.scale.setScalar(1);
         jd.updateMatrix();
         jbInst.setMatrixAt(i, jd.matrix);
       }
       jbInst.instanceMatrix.needsUpdate = true;
-      jbInst.castShadow = !isLight;
+      jbInst.castShadow = false;
       jbInst.receiveShadow = true;
       jbInst.computeBoundingSphere();
       worldRoot.add(jbInst);
+
+      // Motorsport rubber tire barrier stacks protecting the gantry tower footings
+      const tireGeo = track(new THREE.TorusGeometry(0.55, 0.28, 7, 12));
+      tireGeo.rotateX(Math.PI * 0.5);
+      const tireMat = track(new THREE.MeshStandardMaterial({ color: 0x1c1c1e, roughness: 0.90, metalness: 0.04 }));
+      const tireInst = track(new THREE.InstancedMesh(tireGeo, tireMat, 24));
+      let ti = 0;
+      for (const side of [-1, 1]) {
+        for (const zOff of [-2.2, 2.2]) {
+          for (let stack = 0; stack < 3; stack++) {
+            jd.position.set(side * (circuit.samples[0].halfWidth + 1.45), 0.34 + stack * 0.54, zOff);
+            jd.rotation.set(0, 0, 0);
+            jd.scale.setScalar(1);
+            jd.updateMatrix();
+            tireInst.setMatrixAt(ti++, jd.matrix);
+          }
+        }
+      }
+      tireInst.count = ti;
+      tireInst.instanceMatrix.needsUpdate = true;
+      worldRoot.add(tireInst);
+
+      // Catch-fence vertical steel posts behind the unbroken sponsor barriers
+      const fencePostGeo = track(new THREE.BoxGeometry(0.10, 2.8, 0.10));
+      const fencePostInst = track(new THREE.InstancedMesh(fencePostGeo, steelMat, Math.ceil(jbEntries.length / 2)));
+      let fpi = 0;
+      for (let i = 0; i < jbEntries.length; i += 2) {
+        const je = jbEntries[i];
+        const sOut = je.x >= 0 ? 1 : -1;
+        jd.position.set(je.x + sOut * 0.65, je.y + 1.4, je.z);
+        jd.rotation.set(0, je.yaw, 0);
+        jd.scale.setScalar(1);
+        jd.updateMatrix();
+        fencePostInst.setMatrixAt(fpi++, jd.matrix);
+      }
+      fencePostInst.count = fpi;
+      fencePostInst.instanceMatrix.needsUpdate = true;
+      worldRoot.add(fencePostInst);
+
+      // Cheering animated Festival Spectators packed shoulder-to-shoulder behind both unbroken barriers!
+      const shirtPalette = [0xf2f4f7, 0x17b2c4, 0xe85a26, 0xf2c200, 0x2a313c, 0xd83b3b, 0x3f88d4, 0x7fb069];
+      const torsoGeo = track(new THREE.CylinderGeometry(0.24, 0.28, 1.12, 6));
+      const headGeo = track(new THREE.SphereGeometry(0.20, 7, 6));
+      const torsoMat = track(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 }));
+      const headMat = track(new THREE.MeshStandardMaterial({ color: 0xc99672, roughness: 0.82 }));
+      const perBarrier = isLight ? 2 : 3;
+      const maxCrowd = jbEntries.length * perBarrier;
+      crowdTorsoInst = track(new THREE.InstancedMesh(torsoGeo, torsoMat, maxCrowd));
+      crowdHeadInst = track(new THREE.InstancedMesh(headGeo, headMat, maxCrowd));
+      const tmpCol = new THREE.Color();
+      let ci = 0;
+      for (let i = 0; i < jbEntries.length; i++) {
+        const je = jbEntries[i];
+        const sideSign = je.x >= 0 ? 1 : -1;
+        for (let k = 0; k < perBarrier; k++) {
+          const zOff = (k - (perBarrier - 1) * 0.5) * 1.15 + (rng() - 0.5) * 0.25;
+          const xOff = sideSign * (1.2 + rng() * 1.9);
+          const sc = 0.88 + rng() * 0.22;
+          const ph = rng() * Math.PI * 2;
+          crowdTorsos.push({ x: je.x + xOff, y: je.y, z: je.z + zOff, yaw: sideSign < 0 ? Math.PI * 0.5 : -Math.PI * 0.5, phase: ph, scale: sc });
+          crowdDummy.position.set(je.x + xOff, je.y + 0.62 * sc, je.z + zOff);
+          crowdDummy.rotation.set(0, sideSign < 0 ? Math.PI * 0.5 : -Math.PI * 0.5, 0);
+          crowdDummy.scale.setScalar(sc);
+          crowdDummy.updateMatrix();
+          crowdTorsoInst.setMatrixAt(ci, crowdDummy.matrix);
+          tmpCol.setHex(shirtPalette[Math.floor(rng() * shirtPalette.length)]);
+          crowdTorsoInst.setColorAt(ci, tmpCol);
+          crowdDummy.position.set(je.x + xOff, je.y + 1.38 * sc, je.z + zOff);
+          crowdDummy.updateMatrix();
+          crowdHeadInst.setMatrixAt(ci, crowdDummy.matrix);
+          ci++;
+        }
+      }
+      crowdTorsoInst.count = ci;
+      crowdHeadInst.count = ci;
+      crowdTorsoInst.instanceMatrix.needsUpdate = true;
+      crowdHeadInst.instanceMatrix.needsUpdate = true;
+      if (crowdTorsoInst.instanceColor) crowdTorsoInst.instanceColor.needsUpdate = true;
+      crowdTorsoInst.castShadow = false;
+      worldRoot.add(crowdTorsoInst);
+      worldRoot.add(crowdHeadInst);
     }
+
+    // White & Magenta Festival Pop-up Canopy Tents framing Start/Finish
+    const tentRoofGeo = track(new THREE.ConeGeometry(4.2, 2.2, 4));
+    tentRoofGeo.rotateY(Math.PI * 0.25);
+    const tentMat = track(new THREE.MeshStandardMaterial({ color: 0xf0ede6, roughness: 0.78 }));
+    const magentaTentMat = track(new THREE.MeshStandardMaterial({ color: 0xd92e7f, roughness: 0.72 }));
+    const tentLegGeo = track(new THREE.BoxGeometry(0.18, 3.0, 0.18));
+    const tentDefs: ReadonlyArray<[number, number, boolean]> = [
+      [-24, 18, false], [24, 16, false], [-25, -14, true], [25, -16, false], [-26, -42, false], [26, -46, true], [-26, -74, false], [27, -78, false],
+    ];
+    for (let i = 0; i < tentDefs.length; i++) {
+      const [tx, tz, isMagenta] = tentDefs[i];
+      const tq = circuit.querySurface(tx, tz);
+      const tGrp = new THREE.Group();
+      tGrp.position.set(tx, tq.groundY + 0.1, tz);
+      const roof = new THREE.Mesh(tentRoofGeo, isMagenta ? magentaTentMat : tentMat);
+      roof.position.y = 3.9;
+      roof.castShadow = false;
+      tGrp.add(roof);
+      for (const lx of [-2.4, 2.4]) {
+        for (const lz of [-2.4, 2.4]) {
+          const leg = new THREE.Mesh(tentLegGeo, steelMat);
+          leg.position.set(lx, 1.5, lz);
+          tGrp.add(leg);
+        }
+      }
+      worldRoot.add(tGrp);
+    }
+
+    // Checkered Start/Finish Line painted flush across dirt straight directly under APEX gantry
+    const checkTex = track(makeCheckeredLineTex());
+    const checkStrip = new THREE.Mesh(
+      track(new THREE.PlaneGeometry(circuit.samples[0].halfWidth * 1.88, 3.8)),
+      track(
+        new THREE.MeshStandardMaterial({
+          map: checkTex,
+          roughness: 0.90,
+          transparent: true,
+          polygonOffset: true,
+          polygonOffsetFactor: -4,
+        })
+      )
+    );
+    checkStrip.rotation.x = -Math.PI * 0.5;
+    checkStrip.position.set(0, 0.08, 0);
+    checkStrip.receiveShadow = true;
+    worldRoot.add(checkStrip);
+
+    // Covered White/Steel Spectator Grandstands flanking START/FINISH + Cliffside Viewing Deck at Apex Hairpin
+    const standDeckMat = track(new THREE.MeshStandardMaterial({ color: 0x3b3f46, roughness: 0.78, metalness: 0.45 }));
+    const standRoofMat = track(new THREE.MeshStandardMaterial({ color: 0xeae7df, roughness: 0.65, metalness: 0.18 }));
+    const addGrandstand = (gx: number, gz: number, yaw: number, len = 18) => {
+      const gq = circuit.querySurface(gx, gz);
+      const gs = new THREE.Group();
+      gs.position.set(gx, gq.groundY, gz);
+      gs.rotation.y = yaw;
+      for (let tier = 0; tier < 4; tier++) {
+        const b = new THREE.Mesh(track(new THREE.BoxGeometry(1.4, 0.8 + tier * 0.85, len)), standDeckMat);
+        b.position.set(tier * 1.35, 0.4 + tier * 0.425, 0);
+        gs.add(b);
+      }
+      const canopy = new THREE.Mesh(track(new THREE.BoxGeometry(7.2, 0.35, len + 1.2)), standRoofMat);
+      canopy.position.set(2.2, 6.2, 0);
+      canopy.rotation.z = -0.14;
+      gs.add(canopy);
+      for (const lz of [-len * 0.46, 0, len * 0.46]) {
+        const p = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 6.4, 0.28)), steelMat);
+        p.position.set(4.8, 3.2, lz);
+        gs.add(p);
+      }
+      worldRoot.add(gs);
+    };
+    addGrandstand(-27.5, 22, Math.PI, 20);
+    addGrandstand(27.5, 22, 0, 20);
+    // Viewing deck overlooking Apex Hairpin (crater_bowl apex)
+    const apexSmp = circuit.getSampleAtS(circuit.totalLength * 0.28);
+    addGrandstand(
+      apexSmp.position.x + apexSmp.right.x * (apexSmp.halfWidth + 8.5),
+      apexSmp.position.z + apexSmp.right.z * (apexSmp.halfWidth + 8.5),
+      Math.atan2(-apexSmp.tangent.x, -apexSmp.tangent.z) + Math.PI,
+      14
+    );
+
+    // Giant Trackside Jumbotron Live Screen just past the gantry left shoulder
+    const jumboTex = track(makeJumbotronTex());
+    const jumboGrp = new THREE.Group();
+    const jq = circuit.querySurface(-23.5, -24);
+    jumboGrp.position.set(-23.5, jq.groundY, -24);
+    jumboGrp.rotation.y = 0.42;
+    const jScreen = new THREE.Mesh(
+      track(new THREE.PlaneGeometry(11.6, 5.8)),
+      track(new THREE.MeshStandardMaterial({ map: jumboTex, emissive: 0xffffff, emissiveMap: jumboTex, emissiveIntensity: 0.35, roughness: 0.3 }))
+    );
+    jScreen.position.y = 8.4;
+    jumboGrp.add(jScreen);
+    const jBack = new THREE.Mesh(track(new THREE.BoxGeometry(12.2, 6.4, 0.7)), steelMat);
+    jBack.position.set(0, 8.4, -0.4);
+    jumboGrp.add(jBack);
+    for (const px of [-4.2, 4.2]) {
+      const jp = new THREE.Mesh(track(new THREE.BoxGeometry(0.45, 5.6, 0.45)), steelMat);
+      jp.position.set(px, 2.8, -0.4);
+      jumboGrp.add(jp);
+    }
+    worldRoot.add(jumboGrp);
+
+    // Tall Stadium Floodlight Towers flanking Start/Finish
+    const ltPoleGeo = track(new THREE.CylinderGeometry(0.18, 0.26, 15, 6));
+    const ltHeadGeo = track(new THREE.BoxGeometry(3.2, 1.4, 0.6));
+    const ltGlowMat = track(new THREE.MeshBasicMaterial({ color: 0xfff3d4 }));
+    for (const [lx, lz] of [[-29, 36], [29, 36], [-29, -4], [29, -4]]) {
+      const lq = circuit.querySurface(lx, lz);
+      const pole = new THREE.Mesh(ltPoleGeo, steelMat);
+      pole.position.set(lx, lq.groundY + 7.5, lz);
+      worldRoot.add(pole);
+      const head = new THREE.Mesh(ltHeadGeo, ltGlowMat);
+      head.position.set(lx, lq.groundY + 15.2, lz);
+      head.rotation.y = lx < 0 ? Math.PI * 0.45 : -Math.PI * 0.45;
+      worldRoot.add(head);
+    }
+
+    // Black-and-Yellow Chevron Corner Warning Signs automatically lining the outer bank of every major curve!
+    const chevTex = track(makeChevronTex());
+    const chevGeo = track(new THREE.BoxGeometry(2.1, 1.65, 0.16));
+    const chevMat = track(new THREE.MeshStandardMaterial({ map: chevTex, roughness: 0.48, metalness: 0.18 }));
+    const chevList: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+    for (let i = 0; i < n; i += 4) {
+      const smp = circuit.samples[i];
+      if (smp.isGap || Math.abs(smp.curvature) < 0.0055) continue;
+      const outSide = smp.curvature > 0 ? -1 : 1;
+      const off = smp.halfWidth + 2.4;
+      chevList.push({
+        x: smp.position.x + smp.right.x * outSide * off,
+        y: smp.position.y + 1.35,
+        z: smp.position.z + smp.right.z * outSide * off,
+        yaw: Math.atan2(-smp.tangent.x, -smp.tangent.z) + (outSide < 0 ? Math.PI * 0.12 : -Math.PI * 0.12),
+      });
+    }
+    if (chevList.length > 0) {
+      const chevInst = track(new THREE.InstancedMesh(chevGeo, chevMat, chevList.length));
+      const cd = new THREE.Object3D();
+      for (let i = 0; i < chevList.length; i++) {
+        const ch = chevList[i];
+        cd.position.set(ch.x, ch.y, ch.z);
+        cd.rotation.set(0, ch.yaw, 0);
+        cd.scale.setScalar(1);
+        cd.updateMatrix();
+        chevInst.setMatrixAt(i, cd.matrix);
+      }
+      chevInst.instanceMatrix.needsUpdate = true;
+      worldRoot.add(chevInst);
+    }
+
+    // Parked Desert Camper RVs / Travel Trailers overlooking key corners (straight from Canyon Apex Circuit map!)
+    const rvBodyMat = track(new THREE.MeshStandardMaterial({ color: 0xe6dfd2, roughness: 0.62, metalness: 0.15 }));
+    const rvWinMat = track(new THREE.MeshStandardMaterial({ color: 0x1d2730, roughness: 0.12, metalness: 0.65 }));
+    const rvDefs: ReadonlyArray<[number, number, number]> = [
+      [0.09, 1, 0.2], [0.22, 1, -0.4], [0.35, -1, 0.6], [0.58, 1, -0.2], [0.76, -1, 0.5], [0.91, 1, 0.1],
+    ];
+    for (let i = 0; i < rvDefs.length; i++) {
+      const [frac, side, yawOff] = rvDefs[i];
+      const smp = circuit.getSampleAtS(circuit.totalLength * frac);
+      const off = smp.halfWidth + 11.5;
+      const rx = smp.position.x + smp.right.x * side * off;
+      const rz = smp.position.z + smp.right.z * side * off;
+      const rq = circuit.querySurface(rx, rz);
+      const rv = new THREE.Group();
+      rv.position.set(rx, rq.groundY + 0.1, rz);
+      rv.rotation.y = Math.atan2(-smp.tangent.x, -smp.tangent.z) + yawOff;
+      const box = new THREE.Mesh(track(new THREE.BoxGeometry(2.6, 2.5, 6.8)), rvBodyMat);
+      box.position.y = 1.65;
+      rv.add(box);
+      const win = new THREE.Mesh(track(new THREE.BoxGeometry(2.68, 0.72, 3.8)), rvWinMat);
+      win.position.set(0, 2.05, -0.6);
+      rv.add(win);
+      const ac = new THREE.Mesh(track(new THREE.BoxGeometry(1.1, 0.42, 1.4)), rvBodyMat);
+      ac.position.set(0, 3.05, 0.4);
+      rv.add(ac);
+      worldRoot.add(rv);
+    }
+
+    // Tall Festival Feather Flags (teal, white, orange) lining the start straight
+    const ffPoleGeo = track(new THREE.CylinderGeometry(0.05, 0.07, 6.2, 5));
+    const ffFlagGeo = track(new THREE.PlaneGeometry(0.95, 4.2));
+    const ffColors = [0x17b2c4, 0xf2f0ea, 0xe85a26];
+    const ffMats = ffColors.map((hx) => track(new THREE.MeshStandardMaterial({ color: hx, roughness: 0.65, side: THREE.DoubleSide })));
+    for (let i = 0; i < 16; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const fz = 36 - Math.floor(i / 2) * 14;
+      const fx = side * 21.8;
+      const fq = circuit.querySurface(fx, fz);
+      const p = new THREE.Mesh(ffPoleGeo, steelMat);
+      p.position.set(fx, fq.groundY + 3.1, fz);
+      worldRoot.add(p);
+      const fl = new THREE.Mesh(ffFlagGeo, ffMats[i % ffMats.length]);
+      fl.position.set(fx + side * 0.52, fq.groundY + 4.1, fz);
+      fl.rotation.y = Math.PI * 0.5;
+      worldRoot.add(fl);
+    }
+
+    // Hero Chunky Terraced Red-Rock Cliff Buttresses breaking up the smooth flanking canyon walls!
+    const butGeo = track(buildCliffButtressGeometry(7741));
+    const butDefs: ReadonlyArray<[number, number, number, number, number]> = [
+      [-35, 10, 1.25, 1.45, 0.4], [-38, -18, 1.65, 1.95, 1.8], [-34, -46, 1.42, 1.72, 2.7], [-39, -78, 1.88, 2.25, 0.9], [-36, -112, 1.72, 2.0, 3.6],
+      [35, 8, 1.32, 1.55, 2.1], [38, -22, 1.58, 1.85, 0.5], [34, -52, 1.48, 1.78, 4.1], [39, -86, 1.92, 2.15, 1.2], [36, -118, 1.76, 1.95, 3.1],
+      [-46, -148, 2.2, 2.45, 0.7], [46, -155, 2.15, 2.38, 2.9],
+    ];
+    const butInst = track(new THREE.InstancedMesh(butGeo, cliffMat, butDefs.length));
+    const bd = new THREE.Object3D();
+    for (let i = 0; i < butDefs.length; i++) {
+      const [bx, bz, sw, sh, byaw] = butDefs[i];
+      const bq = circuit.querySurface(bx, bz);
+      bd.position.set(bx, bq.groundY - 4.0, bz);
+      bd.rotation.set(0, byaw, 0);
+      bd.scale.set(sw, sh, sw * 0.88);
+      bd.updateMatrix();
+      butInst.setMatrixAt(i, bd.matrix);
+    }
+    butInst.instanceMatrix.needsUpdate = true;
+    butInst.castShadow = false;
+    butInst.receiveShadow = true;
+    worldRoot.add(butInst);
+
+    // Explicit Hero Starting-Straight Saguaro Cacti & Spiky Agave Rosettes (visible right on frame 0!)
+    const heroCacMat = track(new THREE.MeshStandardMaterial({ color: 0x3b5830, roughness: 0.90 }));
+    const heroCacTrunk = track(new THREE.CylinderGeometry(0.32, 0.38, 5.6, 8));
+    heroCacTrunk.translate(0, 2.8, 0);
+    const heroCacArm = track(new THREE.CylinderGeometry(0.22, 0.25, 2.1, 7));
+    heroCacArm.translate(0, 1.05, 0);
+    const heroCacElbow = track(new THREE.CylinderGeometry(0.22, 0.22, 0.92, 6));
+    heroCacElbow.rotateZ(Math.PI * 0.5);
+    const cacDefs: ReadonlyArray<[number, number, number, number]> = [
+      [-22.5, 22, 1.05, 0.8], [23.0, 26, 1.12, 1.9], [-23.5, -4, 1.08, 0.4], [24.2, -12, 1.15, 2.2],
+      [-25.0, -28, 0.96, 1.5], [25.6, -42, 1.24, 0.9], [-24.8, -58, 1.12, 2.8], [26.2, -68, 1.05, 1.1],
+      [-27.5, -88, 1.28, 0.3], [27.0, -96, 1.18, 2.6],
+    ];
+    for (let i = 0; i < cacDefs.length; i++) {
+      const [cx, cz, sc, yaw] = cacDefs[i];
+      const cq = circuit.querySurface(cx, cz);
+      const grp = new THREE.Group();
+      grp.position.set(cx, cq.groundY - 0.1, cz);
+      grp.rotation.y = yaw;
+      grp.scale.setScalar(sc);
+      const tr = new THREE.Mesh(heroCacTrunk, heroCacMat);
+      tr.castShadow = !isLight;
+      grp.add(tr);
+      for (const s of [-1, 1]) {
+        const eh = s < 0 ? 2.1 : 2.7;
+        const elb = new THREE.Mesh(heroCacElbow, heroCacMat);
+        elb.position.set(s * 0.48, eh, 0);
+        grp.add(elb);
+        const arm = new THREE.Mesh(heroCacArm, heroCacMat);
+        arm.position.set(s * 0.88, eh, 0);
+        arm.castShadow = !isLight;
+        grp.add(arm);
+      }
+      worldRoot.add(grp);
+    }
+
+    const heroAgaveGeo = track(buildAgaveGeometry());
+    const heroAgaveMat = track(new THREE.MeshStandardMaterial({ color: 0x456652, roughness: 0.84, side: THREE.DoubleSide }));
+    const heroAgaveDefs: ReadonlyArray<[number, number, number]> = [
+      [-18.8, 30, 1.32], [19.4, 28, 1.22], [-19.4, 20, 1.28], [19.8, 18, 1.18], [-19.8, 10, 1.35],
+      [20.2, 8, 1.20], [-20.8, 2, 1.25], [21.2, 0, 1.15], [-21.6, -12, 1.38], [22.0, -18, 1.22],
+      [-22.4, -24, 1.10], [21.4, -30, 1.32], [-21.8, -38, 1.18], [22.2, -46, 1.40], [-22.5, -52, 1.24],
+      [21.6, -60, 1.12], [-23.0, -70, 1.35], [23.2, -74, 1.20], [-22.0, -82, 1.28], [22.8, -88, 1.15],
+    ];
+    const hAgInst = track(new THREE.InstancedMesh(heroAgaveGeo, heroAgaveMat, heroAgaveDefs.length));
+    for (let i = 0; i < heroAgaveDefs.length; i++) {
+      const [ax, az, sc] = heroAgaveDefs[i];
+      const aq = circuit.querySurface(ax, az);
+      bd.position.set(ax, aq.groundY - 0.04, az);
+      bd.rotation.set(0, i * 1.17, 0);
+      bd.scale.setScalar(sc);
+      bd.updateMatrix();
+      hAgInst.setMatrixAt(i, bd.matrix);
+    }
+    hAgInst.instanceMatrix.needsUpdate = true;
+    worldRoot.add(hAgInst);
+
+    // 3D Scattered Foreground Gravel Stones & Cobbles flanking the start-line shoulders (1 draw call!)
+    const pebbleCount = isLight ? 72 : 160;
+    const pebbleGeo = track(new THREE.DodecahedronGeometry(0.28, 0));
+    const pebbleMat = track(new THREE.MeshStandardMaterial({ color: 0x7b563a, roughness: 0.94, metalness: 0.0 }));
+    const pebbleInst = track(new THREE.InstancedMesh(pebbleGeo, pebbleMat, pebbleCount));
+    for (let i = 0; i < pebbleCount; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const pz = 24 - rng() * 130;
+      const px = side * (11.5 + rng() * 8.2);
+      const pq = circuit.querySurface(px, pz);
+      bd.position.set(px, pq.groundY + 0.02, pz);
+      bd.rotation.set(rng() * 3, rng() * 6, rng() * 3);
+      bd.scale.set(0.55 + rng() * 1.1, 0.35 + rng() * 0.45, 0.55 + rng() * 1.1);
+      bd.updateMatrix();
+      pebbleInst.setMatrixAt(i, bd.matrix);
+    }
+    pebbleInst.instanceMatrix.needsUpdate = true;
+    pebbleInst.receiveShadow = true;
+    worldRoot.add(pebbleInst);
+
+    // Circling Animated Broadcast Helicopter high above the sunlit canyon gap!
+    heliGroup = new THREE.Group();
+    const hBodyMat = track(new THREE.MeshStandardMaterial({ color: 0x20262e, roughness: 0.38, metalness: 0.72 }));
+    const hGlassMat = track(new THREE.MeshStandardMaterial({ color: 0x7cb8d8, roughness: 0.08, metalness: 0.35, envMapIntensity: 1.6 }));
+    const hBody = new THREE.Mesh(track(new THREE.BoxGeometry(2.6, 2.2, 6.2)), hBodyMat);
+    heliGroup.add(hBody);
+    const hNose = new THREE.Mesh(track(new THREE.SphereGeometry(1.3, 10, 8)), hGlassMat);
+    hNose.position.set(0, 0.1, -3.0);
+    hNose.scale.set(1.0, 0.85, 1.35);
+    heliGroup.add(hNose);
+    const hTail = new THREE.Mesh(track(new THREE.BoxGeometry(0.65, 0.75, 7.6)), hBodyMat);
+    hTail.position.set(0, 0.45, 6.4);
+    heliGroup.add(hTail);
+    const hFin = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 2.6, 1.2)), hBodyMat);
+    hFin.position.set(0, 1.35, 9.8);
+    heliGroup.add(hFin);
+    heliMainRotor = new THREE.Mesh(track(new THREE.BoxGeometry(15.5, 0.12, 0.55)), hBodyMat);
+    heliMainRotor.position.set(0, 1.65, 0);
+    heliGroup.add(heliMainRotor);
+    heliTailRotor = new THREE.Mesh(track(new THREE.BoxGeometry(0.14, 2.8, 0.36)), hBodyMat);
+    heliTailRotor.position.set(0.52, 1.85, 9.9);
+    heliGroup.add(heliTailRotor);
+    heliGroup.position.set(34, 52, -118);
+    worldRoot.add(heliGroup);
   }
 
   // Landmark pin for the shallow water crossing on minimap/blueprint
@@ -3142,6 +3970,58 @@ export function buildMdxWorld(
           vis = activeFrustum.intersectsSphere(cullTmpSphere);
         }
         s.visible = vis;
+      }
+
+      // Gently bob Forza Horizon Festival hot-air balloons over canyon ridge
+      if (balloonInst && basketInst) {
+        for (let i = 0; i < balloonEnvs.length; i++) {
+          const be = balloonEnvs[i];
+          const bobY = be.y + Math.sin(time * 0.36 + be.phase) * 2.4;
+          const driftX = be.x + Math.cos(time * 0.14 + be.phase) * 4.5;
+          balloonDummy.position.set(driftX, bobY, be.z);
+          balloonDummy.rotation.set(0, be.phase + time * 0.08, 0);
+          balloonDummy.scale.setScalar(be.scale);
+          balloonDummy.updateMatrix();
+          balloonInst.setMatrixAt(i, balloonDummy.matrix);
+          balloonDummy.position.set(driftX, bobY - 10.6 * be.scale, be.z);
+          balloonDummy.scale.setScalar(be.scale);
+          balloonDummy.updateMatrix();
+          basketInst.setMatrixAt(i, balloonDummy.matrix);
+        }
+        balloonInst.instanceMatrix.needsUpdate = true;
+        basketInst.instanceMatrix.needsUpdate = true;
+      }
+
+      // Animate cheering Horizon Festival spectators (~15 Hz throttle to protect frame pacing)
+      if (crowdTorsoInst && crowdHeadInst && crowdTorsos.length > 0 && time - crowdLastUpdate > 0.066) {
+        crowdLastUpdate = time;
+        for (let i = 0; i < crowdTorsos.length; i++) {
+          const sp = crowdTorsos[i];
+          const bounce = Math.max(0, Math.sin(time * 4.8 + sp.phase)) * 0.12;
+          crowdDummy.position.set(sp.x, sp.y + (0.62 + bounce) * sp.scale, sp.z);
+          crowdDummy.rotation.set(0, sp.yaw, 0);
+          crowdDummy.scale.setScalar(sp.scale);
+          crowdDummy.updateMatrix();
+          crowdTorsoInst.setMatrixAt(i, crowdDummy.matrix);
+          crowdDummy.position.set(sp.x, sp.y + (1.38 + bounce) * sp.scale, sp.z);
+          crowdDummy.updateMatrix();
+          crowdHeadInst.setMatrixAt(i, crowdDummy.matrix);
+        }
+        crowdTorsoInst.instanceMatrix.needsUpdate = true;
+        crowdHeadInst.instanceMatrix.needsUpdate = true;
+      }
+
+      // Orbit broadcast helicopter visibly across the sunlit canyon sky gap right beside the balloons!
+      if (heliGroup && heliMainRotor && heliTailRotor) {
+        const ha = time * 0.12 + 0.15;
+        const hx = crossing.x + Math.sin(ha) * 18 + 6;
+        const hz = crossing.z - 42 + Math.cos(ha) * 12;
+        const hy = 40 + Math.sin(time * 0.48) * 1.8;
+        heliGroup.position.set(hx, hy, hz);
+        heliGroup.rotation.y = ha + Math.PI * 0.5;
+        heliGroup.rotation.z = -0.14;
+        heliMainRotor.rotation.y = time * 32;
+        heliTailRotor.rotation.x = time * 42;
       }
 
       // Gently drift & cull low canyon dust wisps

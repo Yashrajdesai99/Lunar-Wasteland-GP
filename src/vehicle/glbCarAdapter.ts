@@ -3,8 +3,14 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { ProceduralTexturePack } from '../visuals/textures';
 import {
+  disposeSharedCarPbrDetailPack,
+  getSharedCarPbrDetailPack,
+} from '../visuals/carMaterials';
+import {
   CAR_ENV_UNIFORMS,
   setCarEnvironmentLighting,
+  setCarFinishTuning,
+  setCarPaintTint,
   type CarEnvironmentLightingOptions,
   type CarEnvironmentPreset,
   type WarCarRig,
@@ -12,6 +18,8 @@ import {
 
 export {
   setCarEnvironmentLighting,
+  setCarFinishTuning,
+  setCarPaintTint,
   type CarEnvironmentLightingOptions,
   type CarEnvironmentPreset,
 };
@@ -147,23 +155,23 @@ function createGlbPlasmaMaterial(isCore: boolean, phase: number): THREE.ShaderMa
         float swirl = sin(vUv.x * 24.0 + y * 22.0 - uTime * 52.0 + uPhase) * 0.5 + 0.5;
         float flicker = 0.84 + 0.16 * sin(uTime * 74.0 + uPhase * 3.7 + y * 14.0);
 
-        vec3 hotWhite = vec3(2.5, 2.35, 1.9);
-        vec3 cyanCore = vec3(0.45, 1.38, 2.45);
-        vec3 cobaltTail = vec3(0.14, 0.46, 1.45);
-        vec3 amberBase = vec3(1.85, 0.82, 0.16);
+        vec3 hotWhite = vec3(2.8, 2.65, 2.3);
+        vec3 cyanCore = vec3(0.32, 1.35, 2.55);
+        vec3 cobaltTail = vec3(0.08, 0.34, 1.25);
+        vec3 amberBase = vec3(1.95, 0.88, 0.18);
 
         vec3 col;
         float alpha;
         if (uIsCore > 0.5) {
-          col = mix(cyanCore, hotWhite, clamp(diamonds * 1.12 + (1.0 - y) * 0.52, 0.0, 1.0));
-          col *= mix(0.8, 1.22, uPower) * flicker;
-          alpha = head * tail * fresnel * (0.58 + diamonds * 0.56) * (0.32 + 0.68 * uPower);
+          col = mix(cyanCore, hotWhite, clamp(diamonds * 1.28 + (1.0 - y) * 0.58, 0.0, 1.0));
+          col *= mix(0.85, 1.32, uPower) * flicker;
+          alpha = head * tail * fresnel * (0.64 + diamonds * 0.62) * (0.35 + 0.65 * uPower);
         } else {
-          col = mix(amberBase, cyanCore, smoothstep(0.0, 0.28, y));
-          col = mix(col, cobaltTail, smoothstep(0.32, 0.92, y));
-          col += hotWhite * diamonds * 0.34 * (1.0 - y * 0.6);
-          col *= mix(0.72, 1.12, uPower) * flicker;
-          alpha = head * tail * fresnel * (0.38 + swirl * 0.25 + diamonds * 0.2) * (0.28 + 0.72 * uPower);
+          col = mix(amberBase, cyanCore, smoothstep(0.0, 0.24, y));
+          col = mix(col, cobaltTail, smoothstep(0.28, 0.88, y));
+          col += hotWhite * diamonds * 0.42 * (1.0 - y * 0.62);
+          col *= mix(0.68, 1.05, uPower) * flicker;
+          alpha = head * tail * fresnel * (0.28 + swirl * 0.22 + diamonds * 0.24) * (0.26 + 0.74 * uPower);
         }
         if (alpha < 0.008) discard;
         gl_FragColor = vec4(col, alpha);
@@ -278,12 +286,17 @@ const _tmpRelMat = new THREE.Matrix4();
 const _tmpVec3 = new THREE.Vector3();
 const _tmpWorldScale = new THREE.Vector3();
 
+// Material class IDs packed into aCarMat attribute so merged GLB cars shade EVERY surface authentically in 1 draw call!
+// 0 = trim/interior/plastic, 1 = automotive paint, 2 = rusted armor/iron/steel, 3 = tire rubber + mud, 4 = mirror chrome/titanium, 5 = accent paint
+type CarMatClassId = 0 | 1 | 2 | 3 | 4 | 5;
+
 interface CalibratedPbr {
   roughness: number;
   metalness: number;
   envMapIntensity: number;
   ssrWeight: number;
   aoWeight: number;
+  matClass: CarMatClassId;
   clearcoat?: number;
   clearcoatRoughness?: number;
 }
@@ -355,19 +368,32 @@ function classifyMaterialPbr(
 
   if (isGlassLikeMat(mat)) {
     return {
-      roughness: Math.min(baseR, 0.14),
-      metalness: Math.max(baseM, 0.18),
-      envMapIntensity: 1.3,
+      roughness: 0.04,
+      metalness: Math.max(baseM, 0.25),
+      envMapIntensity: 2.35,
       ssrWeight: 1.0,
-      aoWeight: 0.2,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.08,
+      aoWeight: 0.12,
+      matClass: 0,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.025,
     };
   }
   if (
     nm.includes('tire') ||
     nm.includes('tyre') ||
     nm.includes('rubber') ||
+    nm.includes('wheel_tex')
+  ) {
+    return {
+      roughness: 0.88,
+      metalness: 0.02,
+      envMapIntensity: 0.55,
+      ssrWeight: 0.45,
+      aoWeight: 1.0,
+      matClass: 3,
+    };
+  }
+  if (
     nm.includes('bore') ||
     nm.includes('wheelwell') ||
     nm.includes('wrap') ||
@@ -378,9 +404,10 @@ function classifyMaterialPbr(
     return {
       roughness: Math.max(baseR, 0.86),
       metalness: Math.min(baseM, 0.04),
-      envMapIntensity: 0.28,
-      ssrWeight: 0.05,
+      envMapIntensity: 0.36,
+      ssrWeight: 0.08,
       aoWeight: 1.0,
+      matClass: 0,
     };
   }
   if (
@@ -388,34 +415,52 @@ function classifyMaterialPbr(
     nm.includes('titanium') ||
     nm.includes('tiheat') ||
     nm.includes('tiblue') ||
+    nm.includes('nuts_chrome') ||
+    nm.includes('bolts') ||
     (baseM >= 0.86 && baseR <= 0.24)
   ) {
     return {
-      roughness: Math.max(0.08, Math.min(baseR, 0.22)),
-      metalness: Math.max(baseM, 0.94),
-      envMapIntensity: 1.32,
+      roughness: Math.max(0.045, Math.min(baseR, 0.11)),
+      metalness: Math.max(baseM, 0.97),
+      envMapIntensity: 2.3,
       ssrWeight: 1.0,
-      aoWeight: 0.55,
+      aoWeight: 0.45,
+      matClass: 4,
+    };
+  }
+  if (nm.includes('accentpaint')) {
+    return {
+      roughness: 0.2,
+      metalness: 0.58,
+      envMapIntensity: 2.0,
+      ssrWeight: 1.0,
+      aoWeight: 0.82,
+      matClass: 5,
+      clearcoat: 0.96,
+      clearcoatRoughness: 0.055,
     };
   }
   if (
     isPaintTintMat(mat) ||
     nm.includes('rx7_body') ||
+    nm.includes('body_tex') ||
+    nm.includes('fronthull') ||
     nm.includes('paint') ||
-    (mat instanceof THREE.MeshPhysicalMaterial && (mat.clearcoat ?? 0) >= 0.3 && baseM <= 0.78)
+    (mat instanceof THREE.MeshPhysicalMaterial && (mat.clearcoat ?? 0) >= 0.28 && baseM <= 0.78)
   ) {
     const isPhys = mat instanceof THREE.MeshPhysicalMaterial;
-    const rawCc = isPhys ? (mat.clearcoat ?? 0.55) : 0.55;
+    const rawCc = isPhys ? (mat.clearcoat ?? 1.0) : 1.0;
     return {
-      roughness: Math.max(0.16, Math.min(baseR, 0.44)),
-      metalness: Math.max(0.32, Math.min(baseM, 0.76)),
-      envMapIntensity: 1.12,
-      ssrWeight: 0.88,
-      aoWeight: 0.9,
-      clearcoat: Math.max(0.5, Math.min(rawCc, 0.82)),
+      roughness: Math.max(0.14, Math.min(baseR, 0.26)),
+      metalness: Math.max(0.52, Math.min(baseM, 0.82)),
+      envMapIntensity: 2.15,
+      ssrWeight: 1.0,
+      aoWeight: 0.82,
+      matClass: 1,
+      clearcoat: Math.max(0.95, Math.min(rawCc, 1.0)),
       clearcoatRoughness: isPhys
-        ? Math.max(0.12, Math.min(mat.clearcoatRoughness ?? 0.2, 0.28))
-        : 0.2,
+        ? Math.max(0.035, Math.min(mat.clearcoatRoughness ?? 0.055, 0.085))
+        : 0.05,
     };
   }
   if (
@@ -428,27 +473,32 @@ function classifyMaterialPbr(
     nm.includes('spring') ||
     nm.includes('carbon') ||
     nm.includes('crimson') ||
-    baseM >= 0.55
+    nm.includes('grill') ||
+    nm.includes('backpipes') ||
+    baseM >= 0.5
   ) {
     return {
-      roughness: Math.max(0.22, Math.min(baseR, 0.58)),
-      metalness: Math.max(0.52, Math.min(baseM, 0.94)),
-      envMapIntensity: 0.92,
-      ssrWeight: 0.62,
-      aoWeight: 0.95,
+      roughness: Math.max(0.24, Math.min(baseR, 0.48)),
+      metalness: Math.max(0.68, Math.min(baseM, 0.94)),
+      envMapIntensity: 1.68,
+      ssrWeight: 0.86,
+      aoWeight: 0.92,
+      matClass: 2,
     };
   }
   // Default matte plastics / interior / trim
   return {
-    roughness: Math.max(0.45, baseR),
-    metalness: Math.min(0.35, baseM),
-    envMapIntensity: 0.42,
-    ssrWeight: 0.16,
+    roughness: Math.max(0.46, baseR),
+    metalness: Math.min(0.32, baseM),
+    envMapIntensity: 0.65,
+    ssrWeight: 0.24,
     aoWeight: 0.95,
+    matClass: 0,
   };
 }
 
 function bindSharedCarEnvUniforms(shader: THREE.WebGLProgramParametersWithUniforms): void {
+  const detail = getSharedCarPbrDetailPack();
   shader.uniforms.uCarSunDir = CAR_ENV_UNIFORMS.uCarSunDir;
   shader.uniforms.uCarSunColor = CAR_ENV_UNIFORMS.uCarSunColor;
   shader.uniforms.uCarFillDir = CAR_ENV_UNIFORMS.uCarFillDir;
@@ -460,6 +510,22 @@ function bindSharedCarEnvUniforms(shader: THREE.WebGLProgramParametersWithUnifor
   shader.uniforms.uCarGiIntensity = CAR_ENV_UNIFORMS.uCarGiIntensity;
   shader.uniforms.uCarSsrIntensity = CAR_ENV_UNIFORMS.uCarSsrIntensity;
   shader.uniforms.uCarAoIntensity = CAR_ENV_UNIFORMS.uCarAoIntensity;
+  shader.uniforms.uCarMudColor = CAR_ENV_UNIFORMS.uCarMudColor;
+  shader.uniforms.uCarWetMudColor = CAR_ENV_UNIFORMS.uCarWetMudColor;
+  shader.uniforms.uCarDustColor = CAR_ENV_UNIFORMS.uCarDustColor;
+  shader.uniforms.uCarMudWetness = CAR_ENV_UNIFORMS.uCarMudWetness;
+  shader.uniforms.uCarRustLevel = CAR_ENV_UNIFORMS.uCarRustLevel;
+  shader.uniforms.uCarMudLevel = CAR_ENV_UNIFORMS.uCarMudLevel;
+  shader.uniforms.uCarGlossLevel = CAR_ENV_UNIFORMS.uCarGlossLevel;
+  shader.uniforms.uCarPaintTint = CAR_ENV_UNIFORMS.uCarPaintTint;
+  shader.uniforms.uCarPaintTintMix = CAR_ENV_UNIFORMS.uCarPaintTintMix;
+  shader.uniforms.uCarRustAlbedo = { value: detail.rustAlbedo };
+  shader.uniforms.uCarRustNormal = { value: detail.rustNormal };
+  shader.uniforms.uCarRustMask = { value: detail.rustMask };
+  shader.uniforms.uCarMudAlbedo = { value: detail.tireMudAlbedo };
+  shader.uniforms.uCarMudNormal = { value: detail.tireMudNormal };
+  shader.uniforms.uCarMudMask = { value: detail.tireMudMask };
+  shader.uniforms.uCarFlakeNormal = { value: detail.flakeNormal };
 }
 
 const SHARED_CAR_ENV_PARS = `
@@ -474,29 +540,42 @@ const SHARED_CAR_ENV_PARS = `
   uniform float uCarGiIntensity;
   uniform float uCarSsrIntensity;
   uniform float uCarAoIntensity;
+  uniform vec3 uCarMudColor;
+  uniform vec3 uCarWetMudColor;
+  uniform vec3 uCarDustColor;
+  uniform float uCarMudWetness;
+  uniform float uCarRustLevel;
+  uniform float uCarMudLevel;
+  uniform float uCarGlossLevel;
+  uniform vec3 uCarPaintTint;
+  uniform float uCarPaintTintMix;
+  uniform sampler2D uCarRustAlbedo;
+  uniform sampler2D uCarRustNormal;
+  uniform sampler2D uCarRustMask;
+  uniform sampler2D uCarMudAlbedo;
+  uniform sampler2D uCarMudNormal;
+  uniform sampler2D uCarMudMask;
+  uniform sampler2D uCarFlakeNormal;
   varying vec3 vGlbWN;
-  varying vec3 vGlbWPos;`;
+  varying vec3 vGlbWPos;
+  varying vec3 vGlbLN;
+  varying vec3 vGlbLPos;`;
+
+type CarShaderMode = 'std' | 'phys' | 'glass' | 'merged' | 'paint' | 'tire' | 'rust';
 
 /**
- * Shared low-ALU GLB car shader hook:
- * - Step 4: Underbody / lower-chassis height AO
- * - Step 9: Shared-uniform dual-tone Fresnel rim light (Lunar Sapphire / Mars Terracotta / Europa Cyan / MDX Desert)
- * - Step 11: Analytical GI bounce fill + zero-RT horizon-matched SSR sheen for Intel UHD 620
- * Canonical cache keys keep ALL 6 cars sharing compiled WebGL shader programs!
+ * AAA Three.js r188 GLB car shader hook:
+ * - Triplanar multi-layer realistic rust (iron oxide scale + burnt rust + bright bare steel rims + normal relief)
+ * - Triplanar off-road tire tread + dry clay mud & wet glossy mud splash (dynamically tinted per planet!)
+ * - Metallic automotive paint flake sparkle + chipped edges + lower-body mud gradient + mirror clearcoat reflections
+ * - Razor-sharp studio softbox + desert horizon + dual-lobe solar reflection bands
+ * Canonical cache keys keep ALL 9 cars sharing 6 compiled WebGL shader programs!
  */
 function applySharedCarEnvShader(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
-  mode: 'std' | 'phys' | 'glass' | 'merged'
+  mode: CarShaderMode
 ): void {
-  const cacheKey =
-    mode === 'merged'
-      ? 'glb_car_env_v2_merged'
-      : mode === 'glass'
-        ? 'glb_car_env_v2_glass'
-        : mode === 'phys'
-          ? 'glb_car_env_v2_phys'
-          : 'glb_car_env_v2_std';
-
+  const cacheKey = `glb_car_aaa_v3_${mode}`;
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     if (
@@ -510,14 +589,14 @@ function applySharedCarEnvShader(
     const extraVertPars =
       mode === 'merged'
         ? `attribute vec4 aCarPbr;
-           attribute float aCarH;
+           attribute vec2 aCarMeta;
            varying vec4 vCarPbr;
-           varying float vCarH;`
+           varying vec2 vCarMeta;`
         : '';
     const extraVertAssign =
       mode === 'merged'
         ? `vCarPbr = aCarPbr;
-           vCarH = aCarH;`
+           vCarMeta = aCarMeta;`
         : '';
 
     shader.vertexShader = shader.vertexShader
@@ -526,6 +605,7 @@ function applySharedCarEnvShader(
         `#include <common>
         varying vec3 vGlbWN;
         varying vec3 vGlbWPos;
+        varying vec3 vGlbLN;
         varying vec3 vGlbLPos;
         ${extraVertPars}`
       )
@@ -534,6 +614,7 @@ function applySharedCarEnvShader(
         `#include <begin_vertex>
         vec3 glbLN = length(normal) > 0.001 ? normalize(normal) : vec3(0.0, 1.0, 0.0);
         vGlbLPos = transformed;
+        vGlbLN = glbLN;
         ${extraVertAssign}
         #ifdef USE_INSTANCING
           vGlbWN = normalize(mat3(modelMatrix) * (mat3(instanceMatrix) * glbLN));
@@ -547,127 +628,250 @@ function applySharedCarEnvShader(
     const extraFragPars =
       mode === 'merged'
         ? `varying vec4 vCarPbr;
-           varying float vCarH;`
+           varying vec2 vCarMeta;`
         : '';
+
+    const fixedClassConst =
+      mode === 'paint'
+        ? '1.0'
+        : mode === 'rust'
+          ? '2.0'
+          : mode === 'tire'
+            ? '3.0'
+            : '0.0';
 
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <common>',
       `#include <common>
-      varying vec3 vGlbLPos;
       ${SHARED_CAR_ENV_PARS}
       ${extraFragPars}
-      float carHash21(vec2 p) {
-        p = fract(p * vec2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
+      // Uniform-safe 1-tap dominant-axis UV projection (zero divergent mip stalls, ~6x faster than triplanar!)
+      vec2 carDomUv(vec3 p, vec3 n, float sc) {
+        vec3 an = abs(n);
+        if (an.y >= an.x && an.y >= an.z) return p.xz * sc;
+        if (an.x >= an.z) return p.zy * sc;
+        return p.xy * sc;
       }
       vec3 carHorizonRefl(vec3 r, vec3 skyCol, vec3 horizCol, vec3 gndCol, vec3 sunDir, vec3 sunCol) {
-        // Razor-sharp automotive studio/desert horizon break line so curved paint & chrome read like real metal!
-        float skyMask = smoothstep(-0.035, 0.025, r.y);
-        float upperSky = smoothstep(0.04, 0.55, r.y);
-        vec3 upper = mix(horizCol * 1.15, mix(skyCol * 0.92, vec3(0.07, 0.22, 0.52), 0.45), upperSky);
-        vec3 lower = mix(gndCol * 0.38, gndCol * 1.08, smoothstep(-0.45, -0.02, r.y));
+        // High-contrast studio softbox + crisp horizon break line for liquid-metal automotive reflections
+        float skyMask = smoothstep(-0.025, 0.022, r.y);
+        float upperSky = smoothstep(0.05, 0.62, r.y);
+        vec3 upper = mix(horizCol * 1.32, mix(skyCol * 0.96, vec3(0.09, 0.25, 0.56), 0.42), upperSky);
+        vec3 lower = mix(gndCol * 0.28, gndCol * 1.15, smoothstep(-0.55, -0.02, r.y));
         vec3 env = mix(lower, upper, skyMask);
-        // Bright solar horizon flare band right along curvature inflection
-        float beltLine = exp(-abs(r.y - 0.01) * 26.0);
-        env += horizCol * beltLine * 0.85;
-        // Dual-lobe specular: broad metallic sheen + razor-sharp clearcoat glint
+        // Razor horizon glint ribbon + overhead automotive softbox reflection strips
+        float beltLine = exp(-abs(r.y - 0.012) * 32.0);
+        env += mix(horizCol, vec3(1.0, 0.96, 0.90), 0.45) * beltLine * 1.45;
+        float stripA = exp(-pow((r.y - 0.42) * 7.5, 2.0)) * smoothstep(-0.3, 0.4, r.x * 0.6 - r.z * 0.8);
+        float stripB = exp(-pow((r.y - 0.26) * 11.0, 2.0)) * smoothstep(-0.2, 0.5, -r.x * 0.7 + r.z * 0.7);
+        env += vec3(0.95, 0.97, 1.0) * stripA * 0.52 + mix(skyCol, vec3(0.72, 0.86, 1.0), 0.5) * stripB * 0.36;
+        // Tight clearcoat solar specular double-lobe
         float nds = max(0.0, dot(r, sunDir));
-        env += sunCol * (pow(nds, 14.0) * 0.42 + pow(nds, 72.0) * 1.65);
+        env += sunCol * (pow(nds, 14.0) * 0.45 + pow(nds, 110.0) * 2.85);
         return env;
+      }
+      vec3 carPerturbN(vec3 baseN, vec3 tSample, float str) {
+        vec3 d = (tSample * 2.0 - 1.0) * str;
+        vec3 upRef = abs(baseN.y) < 0.92 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 tang = normalize(cross(upRef, baseN));
+        vec3 bitg = normalize(cross(baseN, tang));
+        return normalize(baseN + tang * d.x + bitg * d.y);
       }`
     );
 
-    if (mode === 'merged') {
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <roughnessmap_fragment>',
-          `#include <roughnessmap_fragment>
-          roughnessFactor = clamp(vCarPbr.x, 0.05, 1.0);`
-        )
-        .replace(
-          '#include <metalnessmap_fragment>',
-          `#include <metalnessmap_fragment>
-          metalnessFactor = clamp(vCarPbr.y, 0.0, 1.0);`
-        )
-        .replace(
-          '#include <opaque_fragment>',
-          `vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
-          vec3 gV = normalize(cameraPosition - vGlbWPos);
-          float gNdv = clamp(dot(gN, gV), 0.0, 1.0);
-          // Micro-surface texture: eliminates molded-plastic flatness (metallic flake + brushed grain + panel patina)
-          float gMicro = carHash21(floor(vGlbLPos.xz * 78.0 + vGlbLPos.y * 54.0));
-          float gBrush = carHash21(vec2(floor(vGlbLPos.x * 16.0), floor(vGlbLPos.y * 120.0 + vGlbLPos.z * 28.0)));
-          float gIsMetal = smoothstep(0.45, 0.85, metalnessFactor);
-          float gIsMatte = smoothstep(0.65, 0.90, roughnessFactor);
-          outgoingLight *= mix(1.0, 0.91 + gBrush * 0.16, gIsMetal * 0.65);
-          outgoingLight *= mix(1.0, 0.94 + gMicro * 0.12, gIsMatte * 0.55);
-          // Grounded underbody, wheel-arch & crevice AO + subtle desert road-dust dusting along lower skirt
-          float gAoW = uCarAoIntensity * vCarPbr.w;
-          float gAo = mix(1.0 - 0.52 * gAoW, 1.0, smoothstep(0.02, 0.42, vCarH))
-                    * mix(1.0 - 0.34 * gAoW, 1.0, smoothstep(-0.78, 0.28, gN.y));
-          float gDust = (1.0 - smoothstep(0.06, 0.36, vCarH)) * (0.28 + 0.32 * gIsMatte) * (0.65 + 0.35 * gMicro);
-          outgoingLight = mix(outgoingLight, diffuseColor.rgb * 0.65 + uCarGroundBounce * 0.38, gDust * 0.42);
-          outgoingLight *= mix(1.0, gAo, 0.80);
-          // Analytical canyon/sky GI hemisphere bounce
-          vec3 gGi = mix(uCarGroundBounce, uCarSkyColor, gN.y * 0.5 + 0.5);
-          outgoingLight += diffuseColor.rgb * gGi * (0.22 * uCarGiIntensity) * gAo;
-          // Crisp automotive Fresnel rim (warm sunlit key vs cool sky crest for silhouette pop!)
-          float gRimF = pow(1.0 - gNdv, 3.6);
-          float gSun = smoothstep(-0.14, 0.72, dot(gN, uCarSunDir));
-          float gFill = smoothstep(-0.18, 0.78, dot(gN, uCarFillDir));
-          float gTop = smoothstep(0.10, 0.85, gN.y);
-          vec3 gRimCol = uCarSunColor * gSun * 1.15 + uCarFillRimColor * gFill * 0.78 + uCarSkyColor * gTop * 0.55;
-          outgoingLight += gRimCol * gRimF * smoothstep(-0.50, 0.22, gN.y) * (0.30 * uCarRimIntensity);
-          // Crisp curved-panel horizon reflection + metallic flake glints
-          vec3 gRefl = reflect(-gV, gN);
-          vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
-          float gFlake = smoothstep(0.86, 0.99, gMicro) * (1.0 - gIsMatte) * 0.55;
-          float gEffRough = clamp(roughnessFactor + gDust * 0.35, 0.06, 1.0);
-          float gGloss = (1.0 - gEffRough) * (1.0 - gEffRough);
-          float gSsrF = mix(0.08, 1.0, pow(1.0 - gNdv, 3.2)) * gGloss * mix(0.35, 1.0, metalnessFactor);
-          outgoingLight += (gSsr + uCarSunColor * gFlake) * gSsrF * (0.78 * vCarPbr.z * uCarSsrIntensity) * gAo;
-          #include <opaque_fragment>`
-        );
-    } else if (mode === 'glass') {
+    if (mode === 'glass') {
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <opaque_fragment>',
         `vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
         vec3 gV = normalize(cameraPosition - vGlbWPos);
         float gNdv = clamp(dot(gN, gV), 0.0, 1.0);
-        float gFres = pow(1.0 - gNdv, 2.8);
+        float gFres = pow(1.0 - gNdv, 2.4);
         vec3 gRefl = reflect(-gV, gN);
         vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
-        outgoingLight += gSsr * mix(0.14, 1.0, gFres) * (0.85 * uCarSsrIntensity);
-        diffuseColor.a = clamp(diffuseColor.a + gFres * 0.28, 0.0, 0.94);
+        float gGlossBoost = mix(0.35, 1.35, uCarGlossLevel);
+        outgoingLight += gSsr * mix(0.18, 1.15, gFres) * gGlossBoost * (0.95 * uCarSsrIntensity);
+        diffuseColor.a = clamp(diffuseColor.a + gFres * 0.36, 0.0, 0.95);
         #include <opaque_fragment>`
       );
-    } else {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <opaque_fragment>',
-        `vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
-        vec3 gV = normalize(cameraPosition - vGlbWPos);
-        float gNdv = clamp(dot(gN, gV), 0.0, 1.0);
-        float gMicro = carHash21(floor(vGlbLPos.xz * 82.0 + vGlbLPos.y * 58.0));
-        float gAo = mix(1.0 - 0.44 * uCarAoIntensity, 1.0, smoothstep(-0.78, 0.28, gN.y));
-        outgoingLight *= mix(1.0, gAo, 0.72);
-        vec3 gGi = mix(uCarGroundBounce, uCarSkyColor, gN.y * 0.5 + 0.5);
-        outgoingLight += diffuseColor.rgb * gGi * (0.22 * uCarGiIntensity) * gAo;
-        float gRimF = pow(1.0 - gNdv, 3.6);
-        float gSun = smoothstep(-0.14, 0.72, dot(gN, uCarSunDir));
-        float gFill = smoothstep(-0.18, 0.78, dot(gN, uCarFillDir));
-        float gTop = smoothstep(0.10, 0.85, gN.y);
-        vec3 gRimCol = uCarSunColor * gSun * 1.15 + uCarFillRimColor * gFill * 0.78 + uCarSkyColor * gTop * 0.55;
-        outgoingLight += gRimCol * gRimF * smoothstep(-0.50, 0.22, gN.y) * (0.30 * uCarRimIntensity);
-        vec3 gRefl = reflect(-gV, gN);
-        vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
-        float gFlake = smoothstep(0.85, 0.99, gMicro) * (1.0 - roughnessFactor) * 0.65;
-        float gGloss = (1.0 - roughnessFactor) * (1.0 - roughnessFactor);
-        float gSsrF = mix(0.08, 1.0, pow(1.0 - gNdv, 3.0)) * gGloss * mix(0.42, 1.0, metalnessFactor);
-        outgoingLight += (gSsr + uCarSunColor * gFlake) * gSsrF * (0.82 * uCarSsrIntensity) * gAo;
-        #include <opaque_fragment>`
-      );
+      return;
     }
+
+    const pbrAttrInject =
+      mode === 'merged'
+        ? `float cClass = floor(vCarMeta.y + 0.5);
+           float cHeight = vCarMeta.x;`
+        : `float cClass = ${fixedClassConst};
+           float cHeight = clamp((vGlbLPos.y - 0.06) / 1.15, 0.0, 1.0);`;
+
+    const roughMetalInject =
+      mode === 'merged'
+        ? shader.fragmentShader
+            .replace(
+              '#include <roughnessmap_fragment>',
+              `#include <roughnessmap_fragment>
+              roughnessFactor = clamp(vCarPbr.x, 0.04, 1.0);`
+            )
+            .replace(
+              '#include <metalnessmap_fragment>',
+              `#include <metalnessmap_fragment>
+              metalnessFactor = clamp(vCarPbr.y, 0.0, 1.0);`
+            )
+        : shader.fragmentShader;
+
+    shader.fragmentShader = roughMetalInject.replace(
+      '#include <opaque_fragment>',
+      `${pbrAttrInject}
+      vec3 gN = length(vGlbWN) > 0.001 ? normalize(vGlbWN) : vec3(0.0, 1.0, 0.0);
+      vec3 gLN = length(vGlbLN) > 0.001 ? normalize(vGlbLN) : vec3(0.0, 1.0, 0.0);
+      vec3 gToCam = cameraPosition - vGlbWPos;
+      float gDist = length(gToCam);
+      vec3 gV = gToCam / max(gDist, 0.001);
+      float gNearF = 1.0 - smoothstep(14.0, 30.0, gDist);
+
+      // Compute dominant-axis UVs and sample unconditionally OUTSIDE branches (100% WebGL2/ANGLE/Intel-safe!)
+      vec2 rustUv = carDomUv(vGlbLPos, gLN, 1.65);
+      vec2 mudUv = carDomUv(vGlbLPos, gLN, 2.25);
+      vec2 flakeUv = carDomUv(vGlbLPos, gLN, 6.2);
+      vec4 rustCol = texture2D(uCarRustAlbedo, rustUv);
+      vec4 rustMsk = texture2D(uCarRustMask, rustUv);
+      vec3 rustNrm = texture2D(uCarRustNormal, rustUv).rgb;
+      vec4 mudColTex = texture2D(uCarMudAlbedo, mudUv);
+      vec4 mudMsk = texture2D(uCarMudMask, mudUv);
+      vec3 mudNrm = texture2D(uCarMudNormal, mudUv).rgb;
+      vec4 flakeTex = texture2D(uCarFlakeNormal, flakeUv);
+
+      // Per-class procedural PBR material upgrades (paint / rust armor / mud tire / chrome / trim)
+      float isPaint = step(0.5, cClass) * step(cClass, 1.5) + step(4.5, cClass) * step(cClass, 5.5);
+      float isArmor = step(1.5, cClass) * step(cClass, 2.5);
+      float isTire = step(2.5, cClass) * step(cClass, 3.5);
+      float isChrome = step(3.5, cClass) * step(cClass, 4.5);
+
+      float effRough = roughnessFactor;
+      float effMetal = metalnessFactor;
+      float ccCoat = 0.0;
+      float flakeSparkleSeed = flakeTex.a * gNearF;
+      float ssrGain = ${mode === 'merged' ? 'vCarPbr.z' : '0.88'};
+      float aoW = uCarAoIntensity * ${mode === 'merged' ? 'vCarPbr.w' : '0.85'};
+      float nPerturbStr = 0.0;
+      vec3 nPerturbTex = vec3(0.5, 0.5, 1.0);
+      vec3 baseRgb = diffuseColor.rgb;
+      vec3 modLight = outgoingLight;
+      float sunWrap = max(0.0, dot(gN, uCarSunDir));
+
+      if (isTire > 0.5) {
+        // REALISTIC OFF-ROAD TIRE: deep vulcanized rubber + dry clay mud + damp wet mud sheen!
+        float treadVal = mudMsk.b;
+        float rubberGrain = mudMsk.a;
+        vec3 rubberBase = vec3(0.025, 0.024, 0.022) * (0.72 + rubberGrain * 0.48) * mix(0.48, 1.0, treadVal);
+        float tireMudCov = clamp((mudMsk.r * 0.92 + (1.0 - cHeight) * 0.24) * uCarMudLevel * 1.05, 0.0, 0.88);
+        float wetMask = clamp(mudMsk.g * uCarMudWetness * (0.45 + uCarMudLevel * 0.62), 0.0, 0.86) * smoothstep(0.22, 0.68, tireMudCov);
+        vec3 dryClay = uCarMudColor * mudColTex.rgb * 1.08;
+        vec3 wetClay = uCarWetMudColor * (0.76 + mudColTex.rgb * 0.40);
+        vec3 finalMud = mix(dryClay, wetClay, wetMask);
+        vec3 tireSurf = mix(rubberBase, finalMud, tireMudCov);
+        float tireLit = 0.16 + sunWrap * 0.92 + max(0.0, gN.y) * 0.28 + max(0.0, dot(gN, uCarFillDir)) * 0.22;
+        modLight = tireSurf * mix(vec3(0.92, 0.94, 0.98), uCarSunColor * 1.12, sunWrap * 0.65) * tireLit;
+        baseRgb = tireSurf;
+        effRough = mix(0.86, mix(0.96, 0.28, wetMask), tireMudCov);
+        effMetal = 0.02;
+        ssrGain = mix(0.14, mix(0.08, 0.85, wetMask), tireMudCov);
+        nPerturbStr = gNearF * mix(0.32, 0.56, tireMudCov);
+        nPerturbTex = mudNrm;
+      } else if (isArmor > 0.5) {
+        // REALISTIC PITTED RUST ARMOR: brushed dark gunmetal + orange/sienna rust + exposed steel edges!
+        float lowBias = (1.0 - smoothstep(0.04, 0.52, cHeight)) * 0.18;
+        float rustThreshold = 0.68 - uCarRustLevel * 0.34 - lowBias;
+        float rustMaskVal = clamp((rustMsk.r - rustThreshold) * 3.2, 0.0, 0.86) * smoothstep(0.04, 0.22, uCarRustLevel);
+        float bareRim = rustMsk.a * smoothstep(0.12, 0.48, uCarRustLevel) * (1.0 - rustMaskVal * 0.5);
+        vec3 steelTint = max(vec3(0.14, 0.145, 0.155), baseRgb * 1.12);
+        vec3 rustTarget = rustCol.rgb * vec3(1.12, 0.92, 0.78);
+        vec3 armored = mix(steelTint, rustTarget, rustMaskVal);
+        armored = mix(armored, vec3(0.62, 0.62, 0.60), bareRim * 0.48);
+        float armorMud = clamp((1.0 - smoothstep(0.03, 0.30, cHeight)) * mudMsk.r * uCarMudLevel * 0.72, 0.0, 0.64);
+        armored = mix(armored, uCarMudColor * mudColTex.rgb * 0.92, armorMud);
+        float armLit = 0.22 + sunWrap * 0.88 + max(0.0, gN.y) * 0.24 + max(0.0, dot(gN, uCarFillDir)) * 0.24;
+        modLight = mix(modLight * 1.04, armored * mix(vec3(0.94), uCarSunColor * 1.08, sunWrap * 0.58) * armLit, clamp(rustMaskVal * 0.82 + armorMud * 0.82 + 0.18, 0.0, 0.88));
+        baseRgb = armored;
+        effRough = mix(mix(0.26, rustMsk.g, rustMaskVal), 0.95, armorMud);
+        effMetal = mix(mix(0.92, rustMsk.b, rustMaskVal), 0.03, armorMud);
+        effMetal = mix(effMetal, 0.96, bareRim * 0.65);
+        effRough = mix(effRough, 0.18, bareRim * 0.65);
+        ssrGain = mix(0.94, 0.22, max(rustMaskVal * 0.88, armorMud));
+        nPerturbStr = gNearF * mix(0.18, 0.58, max(rustMaskVal, armorMud));
+        nPerturbTex = rustNrm;
+      } else if (isPaint > 0.5) {
+        // RICH METALLIC CLEARCOAT PAINT + PURE LIVE RECOLOR + SILL/ARCH RUST + LOWER MUD + MIRROR REFLECTION!
+        float lowZone = 1.0 - smoothstep(0.02, 0.38, cHeight);
+        float wheelArchBias = (1.0 - smoothstep(0.05, 0.48, abs(abs(vGlbLPos.z) - 1.55))) * (1.0 - smoothstep(0.28, 0.62, cHeight));
+        float rustZone = clamp(lowZone * 0.95 + wheelArchBias * 0.85 + max(0.0, uCarRustLevel - 0.72) * 1.1, 0.0, 1.3);
+        float rustCut = 0.76 - uCarRustLevel * 0.24 - rustZone * 0.28;
+        float archRust = clamp((rustMsk.r - rustCut) * 4.2, 0.0, 0.94) * smoothstep(0.08, 0.28, uCarRustLevel) * smoothstep(0.04, 0.22, rustZone);
+        float paintChip = rustMsk.a * archRust * 0.85;
+        float splashMud = clamp((1.0 - smoothstep(0.02, 0.24 + uCarMudLevel * 0.10, cHeight)) * mudMsk.r * uCarMudLevel * 0.92, 0.0, 0.78);
+        float splashWet = mudMsk.g * uCarMudWetness * splashMud;
+        vec3 splashCol = mix(uCarMudColor * mudColTex.rgb, uCarWetMudColor * 0.9, splashWet);
+        float baseLuma = dot(baseRgb, vec3(0.299, 0.587, 0.114));
+        vec3 tintedRaw = uCarPaintTint * mix(0.78, 1.32, clamp(baseLuma * 1.2, 0.0, 1.0));
+        vec3 chosenBase = mix(baseRgb, tintedRaw, uCarPaintTintMix);
+        vec3 deepPaint = pow(max(chosenBase, vec3(0.001)), vec3(1.04)) * 1.12;
+        vec3 bareChip = vec3(0.66, 0.66, 0.64);
+        vec3 paintedRgb = mix(deepPaint, rustCol.rgb * vec3(1.12, 0.88, 0.70), archRust * 0.92);
+        paintedRgb = mix(paintedRgb, bareChip, paintChip * 0.62);
+        paintedRgb = mix(paintedRgb, splashCol, splashMud);
+        float pLit = 0.24 + sunWrap * 0.95 + max(0.0, gN.y) * 0.30 + max(0.0, dot(gN, uCarFillDir)) * 0.26;
+        vec3 paintSunTint = mix(vec3(1.0), mix(uCarSunColor, vec3(1.0), 0.58), sunWrap * 0.7);
+        vec3 weatherLit = paintedRgb * paintSunTint * pLit;
+        float tintForce = clamp(max(max(archRust * 0.95, splashMud * 0.90), uCarPaintTintMix), 0.0, 1.0);
+        modLight = mix(modLight * 1.06, weatherLit, tintForce);
+        baseRgb = paintedRgb;
+        float cleanGloss = mix(0.28, 1.0, uCarGlossLevel);
+        ccCoat = cleanGloss * (1.0 - archRust * 0.94) * (1.0 - splashMud * 0.86);
+        effRough = mix(mix(0.34, 0.09, uCarGlossLevel), 0.94, archRust);
+        effRough = mix(effRough, mix(0.96, 0.26, splashWet), splashMud);
+        effMetal = mix(mix(0.45, 0.78, uCarGlossLevel), 0.04, max(archRust, splashMud));
+        effMetal = mix(effMetal, 0.96, paintChip * 0.65);
+        ssrGain = mix(0.30, 1.32, ccCoat) + splashWet * 0.42;
+        nPerturbStr = gNearF * mix(0.07, 0.48, max(archRust, splashMud));
+        nPerturbTex = archRust > 0.15 ? rustNrm : flakeTex.rgb;
+      } else if (isChrome > 0.5) {
+        effRough = mix(0.18, 0.05, uCarGlossLevel);
+        effMetal = 0.98;
+        ccCoat = mix(0.35, 1.0, uCarGlossLevel);
+        ssrGain = 1.28;
+      }
+
+      // Apply perturbed detail normal so reflections & specular catch 3D rust pits, mud clods, and flakes!
+      vec3 gNDetail = nPerturbStr > 0.01 ? carPerturbN(gN, nPerturbTex, nPerturbStr) : gN;
+      float gNdv = clamp(dot(gNDetail, gV), 0.0, 1.0);
+
+      // Grounded underbody, wheel-arch & crevice AO
+      float gAo = mix(1.0 - 0.48 * aoW, 1.0, smoothstep(0.02, 0.40, cHeight))
+                * mix(1.0 - 0.30 * aoW, 1.0, smoothstep(-0.78, 0.32, gN.y));
+      modLight *= mix(1.0, gAo, 0.76);
+
+      // Analytical canyon/sky GI hemisphere bounce
+      vec3 gGi = mix(uCarGroundBounce, uCarSkyColor, gNDetail.y * 0.5 + 0.5);
+      modLight += baseRgb * gGi * (0.20 * uCarGiIntensity) * gAo;
+
+      // Dual-tone automotive Fresnel silhouette rimlight
+      float gRimF = pow(1.0 - gNdv, 3.2);
+      float gSun = smoothstep(-0.14, 0.72, dot(gNDetail, uCarSunDir));
+      float gFill = smoothstep(-0.18, 0.78, dot(gNDetail, uCarFillDir));
+      float gTop = smoothstep(0.08, 0.85, gNDetail.y);
+      vec3 gRimCol = uCarSunColor * gSun * 1.22 + uCarFillRimColor * gFill * 0.84 + uCarSkyColor * gTop * 0.62;
+      modLight += gRimCol * gRimF * smoothstep(-0.48, 0.24, gNDetail.y) * (0.34 * uCarRimIntensity) * mix(0.45, 1.0, 1.0 - isTire * 0.55);
+
+      // Crisp curved-panel HDR clearcoat reflection + metallic flake sparkle!
+      vec3 gRefl = reflect(-gV, gNDetail);
+      vec3 gSsr = carHorizonRefl(gRefl, uCarSkyColor, uCarHorizonColor, uCarGroundBounce, uCarSunDir, uCarSunColor);
+      float gGloss = (1.0 - effRough) * (1.0 - effRough);
+      float gFlakeSparkle = isPaint * ccCoat * smoothstep(0.84, 0.99, flakeSparkleSeed) * pow(max(0.0, dot(gRefl, uCarSunDir)), 8.0) * 1.65;
+      float gSsrF = mix(0.09, 1.0, pow(1.0 - gNdv, 2.8)) * max(gGloss, ccCoat * 0.88) * mix(0.38, 1.0, max(effMetal, ccCoat * 0.78));
+      modLight += (gSsr + uCarSunColor * gFlakeSparkle) * gSsrF * (0.92 * ssrGain * uCarSsrIntensity) * gAo;
+
+      outgoingLight = modLight;
+      #include <opaque_fragment>`
+    );
   };
 }
 
@@ -678,7 +882,7 @@ function getSharedMergedCarMaterial(): THREE.MeshStandardMaterial {
       vertexColors: true,
       roughness: 1.0,
       metalness: 1.0,
-      envMapIntensity: 1.02,
+      envMapIntensity: 1.75,
       side: THREE.DoubleSide,
     });
     applySharedCarEnvShader(sharedMergedOpaqueMat, 'merged');
@@ -728,7 +932,7 @@ function mergeNormalizedMeshes(
   const outUv = keepUv ? new Float32Array(totalVerts * 2) : null;
   const outCol = options.withVertexPbr ? new Float32Array(totalVerts * 3) : null;
   const outPbr = options.withVertexPbr ? new Float32Array(totalVerts * 4) : null;
-  const outH = options.withVertexPbr ? new Float32Array(totalVerts) : null;
+  const outMeta = options.withVertexPbr ? new Float32Array(totalVerts * 2) : null;
 
   let cursor = 0;
   for (let i = 0; i < prepared.length; i++) {
@@ -748,6 +952,7 @@ function mergeNormalizedMeshes(
     const pm = pbr?.metalness ?? 0.5;
     const pSsr = pbr?.ssrWeight ?? 0.5;
     const pAo = pbr?.aoWeight ?? 0.9;
+    const pClass = pbr?.matClass ?? 0;
 
     for (let v = 0; v < count; v++) {
       const idx = cursor + v;
@@ -771,8 +976,9 @@ function mergeNormalizedMeshes(
         outUv[i2] = uvAttr.getX(v);
         outUv[i2 + 1] = uvAttr.getY(v);
       }
-      if (outCol && outPbr && outH) {
+      if (outCol && outPbr && outMeta) {
         const i4 = idx * 4;
+        const i2m = idx * 2;
         outCol[i3] = cr;
         outCol[i3 + 1] = cg;
         outCol[i3 + 2] = cb;
@@ -780,7 +986,11 @@ function mergeNormalizedMeshes(
         outPbr[i4 + 1] = pm;
         outPbr[i4 + 2] = pSsr;
         outPbr[i4 + 3] = pAo;
-        outH[idx] = options.isWheel ? 0.88 : Math.max(0, Math.min(1, (vy - 0.04) / 0.54));
+        // For wheels, compute vertical height relative to ground plane so bottom tire tread stays muddiest!
+        outMeta[i2m] = options.isWheel
+          ? Math.max(0, Math.min(1, (vy + 0.42) / 0.84))
+          : Math.max(0, Math.min(1, (vy - 0.04) / 0.78));
+        outMeta[i2m + 1] = pClass;
       }
     }
     cursor += count;
@@ -793,7 +1003,7 @@ function mergeNormalizedMeshes(
   if (outUv) merged.setAttribute('uv', new THREE.BufferAttribute(outUv, 2));
   if (outCol) merged.setAttribute('color', new THREE.BufferAttribute(outCol, 3));
   if (outPbr) merged.setAttribute('aCarPbr', new THREE.BufferAttribute(outPbr, 4));
-  if (outH) merged.setAttribute('aCarH', new THREE.BufferAttribute(outH, 1));
+  if (outMeta) merged.setAttribute('aCarMeta', new THREE.BufferAttribute(outMeta, 2));
   merged.computeBoundingSphere();
   merged.computeBoundingBox();
   return merged;
@@ -816,10 +1026,10 @@ function tuneSingleMaterial(
   if (rawMat instanceof THREE.MeshPhysicalMaterial) {
     if (pbr.clearcoat !== undefined) {
       rawMat.clearcoat = pbr.clearcoat;
-      rawMat.clearcoatRoughness = pbr.clearcoatRoughness ?? 0.2;
+      rawMat.clearcoatRoughness = pbr.clearcoatRoughness ?? 0.055;
     } else if ((rawMat.clearcoat ?? 0) > 0) {
-      rawMat.clearcoat = Math.min(rawMat.clearcoat, 0.58);
-      rawMat.clearcoatRoughness = Math.max(rawMat.clearcoatRoughness ?? 0, 0.2);
+      rawMat.clearcoat = Math.max(rawMat.clearcoat, 0.92);
+      rawMat.clearcoatRoughness = Math.min(rawMat.clearcoatRoughness ?? 0.06, 0.085);
     }
   }
   if (rawMat.onBeforeCompile === THREE.Material.prototype.onBeforeCompile) {
@@ -831,10 +1041,17 @@ function tuneSingleMaterial(
       rawMat.alphaTest === 0 &&
       !isEmissiveOrExhaustGlowMat(rawMat)
     ) {
-      applySharedCarEnvShader(
-        rawMat,
-        rawMat instanceof THREE.MeshPhysicalMaterial ? 'phys' : 'std'
-      );
+      const shaderMode: CarShaderMode =
+        pbr.matClass === 1 || pbr.matClass === 5
+          ? 'paint'
+          : pbr.matClass === 3
+            ? 'tire'
+            : pbr.matClass === 2
+              ? 'rust'
+              : rawMat instanceof THREE.MeshPhysicalMaterial
+                ? 'phys'
+                : 'std';
+      applySharedCarEnvShader(rawMat, shaderMode);
     }
   }
   rawMat.needsUpdate = true;
@@ -899,35 +1116,7 @@ function tuneAndMergePrototype(root: THREE.Group, url: string): void {
       if (seenMats.has(rawMat)) continue;
       seenMats.add(rawMat);
       if (rawMat instanceof THREE.MeshStandardMaterial || rawMat instanceof THREE.MeshPhysicalMaterial) {
-        rawMat.envMapIntensity = Math.min(rawMat.envMapIntensity ?? 1.0, 0.56);
-        // Clamp Sketchfab KHR_materials_emissive_strength peaks so headlights glow crisply instead of blinding bloom
-        if ((rawMat.emissiveIntensity ?? 0) > 1.35) {
-          rawMat.emissiveIntensity = 1.35;
-        }
-        if (rawMat instanceof THREE.MeshPhysicalMaterial) {
-          if ((rawMat.clearcoat ?? 0) > 0) {
-            rawMat.clearcoat = Math.min(rawMat.clearcoat, 0.44);
-            rawMat.clearcoatRoughness = Math.max(rawMat.clearcoatRoughness ?? 0, 0.28);
-          }
-          // Preserve transmission / glass transparency untouched
-        }
-        const isPhys = rawMat instanceof THREE.MeshPhysicalMaterial;
-        const hasTransmission = isPhys && (rawMat.transmission ?? 0) > 0.01;
-        const nm = (rawMat.name || '').toLowerCase();
-        if (
-          !rawMat.transparent &&
-          rawMat.opacity >= 0.99 &&
-          rawMat.alphaTest === 0 &&
-          !hasTransmission &&
-          rawMat.emissiveIntensity <= 0.25 &&
-          !nm.includes('glass') &&
-          !nm.includes('window') &&
-          !nm.includes('windshield') &&
-          rawMat.onBeforeCompile === THREE.Material.prototype.onBeforeCompile
-        ) {
-          applySharedCarEnvShader(rawMat, isPhys ? 'phys' : 'std');
-          rawMat.needsUpdate = true;
-        }
+        tuneSingleMaterial(rawMat);
       }
     }
 
@@ -1398,7 +1587,13 @@ function buildWarCarRigFromPrototype(
   const smallShadowCasters: Array<{ mesh: THREE.Mesh; origCastShadow: boolean }> = [];
   const bodyPaintMats: THREE.MeshStandardMaterial[] = [];
   const accentPaintMats: THREE.MeshStandardMaterial[] = [];
-  const wheelEntries: Array<{ obj: THREE.Object3D; steerPivot: THREE.Group | null; isFront: boolean }> = [];
+  const wheelEntries: Array<{
+    obj: THREE.Object3D;
+    steerPivot: THREE.Group | null;
+    isFront: boolean;
+    wheelIdx: number;
+    baseY: number;
+  }> = [];
   const pulleyObjs: THREE.Object3D[] = [];
   const flapObjs: THREE.Object3D[] = [];
   const mounts = new Map<string, THREE.Vector3>();
@@ -1407,7 +1602,7 @@ function buildWarCarRigFromPrototype(
   const seenWheelNames = new Set<string>();
 
   modelClone.updateMatrixWorld(true);
-  const foundWheels: Array<{ obj: THREE.Object3D; isFront: boolean }> = [];
+  const foundWheels: Array<{ obj: THREE.Object3D; isFront: boolean; wheelIdx: number }> = [];
 
   modelClone.traverse((obj) => {
     const nm = obj.name || '';
@@ -1417,7 +1612,8 @@ function buildWarCarRigFromPrototype(
       mounts.set(nm, wp);
     } else if (/^Wheel_(FL|FR|RL2?|RR2?)$/.test(nm) && !seenWheelNames.has(nm)) {
       seenWheelNames.add(nm);
-      foundWheels.push({ obj, isFront: nm === 'Wheel_FL' || nm === 'Wheel_FR' });
+      const wheelIdx = nm === 'Wheel_FL' ? 0 : nm === 'Wheel_FR' ? 1 : nm.startsWith('Wheel_RL') ? 2 : 3;
+      foundWheels.push({ obj, isFront: wheelIdx < 2, wheelIdx });
     } else if (nm.startsWith('Blower_Pulley_')) {
       pulleyObjs.push(obj);
     } else if (nm.startsWith('Scoop_Flap_')) {
@@ -1483,12 +1679,19 @@ function buildWarCarRigFromPrototype(
       steerPivot.position.copy(fw.obj.position);
       steerPivot.rotation.set(0, 0, 0);
       steerPivot.scale.set(1, 1, 1);
+      const baseY = steerPivot.position.y;
       fw.obj.parent.add(steerPivot);
       fw.obj.position.set(0, 0, 0);
       steerPivot.add(fw.obj);
-      wheelEntries.push({ obj: fw.obj, steerPivot, isFront: true });
+      wheelEntries.push({ obj: fw.obj, steerPivot, isFront: true, wheelIdx: fw.wheelIdx, baseY });
     } else {
-      wheelEntries.push({ obj: fw.obj, steerPivot: null, isFront: false });
+      wheelEntries.push({
+        obj: fw.obj,
+        steerPivot: null,
+        isFront: false,
+        wheelIdx: fw.wheelIdx,
+        baseY: fw.obj.position.y,
+      });
     }
   }
 
@@ -1644,23 +1847,28 @@ function buildWarCarRigFromPrototype(
   dimCone.position.copy(hlMountR);
   chassis.add(dimCone);
 
-  // Rear red HDR brake-light glow strips snapped directly to exported Mount_Brake_L/R anchors!
+  // Rear red HDR brake-light glow strips — ONLY attach when explicit Mount_Brake_L/R anchors exist
+  // (avoids floating rectangular bars sticking out past tapered third-party GLB rear cages like MadMax!)
   const brakeLights: THREE.Mesh[] = [];
-  const blY = Math.max(0.52, height * 0.49);
-  const blZ = rearZ - 0.16;
-  const blMounts = [
-    localMount('Mount_Brake_L') ?? new THREE.Vector3(-halfW * 0.42, blY, blZ),
-    localMount('Mount_Brake_R') ?? new THREE.Vector3(halfW * 0.42, blY, blZ),
-  ];
-  for (const bm of blMounts) {
-    const strip = new THREE.Mesh(
-      sharedBrakeStripGeo,
-      new THREE.MeshBasicMaterial({ color: _cBrakeIdle.clone() })
-    );
-    strip.scale.set(0.86, 0.85, 0.85);
-    strip.position.copy(bm);
-    chassis.add(strip);
-    brakeLights.push(strip);
+  const blMountL = localMount('Mount_Brake_L');
+  const blMountR = localMount('Mount_Brake_R');
+  if (blMountL || blMountR) {
+    const blY = Math.max(0.52, height * 0.49);
+    const blZ = rearZ - 0.16;
+    const blMounts = [
+      blMountL ?? new THREE.Vector3(-halfW * 0.34, blY, blZ),
+      blMountR ?? new THREE.Vector3(halfW * 0.34, blY, blZ),
+    ];
+    for (const bm of blMounts) {
+      const strip = new THREE.Mesh(
+        sharedBrakeStripGeo,
+        new THREE.MeshBasicMaterial({ color: _cBrakeIdle.clone() })
+      );
+      strip.scale.set(0.76, 0.76, 0.8);
+      strip.position.copy(bm);
+      chassis.add(strip);
+      brakeLights.push(strip);
+    }
   }
 
   // Hidden dummy flag mesh to preserve iconic RX-7 roofline & satisfy WarCarRig contract
@@ -1762,14 +1970,24 @@ function buildWarCarRigFromPrototype(
       damageStage,
       suspensionCompression,
       groundYOffset,
+      wheelOffsets,
     }) {
       const safeDt = Math.min(0.08, Math.max(0, dt));
 
-      // Animate real Blender-exported spinning wheels, front steering pivots, pulleys & throttle butterflies!
+      // Animate real Blender-exported spinning wheels, front steering pivots, per-wheel suspension travel, pulleys & butterflies!
+      const wheelTravelLerp = 1 - Math.exp(-16 * safeDt);
       for (let i = 0; i < wheelEntries.length; i++) {
         const we = wheelEntries[i];
+        const targetHolder = we.steerPivot ?? we.obj;
         if (we.steerPivot) we.steerPivot.rotation.y = steerAngle;
         we.obj.rotation.x = wheelSpin;
+        const wOff = airborne
+          ? -0.075
+          : wheelOffsets
+            ? Math.max(-0.085, Math.min(0.095, wheelOffsets[we.wheelIdx] * 0.68))
+            : 0;
+        const targetY = we.baseY + wOff;
+        targetHolder.position.y += (targetY - targetHolder.position.y) * wheelTravelLerp;
       }
       if (pulleyObjs.length > 0) {
         pulleyAngle += safeDt * (10 + throttle * 26 + speedMs * 0.6 + (boosting ? 18 : 0));
@@ -1909,4 +2127,5 @@ export function disposeGlbCarCache(): void {
     disposePrototypeGroup(proto.group);
   }
   prototypeCache.clear();
+  disposeSharedCarPbrDetailPack();
 }

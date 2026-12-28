@@ -182,9 +182,8 @@ export async function createAdaptiveRenderer(
         let tries = 0;
         const poll = () => {
           const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.ALREADY_SIGNALED;
-          if (status === gl.UNSIGNALED && tries++ < 60) {
-            // Back off to rAF / 8ms instead of hammering main thread every 2ms
-            window.setTimeout(poll, tries < 4 ? 8 : 16);
+          if (status === gl.UNSIGNALED && tries++ < 8) {
+            window.setTimeout(poll, 8);
           } else {
             if (sync) gl.deleteSync(sync);
             requestAnimationFrame(cb);

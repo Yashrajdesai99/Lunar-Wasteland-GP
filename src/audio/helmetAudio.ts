@@ -32,6 +32,7 @@ export interface HelmetAudioInput {
   revengeNearby?: boolean;
   damageStage?: number;
   gearNum: number;
+  engineRpm?: number;
   finalLap: boolean;
   engineProfile?: EngineAudioProfile;
 }
@@ -67,7 +68,9 @@ export function computeHelmetAudioTargets(params: HelmetAudioInput): HelmetAudio
   const isRotary = params.engineProfile === 'rotary';
   const speedNorm = Math.min(1.25, Math.max(0, params.speedKmh) / 185);
   const rpmNorm = params.racing
-    ? Math.min(1.32, 0.18 + ((speedNorm * 2.2) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
+    ? typeof params.engineRpm === 'number' && Number.isFinite(params.engineRpm)
+      ? Math.max(0.14, Math.min(1.32, params.engineRpm * 1.02 + (params.boosting ? 0.24 : 0)))
+      : Math.min(1.32, 0.18 + ((speedNorm * 2.2) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
     : 0.16;
 
   // Dramatic lunar vacuum silence while airborne on The Jump!
@@ -428,7 +431,9 @@ export class HelmetAudioEngine {
     // RPM & harmonic sweep (13B twin-rotor screams ~1.46x higher than cross-plane V8!)
     const speedNorm = Math.min(1.25, params.speedKmh / 185);
     const rpmNorm = params.racing
-      ? Math.min(1.32, 0.18 + ((speedNorm * 2.2) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
+      ? typeof params.engineRpm === 'number' && Number.isFinite(params.engineRpm)
+        ? Math.max(0.14, Math.min(1.32, params.engineRpm * 1.02 + (params.boosting ? 0.24 : 0)))
+        : Math.min(1.32, 0.18 + ((speedNorm * 2.2) % 0.65) + params.throttle * 0.35 + (params.boosting ? 0.3 : 0))
       : 0.16 + Math.sin(now * (isRotary ? 9.8 : 6.8)) * 0.028 + Math.sin(now * 14.3) * 0.012;
 
     if (isRotary) {
@@ -722,6 +727,25 @@ export class HelmetAudioEngine {
       slap.start(now);
       slap.stop(now + 0.06);
     }
+  }
+
+  public playDriftTierChime(tier: 1 | 2): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    const f0 = tier === 2 ? 784 : 523.25;
+    const f1 = tier === 2 ? 1174.66 : 659.25;
+    osc.frequency.setValueAtTime(f0, now);
+    osc.frequency.exponentialRampToValueAtTime(f1, now + 0.085);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(tier === 2 ? 0.15 : 0.10, now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, now + (tier === 2 ? 0.22 : 0.14));
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.24);
   }
 
   public playExhaustPop(burstCount = 1): void {

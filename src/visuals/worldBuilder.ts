@@ -1053,10 +1053,11 @@ export async function buildLunarWorld(
           void main() {
             vec2 c = gl_PointCoord - 0.5;
             float d = length(c) * 2.0;
-            float core = exp(-d * d * 5.2);
-            float alpha = core * vAlpha;
+            float core = exp(-d * d * 8.4);
+            float halo = exp(-d * d * 2.6) * 0.14;
+            float alpha = (core + halo) * vAlpha;
             if (alpha < 0.02) discard;
-            gl_FragColor = vec4(vColor * (1.0 + core * 0.45), alpha);
+            gl_FragColor = vec4(vColor * (1.05 + core * 0.65), alpha);
           }
         `,
         transparent: true,
@@ -1606,12 +1607,16 @@ export async function buildLunarWorld(
           vec3 n = normalize(vNormalW);
           float ndotv = clamp(dot(-n, normalize(vViewDirW)), 0.0, 1.0);
           float ndl = dot(n, normalize(uSunDir));
-          float halo = pow(max(0.0, 1.0 - ndotv), 4.0);
-          float sunSide = smoothstep(-0.46, 0.42, ndl);
+          // BackSide outer halo: ndotv=0 at sphere boundary, 1 at center -> fade strictly to 0 at boundary!
+          float innerFalloff = pow(ndotv, 2.4);
+          float outerSoft = smoothstep(0.0, 0.36, ndotv);
+          float limbPeak = exp(-pow((ndotv - 0.34) / 0.19, 2.0));
+          float halo = (limbPeak * 0.82 + innerFalloff * 0.18) * outerSoft;
+          float sunSide = smoothstep(-0.42, 0.46, ndl);
           float duskBand = exp(-pow((ndl + 0.14) / 0.24, 2.0));
           vec3 col = mix(uRimColor, uDuskColor, duskBand * 0.04);
-          float alpha = halo * (0.24 + 0.72 * sunSide) * 0.78;
-          gl_FragColor = vec4(col * alpha * 1.45, alpha);
+          float alpha = halo * (0.14 + 0.74 * sunSide) * 0.56;
+          gl_FragColor = vec4(col * alpha * 1.25, alpha);
         }
       `,
       side: THREE.BackSide,
@@ -2607,10 +2612,10 @@ export async function buildLunarWorld(
       vertexColors: true,
       map: textures.trackMap,
       bumpMap: textures.trackBump,
-      bumpScale: 0.22,
-      roughness: 0.96,
-      metalness: 0.02,
-      envMapIntensity: 0.08,
+      bumpScale: 0.28,
+      roughness: 0.68,
+      metalness: 0.06,
+      envMapIntensity: 0.68,
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
@@ -2618,24 +2623,28 @@ export async function buildLunarWorld(
       polygonOffsetUnits: -2,
     })
   );
-  // Crisp multi-scale basalt tarmac grain, subtle fissures & matte roughness breakup complementing trackMap!
+  // Forza-grade basalt tarmac: multi-scale grain, fissures, burnished twin rubber racing grooves
+  // catching Earthshine/sun/headlight specular reflections & mineral micro-flake glint!
   roadMat.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
-        varying vec3 vRoadPosW;`
+        varying vec3 vRoadPosW;
+        varying vec2 vRoadUv;`
       )
       .replace(
         '#include <worldpos_vertex>',
         `#include <worldpos_vertex>
-        vRoadPosW = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+        vRoadPosW = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vRoadUv = uv;`
       );
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
         varying vec3 vRoadPosW;
+        varying vec2 vRoadUv;
         float rdHash(vec2 p) {
           return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
         }
@@ -2656,20 +2665,35 @@ export async function buildLunarWorld(
         vec2 rdP = vRoadPosW.xz;
         float rdMacro = rdNoise(rdP * 0.24 - vec2(3.2, 5.8));
         float rdMid = rdNoise(rdP * 1.15 + vec2(7.3, -4.1));
-        float rdFine = rdNoise(rdP * 3.85 + rdMid * 0.8);
+        float rdFine = rdNoise(rdP * 4.2 + rdMid * 0.8);
+        // Burnished twin rubber racing grooves aligned to track ribbon profile (u = 0.34, 0.66)
+        float grooveL = exp(-pow((vRoadUv.x - 0.34) / 0.082, 2.0));
+        float grooveR = exp(-pow((vRoadUv.x - 0.66) / 0.082, 2.0));
+        float rdGroove = clamp(grooveL + grooveR, 0.0, 1.0);
+        // Organic basalt micro-aggregate mineral flake sparkle (noise-warped so zero grid pattern)
+        vec2 flakeUv = mat2(0.8, -0.6, 0.6, 0.8) * (rdP * 22.0) + vec2(rdMid * 5.7, rdMacro * 4.3);
+        float rdFlake = smoothstep(0.89, 0.995, rdHash(floor(flakeUv))) * (1.0 - rdGroove * 0.45);
         // Subtle weathered micro-fissures layered cleanly over trackMap ruts & curbs
-        float rdCrackA = 1.0 - smoothstep(0.0, 0.05, abs(rdNoise(rdP * 0.42 + rdMacro * 0.7) - 0.5));
-        float rdGrit = mix(0.88, 1.12, rdMacro * 0.36 + rdMid * 0.36 + rdFine * 0.28);
-        diffuseColor.rgb *= rdGrit * (1.0 - rdCrackA * 0.18);`
+        float rdCrackA = 1.0 - smoothstep(0.0, 0.048, abs(rdNoise(rdP * 0.42 + rdMacro * 0.7) - 0.5));
+        float rdGrit = mix(0.86, 1.14, rdMacro * 0.34 + rdMid * 0.36 + rdFine * 0.30);
+        float rdLaneMask = smoothstep(0.14, 0.24, vRoadUv.x) * (1.0 - smoothstep(0.76, 0.86, vRoadUv.x));
+        diffuseColor.rgb *= rdGrit * (1.0 - rdCrackA * 0.18) * mix(1.0, 0.84, rdGroove * rdLaneMask);
+        diffuseColor.rgb += vec3(0.11, 0.12, 0.14) * rdFlake * rdLaneMask;`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        float rdSpecBreak = rdNoise(vRoadPosW.xz * 1.65);
-        roughnessFactor = clamp(0.86 + rdSpecBreak * 0.12, 0.84, 0.99);`
+        float rdSpecBreak = rdNoise(vRoadPosW.xz * 1.45);
+        float rdPatch = smoothstep(0.32, 0.78, rdNoise(vRoadPosW.xz * 0.19 + vec2(4.1, -2.7)));
+        float rdGL = exp(-pow((vRoadUv.x - 0.34) / 0.088, 2.0));
+        float rdGR = exp(-pow((vRoadUv.x - 0.66) / 0.088, 2.0));
+        float rdLane = smoothstep(0.14, 0.22, vRoadUv.x) * (1.0 - smoothstep(0.78, 0.86, vRoadUv.x));
+        float rdPolish = clamp(rdGL + rdGR, 0.0, 1.0) * rdLane;
+        float rdBaseRough = mix(0.92, 0.58 + rdSpecBreak * 0.20, rdLane);
+        roughnessFactor = clamp(mix(rdBaseRough, 0.27 + rdPatch * 0.15, rdPolish * 0.85), 0.24, 0.96);`
       );
   };
-  roadMat.customProgramCacheKey = () => 'lunar-road-micrograin-v4';
+  roadMat.customProgramCacheKey = () => 'lunar-road-forza-v5';
   const roadMesh = new THREE.Mesh(roadGeo, roadMat);
   roadMesh.receiveShadow = true;
   roadMesh.castShadow = false;

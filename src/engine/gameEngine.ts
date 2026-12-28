@@ -14,6 +14,7 @@ import {
 } from '../game/raceState';
 import {
   BOT_PROFILES,
+  DEFAULT_SETTINGS,
   DIFFICULTIES,
   FRAME_BOOST_MODES,
   GRAPHICS_PRESETS,
@@ -23,6 +24,7 @@ import {
   TRACK_MAPS,
   type BootProgress,
   type CameraMode,
+  type CarFinishSettings,
   type DifficultyId,
   type FrameBoostMode,
   type GamePhase,
@@ -52,6 +54,8 @@ import {
   disposeGlbCarCache,
   loadGlbWarCar,
   setCarEnvironmentLighting,
+  setCarFinishTuning,
+  setCarPaintTint,
 } from '../vehicle/glbCarAdapter';
 import { TireTrackPool, WastelandParticlePool } from '../visuals/particles';
 import {
@@ -194,6 +198,7 @@ interface ExtendedAudioInput {
   revengeNearby: boolean;
   damageStage: number;
   gearNum: number;
+  engineRpm?: number;
   finalLap: boolean;
   engineProfile?: 'v8' | 'rotary';
 }
@@ -258,11 +263,18 @@ export class LunarGameEngine {
   private exploreMode = false;
   private mpActive = false;
   private mpSession: MultiplayerSession | null = null;
+  private mpWaitingForSync = false;
+  private mpGoAtMs = 0;
   private mpSendTimer = 0;
   private mpEmitStateCb: ((local: CarNetState, hostBots?: CarNetState[]) => void) | null = null;
   private readonly mpExtraRigPool: WarCarRig[] = [];
   private readonly mpRemoteById = new Map<string, NetworkController>();
   private readonly mpSlotById = new Map<string, number>();
+  private readonly mpLocalNetBuf: CarNetState = {
+    id: '', x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, speedKmh: 0,
+    s: 0, lap: 1, checkpoint: 0, progress: 0, boosting: false, drifting: false, damageStage: 0, t: 0,
+  };
+  private readonly mpHostBotsBuf: CarNetState[] = [];
   private readonly playerPhysics = new PlayerVehiclePhysics(this.circuit);
   private readonly audio = new HelmetAudioEngine();
   private readonly opponents: OpponentController[] = [];
@@ -364,6 +376,9 @@ export class LunarGameEngine {
   private lastGearNum = 1;
   private camRoll = 0;
   private camDriftYawLag = 0;
+  private camAccelLag = 0;
+  private camLatLead = 0;
+  private lastPadHapticMs = 0;
   private camBlendDist = 8.2;
   private camBlendHeight = 2.58;
   private camBlendFov = 63;
@@ -398,13 +413,13 @@ export class LunarGameEngine {
   private motionMediaQuery: MediaQueryList | null = null;
   private onMotionPrefChangeBound: ((e: MediaQueryListEvent) => void) | null = null;
 
-  // Interactive 360° Select Screen turntable orbit state
-  private selectAzimuth = -Math.PI * 0.72;
-  private selectElevation = 0.23;
-  private selectDistance = 9.6;
-  private selectTargetAz = -Math.PI * 0.72;
-  private selectTargetEl = 0.23;
-  private selectTargetDist = 9.6;
+  // Interactive 360° Select Screen turntable orbit state (tight low hero framing!)
+  private selectAzimuth = -Math.PI * 0.74;
+  private selectElevation = 0.19;
+  private selectDistance = 8.4;
+  private selectTargetAz = -Math.PI * 0.74;
+  private selectTargetEl = 0.19;
+  private selectTargetDist = 8.4;
   private orbitVelAz = 0;
   private orbitVelEl = 0;
   private orbitDragging = false;
@@ -637,6 +652,7 @@ export class LunarGameEngine {
     difficulty: DifficultyId;
     paint: PlayerPaintId;
     vehicle?: PlayerVehicleId;
+    carFinish?: CarFinishSettings;
     quality: GraphicsPresetMode;
     graphics?: GraphicsSettings;
     muted: boolean;
@@ -652,6 +668,14 @@ export class LunarGameEngine {
       preset: this.circuit.config.environment,
       sunDir: this.sunOffset,
     });
+    setCarFinishTuning(opts.carFinish ?? DEFAULT_SETTINGS.carFinish);
+    const initVehicleOpt = PLAYER_VEHICLES.find((v) => v.id === (opts.vehicle ?? 'war_rig'));
+    const initPaintOpt = PLAYER_PAINTS.find((p) => p.id === opts.paint) ?? PLAYER_PAINTS[0];
+    if (initVehicleOpt && !initVehicleOpt.tintable) {
+      setCarPaintTint(initPaintOpt.bodyHex, 1.0);
+    } else {
+      setCarPaintTint(null, 0);
+    }
     this.difficultyId = opts.difficulty;
     this.paintId = opts.paint;
     this.vehicleId = opts.vehicle ?? 'war_rig';
@@ -1276,7 +1300,7 @@ export class LunarGameEngine {
     const pal = this.circuit.config.palette;
     const envKey = `${worldEnv}|${this.sunOffset.x.toFixed(1)},${this.sunOffset.y.toFixed(1)},${this.sunOffset.z.toFixed(1)}|${pal.earthRimHex}`;
     const envIntensity =
-      worldEnv === 'europa' ? 1.02 : worldEnv === 'lunar' ? 0.76 : worldEnv === 'mars' ? 0.96 : 1.02;
+      worldEnv === 'europa' ? 1.56 : worldEnv === 'lunar' ? 1.52 : worldEnv === 'mdx' ? 1.24 : worldEnv === 'mars' ? 1.48 : 1.46;
     const cached = this.envCache.get(envKey);
     const cachedBg = this.bgCache.get(envKey);
     if (cached && cachedBg) {
@@ -1395,17 +1419,17 @@ export class LunarGameEngine {
     const rimAngle = angleToCam + Math.PI - 0.55;
     const coolAngle = angleToCam - 1.45;
 
-    key.position.set(ps.pos.x + Math.sin(keyAngle) * 8.2, ps.pos.y + 4.9, ps.pos.z + Math.cos(keyAngle) * 8.2);
+    key.position.set(ps.pos.x + Math.sin(keyAngle) * 7.4, ps.pos.y + 4.8, ps.pos.z + Math.cos(keyAngle) * 7.4);
     key.target.position.set(ps.pos.x, ps.pos.y + 0.9, ps.pos.z);
-    key.intensity = 12 * f;
+    key.intensity = 22 * f;
 
-    // Subtle living breathing flicker on the warm rust/cadmium rim edge light (tight decay avoids orange floor spill)
+    // Vivid copper-amber sculpted rim edge + crisp cool sapphire fill to ignite clearcoat & rust relief!
     const rimBreath = 1.0 + Math.sin(this.simTime * 2.3) * 0.05;
-    rim.position.set(ps.pos.x + Math.sin(rimAngle) * 6.5, ps.pos.y + 2.35, ps.pos.z + Math.cos(rimAngle) * 6.5);
-    rim.intensity = 11 * f * rimBreath;
+    rim.position.set(ps.pos.x + Math.sin(rimAngle) * 5.8, ps.pos.y + 2.15, ps.pos.z + Math.cos(rimAngle) * 5.8);
+    rim.intensity = 18 * f * rimBreath;
 
-    cool.position.set(ps.pos.x + Math.sin(coolAngle) * 7.9, ps.pos.y + 2.85, ps.pos.z + Math.cos(coolAngle) * 7.9);
-    cool.intensity = 11 * f;
+    cool.position.set(ps.pos.x + Math.sin(coolAngle) * 7.2, ps.pos.y + 2.65, ps.pos.z + Math.cos(coolAngle) * 7.2);
+    cool.intensity = 17 * f;
 
     if (accent.intensity >= 0 && this.paintSwapPulse > 0.004) {
       const pSq = this.paintSwapPulse * this.paintSwapPulse;
@@ -1925,6 +1949,8 @@ export class LunarGameEngine {
     this.lastGearNum = 1;
     this.camRoll = 0;
     this.camDriftYawLag = 0;
+    this.camAccelLag = 0;
+    this.camLatLead = 0;
     this.hitstopTimer = 0;
     // Also keep cachedBotStates in sync after map reset even if a bot rig hasn't mounted yet
     this.refreshBotSnapshots();
@@ -2349,6 +2375,11 @@ export class LunarGameEngine {
         const staged = nextRig;
         nextRig = null;
         this.swapPlayerCarRig(staged, opt.source === 'glb');
+        if (opt.tintable) {
+          setCarPaintTint(null, 0);
+        } else {
+          setCarPaintTint(paint.bodyHex, 1.0);
+        }
         if (this.benchMode) {
           this.benchLastTimings = {
             ...this.benchLastTimings,
@@ -2381,6 +2412,11 @@ export class LunarGameEngine {
     })();
   }
 
+  public setCarFinish(finish: Partial<CarFinishSettings>): void {
+    setCarFinishTuning(finish);
+    this.paintSwapPulse = Math.max(this.paintSwapPulse, 0.55);
+  }
+
   public setPaint(id: PlayerPaintId): void {
     if (this.paintId === id) return;
     this.paintId = id;
@@ -2391,8 +2427,13 @@ export class LunarGameEngine {
     if (this.playerCarIsGlb) {
       if (opt?.tintable && this.playerCar?.setPaint) {
         this.playerCar.setPaint(paint.bodyHex, paint.accentHex);
+        setCarPaintTint(null, 0);
+      } else {
+        // Pure live metallic recolor on stock GLB showcase cars (RX-7, VeilSide, MadMax) — zero red bleed!
+        setCarPaintTint(paint.bodyHex, 1.0);
       }
     } else {
+      setCarPaintTint(null, 0);
       this.buildPlayerCar();
       const ps = this.playerPhysics.state;
       this.syncCarVisuals(
@@ -3026,14 +3067,15 @@ export class LunarGameEngine {
     const nextMap = new Map<string, WarCarRig>();
     const nextRigList: WarCarRig[] = [];
 
+    let extraIdx = 0;
     const claimRig = (color: string, accent: string, number: string): WarCarRig => {
       if (availableRigs.length > 0) {
         const rig = availableRigs.shift()!;
         rig.root.visible = true;
         return rig;
       }
-      if (this.mpExtraRigPool.length > 0) {
-        const rig = this.mpExtraRigPool[0];
+      if (extraIdx < this.mpExtraRigPool.length) {
+        const rig = this.mpExtraRigPool[extraIdx++];
         rig.root.visible = true;
         return rig;
       }
@@ -3047,6 +3089,7 @@ export class LunarGameEngine {
       });
       this.scene.add(extra.root);
       this.mpExtraRigPool.push(extra);
+      extraIdx = this.mpExtraRigPool.length;
       return extra;
     };
 
@@ -3139,27 +3182,77 @@ export class LunarGameEngine {
     this.refreshBotSnapshots();
   }
 
-  public startMultiplayerRace(
+  /**
+   * Phase 1 of synchronized multiplayer start:
+   * Loads the host's chosen circuit, places every player & bot in assigned grid slots,
+   * and holds the race in `mpWaitingForSync = true` until EVERY peer reports ready.
+   */
+  public async prepareMultiplayerRace(
     session: MultiplayerSession,
     onSendState: (local: CarNetState, hostBots?: CarNetState[]) => void
-  ): void {
+  ): Promise<void> {
     this.mpActive = true;
     this.mpSession = session;
     this.mpEmitStateCb = onSendState;
     this.mpSendTimer = 0;
+    this.mpWaitingForSync = true;
+    this.mpGoAtMs = 0;
     this.exploreMode = false;
     this.playerPhysics.offRoadRoam = false;
     this.world?.setExploreMode?.(false);
 
     if (this.mapId !== session.mapId && this.initialized) {
       this.setMap(session.mapId);
-      this.pendingStartAfterMap = false;
-      return;
+      // Wait for async circuit swap + shader compile to complete before signalling ready
+      const deadline = performance.now() + 10000;
+      while ((this.mapSwapping || this.activeTransitionKind === 'map') && !this.destroyed && performance.now() < deadline) {
+        await yieldToMainThread();
+      }
     }
-    if (this.initialized) {
+    if (this.initialized && !this.destroyed) {
       this.configureMultiplayerOpponents(session);
-      this.startRace(false, false);
+      this.resetGridPositions();
+      this.countdownTimer = 3.2;
+      this.lastCountdownShown = 4;
+      this.launchRpm = 0.14;
+      this.setPhase('countdown');
+      this.world?.setCountdownLights?.(3, false);
+      this.resetFrameClock();
+      this.emitHud();
     }
+  }
+
+  /**
+   * Phase 3 of synchronized multiplayer start:
+   * Releases all players onto the exact shared wall-clock countdown target so everyone hits GO together.
+   */
+  public beginSynchronizedCountdown(localGoAtMs: number): void {
+    if (!this.mpActive) return;
+    this.mpWaitingForSync = false;
+    this.mpGoAtMs = localGoAtMs;
+    const remSec = Math.max(0, (localGoAtMs - Date.now()) / 1000);
+    this.countdownTimer = remSec;
+    this.lastCountdownShown = 4;
+    if (remSec > 0.05) {
+      this.setPhase('countdown');
+      this.world?.setCountdownLights?.(Math.min(3, Math.ceil(remSec)), false);
+    } else {
+      this.setPhase('playing');
+      this.world?.setCountdownLights?.(0, true);
+    }
+    this.resetFrameClock();
+    this.emitHud();
+  }
+
+  public startMultiplayerRace(
+    session: MultiplayerSession,
+    onSendState: (local: CarNetState, hostBots?: CarNetState[]) => void
+  ): void {
+    void this.prepareMultiplayerRace(session, onSendState).then(() => {
+      if (this.mpActive && this.mpWaitingForSync) {
+        this.beginSynchronizedCountdown(Date.now() + 3000);
+      }
+    });
   }
 
   public ingestRemoteCarStates(cars: CarNetState[]): void {
@@ -3193,7 +3286,10 @@ export class LunarGameEngine {
     if (!this.mpActive && !this.mpSession) return;
     this.mpActive = false;
     this.mpSession = null;
+    this.mpWaitingForSync = false;
+    this.mpGoAtMs = 0;
     this.mpEmitStateCb = null;
+    this.mpHostBotsBuf.length = 0;
     this.mpRemoteById.clear();
     this.mpSlotById.clear();
     for (const rig of this.mpExtraRigPool) {
@@ -3650,7 +3746,7 @@ export class LunarGameEngine {
     hood: number;
   } {
     if (mode === 'hood') {
-      return { dist: -0.35, height: 2.02, fov: 71, lookAhead: 42.0, lookHeight: 1.36, hood: 1 };
+      return { dist: -1.42, height: 2.24, fov: 72, lookAhead: 46.0, lookHeight: 1.54, hood: 1 };
     }
     if (mode === 'chase_wide') {
       return { dist: 12.6, height: 4.05, fov: 65, lookAhead: 20.0, lookHeight: 1.95, hood: 0 };
@@ -3697,14 +3793,16 @@ export class LunarGameEngine {
       }
       if (pad) {
         const rawX = pad.axes[0] ?? 0;
-        const deadzone = 0.12;
+        const deadzone = 0.09;
         if (Math.abs(rawX) > deadzone) {
           const norm = (Math.abs(rawX) - deadzone) / (1 - deadzone);
           // Smooth exponential curve for fine center precision + full lock authority
-          padSteer = Math.sign(rawX) * Math.pow(Math.min(1, norm), 1.35);
+          padSteer = Math.sign(rawX) * Math.pow(Math.min(1, norm), 1.38);
         }
-        padThrottle = pad.buttons[7]?.value ?? 0; // RT / R2
-        padBrake = pad.buttons[6]?.value ?? 0; // LT / L2
+        const rawRt = pad.buttons[7]?.value ?? 0; // RT / R2
+        const rawLt = pad.buttons[6]?.value ?? 0; // LT / L2
+        padThrottle = rawRt > 0.02 ? Math.pow(rawRt, 1.15) : 0;
+        padBrake = rawLt > 0.02 ? Math.pow(rawLt, 1.15) : 0;
         if (pad.buttons[12]?.pressed) padThrottle = Math.max(padThrottle, 1); // D-pad up
         if (pad.buttons[13]?.pressed) padBrake = Math.max(padBrake, 1); // D-pad down
         if (pad.buttons[14]?.pressed && Math.abs(padSteer) < 0.05) padSteer = -1; // D-pad left
@@ -3769,6 +3867,9 @@ export class LunarGameEngine {
   private handleContextRestored(): void {
     if (this.destroyed) return;
     this.contextLost = false;
+    cancelAnimationFrame(this.rafId);
+    window.clearTimeout(this.rafId);
+    this.rafId = 0;
     this.postPipeline?.dispose();
     this.postPipeline = null;
     this.warmedMatsRt = new WeakSet<THREE.Material>();
@@ -3786,16 +3887,18 @@ export class LunarGameEngine {
 
   private loop = (): void => {
     if (this.destroyed || this.contextLost) return;
-
-    const now = performance.now();
-    const fpsCap = this.graphicsSettings.fpsCap;
-    if (fpsCap > 0 && !this.handle.isSoftwareGl) {
-      const minMs = 1000 / fpsCap;
-      if (now - this.lastTimeMs < minMs - 1.5) {
-        this.rafId = requestAnimationFrame(this.loop);
-        return;
+    let rescheduledEarly = false;
+    try {
+      const now = performance.now();
+      const fpsCap = this.graphicsSettings.fpsCap;
+      if (fpsCap > 0 && !this.handle.isSoftwareGl) {
+        const minMs = 1000 / fpsCap;
+        if (now - this.lastTimeMs < minMs - 1.5) {
+          rescheduledEarly = true;
+          this.rafId = requestAnimationFrame(this.loop);
+          return;
+        }
       }
-    }
     const rawDt = Math.max(0.001, (now - this.lastTimeMs) / 1000);
     this.lastTimeMs = now;
     // Clamp max frame step to 2x fixed ticks (33.4ms) so slow frames never spiral into 3x physics work
@@ -4079,6 +4182,7 @@ export class LunarGameEngine {
     this.audioPayload.revengeNearby = revengeNearby;
     this.audioPayload.damageStage = ps.damageStage;
     this.audioPayload.gearNum = ps.gearNum;
+    this.audioPayload.engineRpm = ps.engineRpm;
     this.audioPayload.finalLap = pProg ? pProg.lap === PHYSICS_CONSTANTS.totalLaps : false;
     this.audioPayload.engineProfile = this.playerCarIsGlb ? 'rotary' : 'v8';
     this.audio.update(this.audioPayload);
@@ -4117,6 +4221,10 @@ export class LunarGameEngine {
       let heatCount = 0;
       let horizonY = 0.5;
       const isShowroom = this.phase === 'title' || this.phase === 'select';
+      if (isShowroom) {
+        // Keep showroom car, rust grain, clearcoat reflections & mud treads sharp!
+        this.drsScale = Math.max(this.drsScale, this.handle.isSoftwareGl ? 0.72 : 0.94);
+      }
       const isRaceLive = this.phase === 'playing' || this.phase === 'countdown';
       if (g.heatHaze && (isRaceLive || isShowroom)) {
         const pBackX = Math.sin(ps.yaw);
@@ -4310,8 +4418,14 @@ export class LunarGameEngine {
       this.updatePerfSnapshot();
     }
 
-    // Stay strictly vsync-locked via afterDraw (requestAnimationFrame on hardware/iGPU) — never drop to setTimeout jitter!
-    this.rafId = this.handle.afterDraw(this.loop);
+      // Stay strictly vsync-locked via afterDraw (requestAnimationFrame on hardware/iGPU) — never drop to setTimeout jitter!
+    } catch (frameErr) {
+      console.error('[LunarGameEngine] frame loop recovered from error:', frameErr);
+    } finally {
+      if (!rescheduledEarly && !this.destroyed && !this.contextLost) {
+        this.rafId = this.handle.afterDraw(this.loop);
+      }
+    }
   };
 
   private projectHeatSource(
@@ -4351,9 +4465,20 @@ export class LunarGameEngine {
   private stepSimulation(dt: number): void {
     const input = this.cachedFrameInput;
 
-    // War-start countdown sequence with interactive RPM sweet-spot launch + gantry light sync
+    // War-start countdown sequence with wall-clock multiplayer synchronization + launch sweet-spot
     if (this.phase === 'countdown') {
-      this.countdownTimer -= dt;
+      if (this.mpActive && this.mpWaitingForSync) {
+        this.countdownTimer = 3.0;
+        const targetRpm = 0.12 + input.throttle * 0.84;
+        this.launchRpm += (targetRpm - this.launchRpm) * (1 - Math.exp(-(input.throttle > 0.1 ? 4.8 : 3.2) * dt));
+        this.playerPhysics.step(dt, input, false);
+        return;
+      }
+      if (this.mpActive && this.mpGoAtMs > 0) {
+        this.countdownTimer = Math.max(0, (this.mpGoAtMs - Date.now()) / 1000);
+      } else {
+        this.countdownTimer -= dt;
+      }
       const shown = Math.max(0, Math.ceil(this.countdownTimer));
       // Smoothly rev launch needle with throttle so players can feather into the 5.5-7.8 sweet spot!
       const targetRpm = 0.12 + input.throttle * 0.84;
@@ -4451,7 +4576,33 @@ export class LunarGameEngine {
       );
       this.energyPulse = Math.max(this.energyPulse, 0.24);
     }
+    if (ps.upshiftEvent) {
+      this.boostKick = Math.max(this.boostKick, 0.22);
+      this.landingFovSnap = Math.max(this.landingFovSnap, 1.05);
+      this.pulseGamepadRumble(0.12, 0.28, 55);
+    }
     this.lastGearNum = ps.gearNum;
+
+    if (ps.driftTierUp === 1 || ps.driftTierUp === 2) {
+      const isTier2 = ps.driftTierUp === 2;
+      this.audio.playDriftTierChime(ps.driftTierUp);
+      if (vfxActive) {
+        const bx = Math.sin(ps.yaw);
+        const bz = Math.cos(ps.yaw);
+        this.particles.emitGlowBurst(
+          ps.pos.x + bx * 1.9,
+          ps.pos.y + 0.36,
+          ps.pos.z + bz * 1.9,
+          isTier2 ? 14 : 8,
+          bx * 0.85,
+          bz * 0.85,
+          isTier2 ? 14 : 9,
+          isTier2 ? 1 : 0,
+          ps.groundY
+        );
+      }
+      this.pulseGamepadRumble(isTier2 ? 0.28 : 0.14, isTier2 ? 0.52 : 0.28, isTier2 ? 85 : 55);
+    }
     if (vfxActive && ps.boosting && Math.random() < 0.65) {
       const bx = Math.sin(ps.yaw);
       const bz = Math.cos(ps.yaw);
@@ -4512,6 +4663,7 @@ export class LunarGameEngine {
       this.boostKick = Math.max(this.boostKick, isSuper ? 1.25 : 0.72);
       this.energyPulse = Math.max(this.energyPulse, isSuper ? 0.95 : 0.55);
       this.cameraTrauma = Math.min(1, this.cameraTrauma + (isSuper ? 0.3 : 0.16));
+      this.pulseGamepadRumble(isSuper ? 0.52 : 0.28, isSuper ? 0.72 : 0.42, isSuper ? 140 : 90);
     }
     if (ps.cleanLandingBonus) {
       this.showToast('CLEAN LANDING +22 NITRO');
@@ -4560,6 +4712,7 @@ export class LunarGameEngine {
       this.addDirectionalTrauma(0.68 * ps.landedImpact, 0, -1, 0);
       this.cameraDipVel -= Math.min(14, ps.landedImpact * 8.5);
       this.landingFovSnap = Math.max(-4.5, -ps.landedImpact * 3.6);
+      this.pulseGamepadRumble(Math.min(0.85, 0.35 + ps.landedImpact * 0.45), 0.5, 130);
     }
     if (ps.wallScrape > 0.1) {
       this.particles.emitSparks(
@@ -4708,58 +4861,67 @@ export class LunarGameEngine {
       }
     }
 
-    // 5. Broadcast local car state (+ host-simulated bots) at 20 Hz when in a multiplayer race
+    // 5. Broadcast local car state (+ host-simulated bots) at 20 Hz with zero-GC reused buffers!
     if (this.mpActive && this.mpSession && this.mpEmitStateCb) {
       this.mpSendTimer += dt;
       if (this.mpSendTimer >= 0.05) {
         this.mpSendTimer = 0;
-        const localCar: CarNetState = {
-          id: this.mpSession.localId,
-          x: ps.pos.x,
-          y: ps.pos.y,
-          z: ps.pos.z,
-          yaw: ps.yaw,
-          pitch: ps.pitch,
-          roll: ps.roll,
-          speedKmh: ps.speedKmh,
-          s: ps.s,
-          lap: pProg ? pProg.lap : 1,
-          checkpoint: pProg ? pProg.checkpointsPassed : 0,
-          progress: pProg ? pProg.progress : 0,
-          boosting: ps.boosting,
-          drifting: ps.drifting,
-          damageStage: ps.damageStage,
-          t: this.raceTime,
-        };
+        const lc = this.mpLocalNetBuf;
+        lc.id = this.mpSession.localId;
+        lc.x = ps.pos.x;
+        lc.y = ps.pos.y;
+        lc.z = ps.pos.z;
+        lc.yaw = ps.yaw;
+        lc.pitch = ps.pitch;
+        lc.roll = ps.roll;
+        lc.speedKmh = ps.speedKmh;
+        lc.s = ps.s;
+        lc.lap = pProg ? pProg.lap : 1;
+        lc.checkpoint = pProg ? pProg.checkpointsPassed : 0;
+        lc.progress = pProg ? pProg.progress : 0;
+        lc.boosting = ps.boosting;
+        lc.drifting = ps.drifting;
+        lc.damageStage = ps.damageStage;
+        lc.t = this.raceTime;
+
         let hostBots: CarNetState[] | undefined;
         if (this.mpSession.role === 'host') {
-          hostBots = [];
+          let bCount = 0;
           for (let i = 0; i < this.opponents.length; i++) {
             const op = this.opponents[i];
             if (!(op instanceof BotController)) continue;
             const st = this.cachedBotStates[i];
             const rp = this.racersProgress[i + 1];
-            hostBots.push({
-              id: op.id,
-              x: st.position.x,
-              y: st.position.y,
-              z: st.position.z,
-              yaw: st.yaw,
-              pitch: st.pitch,
-              roll: st.roll,
-              speedKmh: st.speed,
-              s: st.s,
-              lap: rp ? rp.lap : 1,
-              checkpoint: rp ? rp.checkpointsPassed : 0,
-              progress: rp ? rp.progress : 0,
-              boosting: st.boosting,
-              drifting: st.drifting,
-              damageStage: st.damageStage,
-              t: this.raceTime,
-            });
+            let slot = this.mpHostBotsBuf[bCount];
+            if (!slot) {
+              slot = {
+                id: op.id, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, speedKmh: 0,
+                s: 0, lap: 1, checkpoint: 0, progress: 0, boosting: false, drifting: false, damageStage: 0, t: 0,
+              };
+              this.mpHostBotsBuf.push(slot);
+            }
+            slot.id = op.id;
+            slot.x = st.position.x;
+            slot.y = st.position.y;
+            slot.z = st.position.z;
+            slot.yaw = st.yaw;
+            slot.pitch = st.pitch;
+            slot.roll = st.roll;
+            slot.speedKmh = st.speed;
+            slot.s = st.s;
+            slot.lap = rp ? rp.lap : 1;
+            slot.checkpoint = rp ? rp.checkpointsPassed : 0;
+            slot.progress = rp ? rp.progress : 0;
+            slot.boosting = st.boosting;
+            slot.drifting = st.drifting;
+            slot.damageStage = st.damageStage;
+            slot.t = this.raceTime;
+            bCount++;
           }
+          this.mpHostBotsBuf.length = bCount;
+          hostBots = this.mpHostBotsBuf;
         }
-        this.mpEmitStateCb(localCar, hostBots);
+        this.mpEmitStateCb(lc, hostBots);
       }
     }
   }
@@ -5326,28 +5488,28 @@ export class LunarGameEngine {
     const motionScale = !this.graphicsSettings.cameraShake ? 0.0 : this.reducedMotion ? 0.2 : 1.0;
 
     if (this.phase === 'title') {
-      // Sweeping low-angle hero orbit framing player war car + Scrap Colony gantry + monumental Earthrise in right 60%!
-      const orbitAngle = -0.28 + Math.sin(this.simTime * 0.21) * 0.24;
-      const orbitDist = 9.4 + Math.cos(this.simTime * 0.16) * 0.85;
-      const orbitHeight = 1.95 + Math.sin(this.simTime * 0.28) * 0.26;
-      const targetFov = isNarrow ? 54 : 47;
+      // Sweeping low-angle rear-3/4 hero framing parked cleanly in the open RIGHT half beside the Horizon left menu!
+      const orbitAngle = -0.66 + Math.sin(this.simTime * 0.2) * 0.14;
+      const orbitDist = 9.75 + Math.cos(this.simTime * 0.17) * 0.42;
+      const orbitHeight = 2.08 + Math.sin(this.simTime * 0.24) * 0.16;
+      const targetFov = isNarrow ? 50 : 44;
 
-      this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.25, ps.pos.z - 0.6);
+      this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.24, ps.pos.z - 0.35);
       this.camDesiredPos.set(
         this.camTargetPos.x + Math.sin(orbitAngle) * orbitDist,
         ps.pos.y + orbitHeight,
         this.camTargetPos.z + Math.cos(orbitAngle) * orbitDist
       );
       const groundY = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
-      if (this.camDesiredPos.y < groundY + 1.05) this.camDesiredPos.y = groundY + 1.05;
+      if (this.camDesiredPos.y < groundY + 0.95) this.camDesiredPos.y = groundY + 0.95;
 
       this.applyFrustumOffset(
         this.camTargetPos,
         this.camDesiredPos,
         targetFov,
         aspect,
-        isNarrow ? 0 : 0.28,
-        isNarrow ? 0.08 : -0.02,
+        isNarrow ? 0 : 0.25,
+        isNarrow ? 0.08 : -0.05,
         this.camLookAt
       );
       this.camRoll += (0 - this.camRoll) * (1 - Math.exp(-6 * dt));
@@ -5362,7 +5524,7 @@ export class LunarGameEngine {
     }
 
     if (this.phase === 'select') {
-      // Interactive 360° live showroom turntable (left-of-center on desktop away from right loadout rail!)
+      // Interactive 360° live showroom turntable (right-of-center on desktop away from left Garage deck!)
       if (!this.orbitDragging) {
         this.orbitIdleTimer += dt;
         const velDamp = Math.exp(-6.0 * dt);
@@ -5385,26 +5547,26 @@ export class LunarGameEngine {
       this.selectElevation += (this.selectTargetEl - this.selectElevation) * orbitK;
       this.selectDistance += (this.selectTargetDist - this.selectDistance) * orbitK;
 
-      const effDist = Math.max(5.5, this.selectDistance - this.paintSwapPulse * 0.2);
+      const effDist = Math.max(5.5, this.selectDistance - this.paintSwapPulse * 0.22);
       const cosEl = Math.cos(this.selectElevation);
-      const targetFov = isNarrow ? 54 : 44;
+      const targetFov = isNarrow ? 52 : 42;
 
-      this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.08, ps.pos.z - 0.18);
+      this.camTargetPos.set(ps.pos.x, ps.pos.y + 1.12, ps.pos.z - 0.15);
       this.camDesiredPos.set(
         this.camTargetPos.x + Math.sin(this.selectAzimuth) * effDist * cosEl,
-        this.camTargetPos.y + Math.sin(this.selectElevation) * effDist + 0.15,
+        this.camTargetPos.y + Math.sin(this.selectElevation) * effDist + 0.12,
         this.camTargetPos.z + Math.cos(this.selectAzimuth) * effDist * cosEl
       );
       const groundY = this.circuit.terrainHeightAt(this.camDesiredPos.x, this.camDesiredPos.z);
-      if (this.camDesiredPos.y < groundY + 0.72) this.camDesiredPos.y = groundY + 0.72;
+      if (this.camDesiredPos.y < groundY + 0.65) this.camDesiredPos.y = groundY + 0.65;
 
       this.applyFrustumOffset(
         this.camTargetPos,
         this.camDesiredPos,
         targetFov,
         aspect,
-        isNarrow ? 0 : -0.32,
-        isNarrow ? 0.26 : -0.02,
+        isNarrow ? 0 : aspect < 1.45 ? 0.34 : 0.26,
+        isNarrow ? 0.22 : -0.02,
         this.camLookAt
       );
       this.camRoll += (0 - this.camRoll) * (1 - Math.exp(-7 * dt));
@@ -5462,41 +5624,55 @@ export class LunarGameEngine {
 
     // Drift yaw lag trails heading proportionally to lateral slip so the sliding flank fills frame
     const chaseWeight = 1 - this.camBlendHood;
-    const targetYawLag = THREE.MathUtils.clamp(ps.driftSlipAngle * 0.36, -0.22, 0.22) * chaseWeight;
-    this.camDriftYawLag += (targetYawLag - this.camDriftYawLag) * (1 - Math.exp(-6.5 * dt));
+    const targetYawLag = THREE.MathUtils.clamp(ps.driftSlipAngle * 0.40, -0.26, 0.26) * chaseWeight;
+    this.camDriftYawLag += (targetYawLag - this.camDriftYawLag) * (1 - Math.exp(-6.8 * dt));
     const camYaw = ps.yaw - this.camDriftYawLag;
     const backX = Math.sin(camYaw);
     const backZ = Math.cos(camYaw);
     const rightX = Math.cos(camYaw);
     const rightZ = -Math.sin(camYaw);
 
-    const accelLag = Math.max(0, this.cachedFrameInput.throttle * (1 - Math.min(1, ps.speedMs / 65))) * 0.55 * chaseWeight * motionScale;
+    // Decoupled longitudinal weight-transfer camera spring: pulls back on launch/shift/nitro, leans in under braking!
+    const fInput = this.cachedFrameInput;
+    const targetAccelLag =
+      (Math.max(0, fInput.throttle * (1 - Math.min(1, ps.speedMs / 62))) * 0.85 +
+        ps.shiftKick * 0.42 -
+        fInput.brake * Math.min(1, ps.speedMs / 24) * 0.92) *
+      chaseWeight *
+      motionScale;
+    this.camAccelLag += (targetAccelLag - this.camAccelLag) * (1 - Math.exp(-(targetAccelLag < this.camAccelLag ? 8.5 : 5.8) * dt));
     const effDist =
       this.camBlendDist +
-      accelLag +
-      (this.boostKick * 0.92 * motionScale + this.boostVisual * 0.38) * chaseWeight;
-    const slipShift = THREE.MathUtils.clamp(ps.driftSlipAngle * 4.4, -2.7, 2.7) * chaseWeight;
+      this.camAccelLag +
+      (this.boostKick * 0.96 * motionScale + this.boostVisual * 0.44) * chaseWeight;
+
+    // Gentle outward apex camera lead opens visibility down the corner ahead
+    const targetLatLead =
+      THREE.MathUtils.clamp(ps.driftSlipAngle * 4.8 + fInput.steer * Math.min(1, ps.speedMs / 32) * 0.65, -3.1, 3.1) *
+      chaseWeight;
+    this.camLatLead += (targetLatLead - this.camLatLead) * (1 - Math.exp(-7.2 * dt));
     const airLift = (ps.airborne ? 0.62 : 0) * chaseWeight;
 
     // Velocity-blended apex look-ahead: glides eye smoothly into sweeping corners instead of snapping on steering taps
-    const speedBlend = THREE.MathUtils.clamp((ps.speedMs - 8) / 26, 0, 0.55) * chaseWeight;
+    const speedBlend = THREE.MathUtils.clamp((ps.speedMs - 8) / 26, 0, 0.58) * chaseWeight;
     const travelYaw = ps.speedMs > 5 ? Math.atan2(-ps.vel.x, -ps.vel.z) : ps.yaw;
     const deltaTravel = wrapAnglePi(travelYaw - ps.yaw);
     const aheadSmp = this.circuit.getSampleAtS(ps.s + 38);
     const curveYaw = Math.atan2(-aheadSmp.tangent.x, -aheadSmp.tangent.z);
     const deltaCurve = wrapAnglePi(curveYaw - ps.yaw);
-    const desiredLookYaw = ps.yaw + deltaTravel * speedBlend * 0.65 + THREE.MathUtils.clamp(deltaCurve, -0.45, 0.45) * 0.28 * speedBlend;
+    const desiredLookYaw = ps.yaw + deltaTravel * speedBlend * 0.68 + THREE.MathUtils.clamp(deltaCurve, -0.45, 0.45) * 0.30 * speedBlend;
     const dLookYaw = wrapAnglePi(desiredLookYaw - this.camLookYaw);
-    this.camLookYaw = wrapAnglePi(this.camLookYaw + dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 20 : 8.5) * dt)));
+    this.camLookYaw = wrapAnglePi(this.camLookYaw + dLookYaw * (1 - Math.exp(-(this.camBlendHood > 0.5 ? 22 : 9.2) * dt)));
 
+    const hoodPitchLook = ps.airborne ? ps.airPitchOffset * 4.5 * this.camBlendHood : 0;
     this.camDesiredPos.set(
-      ps.pos.x + backX * effDist + rightX * slipShift,
+      ps.pos.x + backX * effDist + rightX * this.camLatLead,
       ps.pos.y + this.camBlendHeight + airLift,
-      ps.pos.z + backZ * effDist + rightZ * slipShift
+      ps.pos.z + backZ * effDist + rightZ * this.camLatLead
     );
     this.camLookAt.set(
       ps.pos.x - Math.sin(this.camLookYaw) * this.camBlendLookAhead,
-      ps.pos.y + this.camBlendLookHeight,
+      ps.pos.y + this.camBlendLookHeight + hoodPitchLook,
       ps.pos.z - Math.cos(this.camLookYaw) * this.camBlendLookAhead
     );
 
@@ -5550,7 +5726,8 @@ export class LunarGameEngine {
     const speedShake = ps.airborne
       ? 0
       : Math.max(0, (ps.speedKmh - 92) / 115) * (ps.offTrack ? 0.12 : 0.036);
-    const totalShake = (traumaSq * 0.56 + speedShake + (ps.boosting ? 0.052 : 0)) * motionScale;
+    const curbBuzz = ps.airborne ? 0 : ps.curbRumble * 0.078;
+    const totalShake = (traumaSq * 0.56 + speedShake + curbBuzz + (ps.boosting ? 0.052 : 0)) * motionScale;
 
     this.tmpVec.copy(this.camCurrentLook);
     if (totalShake > 0.002) {
@@ -5593,6 +5770,34 @@ export class LunarGameEngine {
     const fovRate = ps.boosting ? 9.5 : 5.2;
     this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-fovRate * dt));
     this.camera.updateProjectionMatrix();
+  }
+
+  private pulseGamepadRumble(strong: number, weak: number, durationMs: number): void {
+    const now = performance.now();
+    if (now - this.lastPadHapticMs < 48) return;
+    try {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : null;
+      if (!pads) return;
+      for (let i = 0; i < pads.length; i++) {
+        const actuator = pads[i]?.vibrationActuator as
+          | { playEffect?: (type: string, params: Record<string, number>) => Promise<unknown> }
+          | undefined;
+        if (actuator?.playEffect) {
+          this.lastPadHapticMs = now;
+          void actuator
+            .playEffect('dual-rumble', {
+              startDelay: 0,
+              duration: durationMs,
+              weakMagnitude: Math.max(0, Math.min(1, weak)),
+              strongMagnitude: Math.max(0, Math.min(1, strong)),
+            })
+            .catch(() => {});
+          break;
+        }
+      }
+    } catch {
+      // Gamepad vibration not supported in this browser/device
+    }
   }
 
   private emitHud(): void {
@@ -5733,6 +5938,7 @@ export class LunarGameEngine {
       nearestLandmark,
       nearestLandmarkDist: Number.isFinite(nearestLandmarkDist) ? Math.round(nearestLandmarkDist) : 0,
       muted: this.audio.isMuted(),
+      mpWaiting: this.mpActive && this.mpWaitingForSync,
       launchQuality: this.launchToastTimer > 0 ? this.launchQuality : '',
       launchRpm: this.phase === 'countdown' ? this.launchRpm : undefined,
       impactFlash: this.impactFlash,

@@ -273,4 +273,106 @@ describe('PlayerVehiclePhysics & BotController anti-stuck hardening', () => {
       `Vertical velocity must stay clamped below extreme launch cap, got ${physics.state.vel.y}`
     );
   });
+
+  it('uses gearbox hysteresis to prevent hunting and emits upshiftEvent with bounded engineRpm', () => {
+    const circuit = new CraterCircuit();
+    const physics = new PlayerVehiclePhysics(circuit);
+    const smp = circuit.getSampleAtS(80);
+    const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+    physics.reset({ x: smp.position.x, y: smp.position.y, z: smp.position.z }, yaw, smp.s);
+
+    // Accelerate across 42 km/h threshold from standstill
+    let sawUpshift = false;
+    for (let i = 0; i < 60; i++) {
+      physics.step(1 / 60, FULL_THROTTLE, true);
+      if (physics.state.upshiftEvent) sawUpshift = true;
+      assert.ok(
+        physics.state.engineRpm >= 0 && physics.state.engineRpm <= 1,
+        `engineRpm out of [0..1]: ${physics.state.engineRpm}`
+      );
+      if (physics.state.gearNum >= 2 && sawUpshift) break;
+    }
+    assert.ok(sawUpshift, 'Expected upshiftEvent when accelerating from gear 1 to gear 2');
+    assert.equal(physics.state.gearNum, 2);
+
+    // Drop speed to 39 km/h (inside 36..42 hysteresis band) -> must HOLD gear 2, not hunt back to 1
+    const spd39 = 39 / 3.6;
+    physics.state.vel.x = -Math.sin(yaw) * spd39;
+    physics.state.vel.z = -Math.cos(yaw) * spd39;
+    physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 0 }, true);
+    assert.equal(physics.state.gearNum, 2, 'Expected hysteresis to hold gear 2 at 39 km/h');
+
+    // Drop speed to 33 km/h (below 36 km/h downshift threshold) -> downshifts cleanly to gear 1
+    const spd33 = 33 / 3.6;
+    physics.state.vel.x = -Math.sin(yaw) * spd33;
+    physics.state.vel.z = -Math.cos(yaw) * spd33;
+    physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 0 }, true);
+    assert.equal(physics.state.gearNum, 1, 'Expected downshift to gear 1 below 36 km/h');
+  });
+
+  it('emits sequential driftTierUp signals once per tier while power sliding', () => {
+    const circuit = new CraterCircuit();
+    const physics = new PlayerVehiclePhysics(circuit);
+    const smp = circuit.getSampleAtS(100);
+    const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+    physics.reset({ x: smp.position.x, y: smp.position.y, z: smp.position.z }, yaw, smp.s);
+    physics.state.vel.x = -Math.sin(yaw) * 32;
+    physics.state.vel.z = -Math.cos(yaw) * 32;
+
+    const tiers: number[] = [];
+    for (let i = 0; i < 65; i++) {
+      physics.step(1 / 60, { ...FULL_THROTTLE, steer: 1, drift: true }, true);
+      if (physics.state.driftTierUp > 0) tiers.push(physics.state.driftTierUp);
+    }
+    assert.deepEqual(tiers, [1, 2], `Expected driftTierUp [1, 2] once each, got ${JSON.stringify(tiers)}`);
+  });
+
+  it('trims airborne pitch attitude with throttle/brake and triggers curb rumble on track edges', () => {
+    const circuit = new CraterCircuit();
+    const physics = new PlayerVehiclePhysics(circuit);
+    const smp = circuit.getSampleAtS(120);
+    const yaw = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+
+    // Mid-air W vs S pitch trim check (lift car well above track surface)
+    physics.reset({ x: smp.position.x, y: smp.position.y + 8, z: smp.position.z }, yaw, smp.s);
+    physics.state.airborne = true;
+    physics.state.airTime = 0.2;
+    physics.state.vel.x = -Math.sin(yaw) * 28;
+    physics.state.vel.z = -Math.cos(yaw) * 28;
+    physics.state.vel.y = 2;
+    for (let i = 0; i < 20; i++) {
+      physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 1, brake: 0 }, true);
+    }
+    const noseDownOffset = physics.state.airPitchOffset;
+    assert.ok(noseDownOffset < -0.05, `Expected W to trim nose down (< -0.05), got ${noseDownOffset}`);
+
+    physics.reset({ x: smp.position.x, y: smp.position.y + 8, z: smp.position.z }, yaw, smp.s);
+    physics.state.airborne = true;
+    physics.state.airTime = 0.2;
+    physics.state.vel.x = -Math.sin(yaw) * 28;
+    physics.state.vel.z = -Math.cos(yaw) * 28;
+    physics.state.vel.y = 2;
+    for (let i = 0; i < 20; i++) {
+      physics.step(1 / 60, { ...FULL_THROTTLE, throttle: 0, brake: 1 }, true);
+    }
+    const noseUpOffset = physics.state.airPitchOffset;
+    assert.ok(noseUpOffset > 0.05, `Expected S to trim nose up (> 0.05), got ${noseUpOffset}`);
+
+    // Curb rumble strip check right along road edge at speed
+    const qEdge = circuit.querySurface(smp.position.x, smp.position.z);
+    const edgeLat = qEdge.halfWidth - 0.5;
+    physics.reset(
+      {
+        x: smp.position.x + smp.right.x * edgeLat,
+        y: smp.position.y,
+        z: smp.position.z + smp.right.z * edgeLat,
+      },
+      yaw,
+      smp.s
+    );
+    physics.state.vel.x = -Math.sin(yaw) * 28;
+    physics.state.vel.z = -Math.cos(yaw) * 28;
+    physics.step(1 / 60, FULL_THROTTLE, true);
+    assert.ok(physics.state.curbRumble > 0.5, `Expected curbRumble > 0.5 on edge, got ${physics.state.curbRumble}`);
+  });
 });

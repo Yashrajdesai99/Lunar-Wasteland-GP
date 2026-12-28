@@ -35,11 +35,13 @@ export const POST_PROCESS_DEFAULTS = {
   vignetteStrength: 0.28,
   /** Subtle silver-halide monochrome film grain (attenuated in pure black sky). */
   grainStrength: 0.014,
-  /** Slight quadratic radial chromatic aberration (razor-sharp center & car, ultra-clean lens). */
-  chromaticAberration: 0.00065,
-  chromaticBoostBonus: 0.00135,
+  /** Slight quadratic radial chromatic aberration (razor-sharp center, car & gantry optics). */
+  chromaticAberration: 0.00038,
+  chromaticBoostBonus: 0.00065,
   /** Filmic mid-contrast S-curve strength. */
-  contrast: 1.06,
+  contrast: 1.08,
+  /** Zero-overhead 5-tap Contrast-Adaptive Sharpening strength (Forza-grade surface crispness). */
+  sharpness: 0.42,
 } as const;
 
 function clamp01(x: number): number {
@@ -1014,8 +1016,8 @@ export function createCinematicPostPipeline(
 
         vec2 dir = uv - uCenter;
         float dist = length(dir);
-        float edgeMask = smoothstep(0.42, 0.90, dist);
-        vec2 stepVec = dir * (uStrength * edgeMask * 0.010);
+        float edgeMask = smoothstep(0.50, 0.96, dist);
+        vec2 stepVec = dir * (uStrength * edgeMask * 0.0068);
         vec4 acc = texture2D(tDiffuse, uv) * 0.20;
         acc += texture2D(tDiffuse, clamp(uv - stepVec * 0.24, 0.001, 0.999)) * 0.17;
         acc += texture2D(tDiffuse, clamp(uv - stepVec * 0.52, 0.001, 0.999)) * 0.15;
@@ -1051,6 +1053,7 @@ export function createCinematicPostPipeline(
       uVignette: { value: POST_PROCESS_DEFAULTS.vignetteStrength },
       uGrain: { value: POST_PROCESS_DEFAULTS.grainStrength },
       uContrast: { value: POST_PROCESS_DEFAULTS.contrast },
+      uSharpness: { value: POST_PROCESS_DEFAULTS.sharpness },
       uGradeMix: { value: 1.0 },
       uMdxMix: { value: 0.0 },
       uImpact: { value: 0.0 },
@@ -1100,6 +1103,7 @@ export function createCinematicPostPipeline(
       uniform float uVignette;
       uniform float uGrain;
       uniform float uContrast;
+      uniform float uSharpness;
       uniform float uGradeMix;
       uniform float uMdxMix;
       uniform float uImpact;
@@ -1128,6 +1132,20 @@ export function createCinematicPostPipeline(
         float gCh = texture2D(tDiffuse, vUv).g;
         float bCh = texture2D(tDiffuse, clamp(vUv - caOffset, 0.001, 0.999)).b;
         vec3 rawCol = clamp(vec3(rCh, gCh, bCh), 0.0, 1.0);
+        // Zero-cost 5-tap FidelityFX-style Contrast-Adaptive Sharpening (zero star ringing)
+        if (uSharpness > 0.01) {
+          vec2 px = 1.0 / max(uResolution, vec2(1.0));
+          vec3 cN = texture2D(tDiffuse, clamp(vUv + vec2(0.0, px.y), 0.001, 0.999)).rgb;
+          vec3 cS = texture2D(tDiffuse, clamp(vUv - vec2(0.0, px.y), 0.001, 0.999)).rgb;
+          vec3 cE = texture2D(tDiffuse, clamp(vUv + vec2(px.x, 0.0), 0.001, 0.999)).rgb;
+          vec3 cW = texture2D(tDiffuse, clamp(vUv - vec2(px.x, 0.0), 0.001, 0.999)).rgb;
+          vec3 mn = min(rawCol, min(min(cN, cS), min(cE, cW)));
+          vec3 mx = max(rawCol, max(max(cN, cS), max(cE, cW)));
+          vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.001)), 0.0, 1.0));
+          float kPeak = mix(-0.125, -0.19, clamp(uSharpness, 0.0, 1.0));
+          vec3 w = amp * kPeak * uSharpness;
+          rawCol = clamp((rawCol + (cN + cS + cE + cW) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+        }
         vec3 col = rawCol;
 
         float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));

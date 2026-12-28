@@ -9,6 +9,7 @@ import type { TransitionStatus } from './engine/transitionPipeline';
 import { loadSettings, saveSettings } from './game/storage';
 import {
   type BootProgress,
+  type CarFinishSettings,
   type DifficultyId,
   type GamePhase,
   type GraphicsSettings,
@@ -27,10 +28,12 @@ import {
   LoadingScreen,
   PauseModal,
   ResultsModal,
-  SelectOverlay,
-  SettingsModal,
   TitleOverlay,
 } from './hud/Menus';
+import { ExploreScreen } from './hud/ExploreScreen';
+import { GarageScreen } from './hud/GarageScreen';
+import { SettingsScreen } from './hud/SettingsScreen';
+import type { HorizonTopTab } from './hud/HorizonChrome';
 import { RacingHud } from './hud/RacingHud';
 import { MultiplayerModal } from './hud/MultiplayerModal';
 import { useIsTouchDevice } from './hud/useIsTouchDevice';
@@ -146,6 +149,7 @@ export default function App() {
   const [results, setResults] = useState<RaceResultsSnapshot | null>(null);
   const [showHowTo, setShowHowTo] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showExplore, setShowExplore] = useState(false);
   const [showMultiplayer, setShowMultiplayer] = useState(false);
   const roomRef = useRef<MultiplayerRoomManager | null>(null);
   const [roomSnap, setRoomSnap] = useState<RoomSnapshot>({
@@ -160,17 +164,23 @@ export default function App() {
     players: [],
     error: null,
     maxPlayers: 2,
+    pingMs: null,
   });
 
   useEffect(() => {
     const manager = new MultiplayerRoomManager({
       onUpdate: (snap) => setRoomSnap(snap),
-      onRaceStart: (session) => {
+      onPrepareRace: async (session) => {
         setShowMultiplayer(false);
         setSettings((prev) => ({ ...prev, mapId: session.mapId }));
-        engineRef.current?.startMultiplayerRace(session, (local, hostBots) => {
-          manager.sendLocalState(local, hostBots);
-        });
+        if (engineRef.current) {
+          await engineRef.current.prepareMultiplayerRace(session, (local, hostBots) => {
+            manager.sendLocalState(local, hostBots);
+          });
+        }
+      },
+      onStartAt: (localGoAtMs) => {
+        engineRef.current?.beginSynchronizedCountdown(localGoAtMs);
       },
       onRemoteStates: (cars) => {
         engineRef.current?.ingestRemoteCarStates(cars);
@@ -183,6 +193,7 @@ export default function App() {
     };
   }, []);
   const [selectInitialTab, setSelectInitialTab] = useState<'circuit' | 'garage'>('circuit');
+  void selectInitialTab;
   const [bootError, setBootError] = useState<string | null>(null);
   const [vehicleStatus, setVehicleStatus] = useState<{
     loading: boolean;
@@ -227,6 +238,17 @@ export default function App() {
       },
       onResults: (snap) => {
         setResults(snap);
+        const pos = snap.playerPosition;
+        const crReward = pos === 1 ? 50000 : pos === 2 ? 30000 : pos === 3 ? 20000 : 10000;
+        setSettings((prev) => {
+          const updated: PersistedSettings = {
+            ...prev,
+            credits: (prev.credits ?? 50000) + crReward,
+            driverLevel: Math.min(999, (prev.driverLevel ?? 1) + 1),
+          };
+          saveSettings(updated);
+          return updated;
+        });
       },
       onVehicleStatus: (status) => {
         setVehicleStatus(status);
@@ -282,6 +304,7 @@ export default function App() {
         difficulty: initial.difficulty,
         paint: initial.paint,
         vehicle: initial.vehicle,
+        carFinish: initial.carFinish,
         quality: initial.quality,
         graphics: initial.graphics,
         muted: initial.muted,
@@ -319,6 +342,19 @@ export default function App() {
         engineRef.current?.setQuality(partial.quality, next.graphics);
       }
       if (partial.muted !== undefined) engineRef.current?.setMuted(partial.muted);
+      return next;
+    });
+  };
+
+  const updateCarFinish = (partial: Partial<CarFinishSettings>) => {
+    setSettings((prev) => {
+      const nextFinish: CarFinishSettings = {
+        ...prev.carFinish,
+        ...partial,
+      };
+      const next: PersistedSettings = { ...prev, carFinish: nextFinish };
+      saveSettings(next);
+      engineRef.current?.setCarFinish(nextFinish);
       return next;
     });
   };
@@ -412,6 +448,34 @@ export default function App() {
     engineRef.current?.setTouchControl(key, value);
   };
 
+  const handleNavTab = (tab: HorizonTopTab) => {
+    setShowHowTo(false);
+    if (tab === 'campaign') {
+      setShowSettings(false);
+      setShowExplore(false);
+      setShowMultiplayer(false);
+      engineRef.current?.backToTitle();
+    } else if (tab === 'garage') {
+      setShowSettings(false);
+      setShowExplore(false);
+      setShowMultiplayer(false);
+      setSelectInitialTab('garage');
+      engineRef.current?.openSelect();
+    } else if (tab === 'explore') {
+      setShowSettings(false);
+      setShowMultiplayer(false);
+      setShowExplore(true);
+    } else if (tab === 'online') {
+      setShowSettings(false);
+      setShowExplore(false);
+      setShowMultiplayer(true);
+    } else if (tab === 'settings') {
+      setShowExplore(false);
+      setShowMultiplayer(false);
+      setShowSettings(true);
+    }
+  };
+
   return (
     <main className="relative w-full h-full overflow-hidden bg-[#0D0A08]">
       {/* Isolated WebGPU / WebGL2 mount container */}
@@ -485,9 +549,12 @@ export default function App() {
         </div>
       )}
 
-      {phase === 'title' && boot.done && !bootError && (
+      {phase === 'title' && boot.done && !bootError && !showExplore && !showMultiplayer && !showSettings && (
         <TitleOverlay
           mapId={settings.mapId}
+          vehicle={settings.vehicle}
+          credits={settings.credits}
+          driverLevel={settings.driverLevel}
           frameBoost={hud.frameBoost ?? settings.graphics.frameBoost}
           onSelectMap={handleSelectMap}
           onCycleFrameBoost={() => {
@@ -496,17 +563,15 @@ export default function App() {
           }}
           onOpenSelect={(tab = 'circuit') => {
             setSelectInitialTab(tab);
-            engineRef.current?.openSelect();
+            if (tab === 'circuit') setShowExplore(true);
+            else engineRef.current?.openSelect();
           }}
           onQuickRace={() => {
             if (isTouch) requestFullscreenLandscape();
             engineRef.current?.exitMultiplayer();
             engineRef.current?.startRace(false);
           }}
-          onExploreMap={() => {
-            if (isTouch) requestFullscreenLandscape();
-            engineRef.current?.startExplore();
-          }}
+          onExploreMap={() => setShowExplore(true)}
           onOpenMultiplayer={() => setShowMultiplayer(true)}
           onOpenHowTo={() => setShowHowTo(true)}
           onOpenSettings={() => setShowSettings(true)}
@@ -514,14 +579,17 @@ export default function App() {
         />
       )}
 
-      {phase === 'select' && !bootError && (
-        <SelectOverlay
+      {phase === 'select' && !bootError && !showExplore && !showMultiplayer && !showSettings && (
+        <GarageScreen
           mapId={settings.mapId}
           bestRecordsByMap={settings.bestRecordsByMap}
-          initialTab={selectInitialTab}
           difficulty={settings.difficulty}
           paint={settings.paint}
           vehicle={settings.vehicle}
+          carFinish={settings.carFinish}
+          credits={settings.credits ?? 50000}
+          driverLevel={settings.driverLevel ?? 1}
+          frameBoost={hud.frameBoost ?? settings.graphics.frameBoost}
           vehicleLoading={vehicleStatus.loading}
           vehicleProgress={vehicleStatus.progress}
           vehicleError={vehicleStatus.error}
@@ -529,13 +597,19 @@ export default function App() {
           onSelectDifficulty={(id: DifficultyId) => updateSettings({ difficulty: id })}
           onSelectPaint={(id: PlayerPaintId) => updateSettings({ paint: id })}
           onSelectVehicle={(id) => updateSettings({ vehicle: id })}
+          onChangeCarFinish={updateCarFinish}
+          onSelectTab={handleNavTab}
+          onCycleFrameBoost={() => {
+            const next = engineRef.current?.cycleFrameBoost();
+            if (next) updateGraphics({ frameBoost: next });
+          }}
+          onOpenControls={() => setShowHowTo(true)}
           onLaunch={() => {
             if (isTouch) requestFullscreenLandscape();
             engineRef.current?.startRace(false);
           }}
           onExplore={() => {
-            if (isTouch) requestFullscreenLandscape();
-            engineRef.current?.startExplore();
+            setShowExplore(true);
           }}
           onBack={() => engineRef.current?.backToTitle()}
         />
@@ -596,10 +670,52 @@ export default function App() {
 
       {showHowTo && <HowToPlayModal onClose={() => setShowHowTo(false)} />}
 
+      {showExplore && (
+        <ExploreScreen
+          mapId={settings.mapId}
+          bestRecordsByMap={settings.bestRecordsByMap}
+          credits={settings.credits ?? 50000}
+          driverLevel={settings.driverLevel ?? 1}
+          frameBoost={hud.frameBoost ?? settings.graphics.frameBoost}
+          onSelectMap={handleSelectMap}
+          onSelectTab={handleNavTab}
+          onCycleFrameBoost={() => {
+            const next = engineRef.current?.cycleFrameBoost();
+            if (next) updateGraphics({ frameBoost: next });
+          }}
+          onStartExplore={(targetMap) => {
+            if (targetMap !== settings.mapId) handleSelectMap(targetMap);
+            setShowExplore(false);
+            if (isTouch) requestFullscreenLandscape();
+            engineRef.current?.startExplore();
+          }}
+          onStartRace={(targetMap) => {
+            if (targetMap !== settings.mapId) handleSelectMap(targetMap);
+            setShowExplore(false);
+            if (isTouch) requestFullscreenLandscape();
+            engineRef.current?.exitMultiplayer();
+            engineRef.current?.startRace(false);
+          }}
+          onOpenControls={() => setShowHowTo(true)}
+          onBack={() => setShowExplore(false)}
+        />
+      )}
+
       {showMultiplayer && (
         <MultiplayerModal
           room={roomSnap}
           defaultMapId={settings.mapId}
+          vehicle={settings.vehicle}
+          credits={settings.credits ?? 50000}
+          driverLevel={settings.driverLevel ?? 1}
+          frameBoost={hud.frameBoost ?? settings.graphics.frameBoost}
+          bestRecordsByMap={settings.bestRecordsByMap}
+          onSelectTab={handleNavTab}
+          onCycleFrameBoost={() => {
+            const next = engineRef.current?.cycleFrameBoost();
+            if (next) updateGraphics({ frameBoost: next });
+          }}
+          onOpenControls={() => setShowHowTo(true)}
           onHostRoom={({ mode, mapId, fillBots, playerName }) => {
             roomRef.current?.hostRoom({
               mode,
@@ -630,7 +746,7 @@ export default function App() {
       )}
 
       {showSettings && (
-        <SettingsModal
+        <SettingsScreen
           settings={{
             ...settings,
             graphics: {
@@ -647,6 +763,8 @@ export default function App() {
           onClearRecords={() =>
             updateSettings({ bestRaceTime: null, bestLapTime: null, bestRecordsByMap: {} })
           }
+          onSelectTab={handleNavTab}
+          onOpenControls={() => setShowHowTo(true)}
           onClose={() => setShowSettings(false)}
         />
       )}

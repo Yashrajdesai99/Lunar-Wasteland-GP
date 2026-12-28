@@ -651,8 +651,8 @@ export function RacingHud({
             />
           </div>
 
-          {/* Bare crisp white telemetry stack beside minimap (zero boxes!) */}
-          <div className="flex flex-col gap-1 pt-6 cx-text-shadow leading-tight">
+          {/* Bare crisp white telemetry stack beside minimap with subtle motorsport accent rule */}
+          <div className="flex flex-col gap-1 pt-5 pl-2.5 border-l-2 border-white/25 cx-text-shadow leading-tight">
             {isExplore ? (
               <>
                 <div className={`font-display font-extrabold text-white tracking-wide leading-none ${isTouch ? 'text-[18px]' : 'text-[23px]'}`}>
@@ -788,7 +788,16 @@ export function RacingHud({
 
       {/* ── CENTER CONTEXTUAL ALERTS (Clean minimal Street pills above car) ── */}
       <div className="pointer-events-none fixed inset-x-0 top-14 sm:top-16 flex flex-col items-center gap-1.5 px-4">
-        {countdownText && (
+        {hud.mpWaiting && (
+          <div className="mt-4 sm:mt-6 px-5 py-2 rounded-full bg-[#090C12]/90 border border-[#48B87E]/80 shadow-lg flex items-center gap-2.5">
+            <span className="w-2 h-2 rounded-full bg-[#48B87E] loading-status-pulse" />
+            <span className="font-display font-black text-xl sm:text-2xl tracking-[0.14em] text-[#EDE8DF] leading-none">
+              SYNCING PLAYERS — HOLD
+            </span>
+          </div>
+        )}
+
+        {!hud.mpWaiting && countdownText && (
           <div className="flex flex-col items-center mt-4 sm:mt-6">
             <div
               key={countdownText}
@@ -862,10 +871,16 @@ export function RacingHud({
 
       {/* Tiny subtle desktop bottom hint bar (leaves entire lower road wide open!) */}
       {!isTouch && (
-        <div className="pointer-events-none flex items-end justify-between text-[9.5px] font-mono-hud tracking-[0.14em] text-white/62 cx-text-shadow">
-          <span>{hud.damageStage > 0 ? `ARMOR ${Math.max(0, 3 - hud.damageStage)}/3` : ''}</span>
-          <span className="hidden md:inline">WASD DRIVE · SHIFT DRIFT · SPACE NITRO · TAB MAP · R RESET · C CAM · P PAUSE</span>
-          <span className="tabular-nums text-[#62D2D0]">NO2 {Math.round(boostPct)}%</span>
+        <div className="pointer-events-none flex items-end justify-between text-[9.5px] font-mono-hud tracking-[0.14em] text-white/70 cx-text-shadow">
+          <span className="px-2 py-0.5 bg-black/32 border border-white/12 rounded-[2px]">
+            {hud.damageStage > 0 ? `ARMOR ${Math.max(0, 3 - hud.damageStage)}/3` : activeMapMeta.shortName}
+          </span>
+          <span className="hidden md:inline px-2.5 py-0.5 bg-black/28 border border-white/10 rounded-[2px]">
+            WASD DRIVE · SHIFT DRIFT · SPACE NITRO · TAB MAP · R RESET · C CAM · P PAUSE
+          </span>
+          <span className="px-2 py-0.5 bg-black/32 border border-[#62D2D0]/30 rounded-[2px] tabular-nums text-[#7BEAE8] font-bold">
+            NO2 {Math.round(boostPct)}%
+          </span>
         </div>
       )}
 

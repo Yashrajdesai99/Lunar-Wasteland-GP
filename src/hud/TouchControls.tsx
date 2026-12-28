@@ -7,7 +7,7 @@ export type TouchSteerMode = 'arrows' | 'wheel' | 'tilt';
 const STEER_MODE_KEY = 'az_touch_steer_mode';
 const AUTO_GAS_KEY = 'az_touch_auto_gas';
 
-function pulseHaptic(ms = 7): void {
+function pulseHaptic(ms: number | number[] = 7): void {
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       navigator.vibrate(ms);
@@ -70,14 +70,26 @@ export function TouchControls({
 
   const [active, setActive] = useState<Record<string, boolean>>({});
   const [sliderPos, setSliderPos] = useState(0);
+  const [wheelDragging, setWheelDragging] = useState(false);
   const [tiltPos, setTiltPos] = useState(0);
 
   // True independent multi-touch maps so rapid Left<->Right thumb switching NEVER drops inputs!
   const arrowPointersRef = useRef<Map<number, 'left' | 'right'>>(new Map());
+  const pedalPointersRef = useRef<Map<number, 'gas' | 'brake'>>(new Map());
   const sliderPointerId = useRef<number | null>(null);
   const brakeHeldRef = useRef(false);
   const manualGasRef = useRef(false);
   const lastEmittedSteer = useRef(0);
+  const prevDriftTierRef = useRef<0 | 1 | 2>(0);
+
+  useEffect(() => {
+    if (!isTouch) return;
+    const tier: 0 | 1 | 2 = driftCharge >= 0.72 ? 2 : driftCharge >= 0.42 ? 1 : 0;
+    if (tier > prevDriftTierRef.current) {
+      pulseHaptic(tier === 2 ? [12, 24, 18] : 12);
+    }
+    prevDriftTierRef.current = tier;
+  }, [isTouch, driftCharge]);
 
   const emitSteer = (val: number) => {
     const clamped = Math.max(-1, Math.min(1, val));
@@ -96,6 +108,25 @@ export function TouchControls({
     const rightActive = Array.from(arrowPointersRef.current.values()).includes('right');
     setActive((s) => ({ ...s, left: leftActive, right: rightActive }));
     emitSteer(latest === 'left' ? -1 : latest === 'right' ? 1 : 0);
+  };
+
+  const syncPedals = () => {
+    const vals = Array.from(pedalPointersRef.current.values());
+    const hasGas = vals.includes('gas');
+    const hasBrake = vals.includes('brake');
+    manualGasRef.current = hasGas;
+    brakeHeldRef.current = hasBrake;
+    setActive((s) => ({ ...s, gas: hasGas, brake: hasBrake }));
+    onControl('brake', hasBrake ? 1 : 0);
+    if (hasBrake && autoGas) {
+      onControl('throttle', hasGas ? 1 : 0);
+    } else if (hasGas) {
+      onControl('throttle', 1);
+    } else if (autoGas && phase === 'playing') {
+      onControl('throttle', 1);
+    } else {
+      onControl('throttle', 0);
+    }
   };
 
   useEffect(() => {
@@ -139,10 +170,12 @@ export function TouchControls({
     if (!isTouch) return;
     if (phase === 'paused') {
       arrowPointersRef.current.clear();
+      pedalPointersRef.current.clear();
       sliderPointerId.current = null;
       brakeHeldRef.current = false;
       manualGasRef.current = false;
       lastEmittedSteer.current = 0;
+      prevDriftTierRef.current = 0;
       onControl('steer', 0);
       onControl('throttle', 0);
       onControl('brake', 0);
@@ -150,6 +183,7 @@ export function TouchControls({
       onControl('boost', false);
       setActive({});
       setSliderPos(0);
+      setWheelDragging(false);
     }
   }, [phase, isTouch, onControl]);
 
@@ -181,31 +215,15 @@ export function TouchControls({
     'data-active': active[id] ? 'true' : 'false',
   });
 
-  const bindArrow = (dir: 'left' | 'right') => ({
-    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
-      e.preventDefault();
-      e.stopPropagation();
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore capture fallback
-      }
-      pulseHaptic(6);
-      arrowPointersRef.current.set(e.pointerId, dir);
-      syncArrowSteer();
-    },
-    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
-      e.preventDefault();
-      e.stopPropagation();
-      arrowPointersRef.current.delete(e.pointerId);
-      syncArrowSteer();
-    },
-    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
-      arrowPointersRef.current.delete(e.pointerId);
-      syncArrowSteer();
-    },
-    'data-active': active[dir] ? 'true' : 'false',
-  });
+  const dirFromArrowsX = (el: HTMLElement, clientX: number): 'left' | 'right' => {
+    const rect = el.getBoundingClientRect();
+    return clientX < rect.left + rect.width * 0.5 ? 'left' : 'right';
+  };
+
+  const pedalFromY = (el: HTMLElement, clientY: number): 'gas' | 'brake' => {
+    const rect = el.getBoundingClientRect();
+    return clientY < rect.top + rect.height * 0.54 ? 'gas' : 'brake';
+  };
 
   const applyWheelPointer = (el: HTMLElement, clientX: number, clientY: number) => {
     const rect = el.getBoundingClientRect();
@@ -239,12 +257,48 @@ export function TouchControls({
       {/* Left Cluster: Pure airy glass < / > steering chevrons + stacked Nitro & Handbrake rings */}
       <div className="pointer-events-auto flex items-end gap-3.5">
         {steerMode === 'arrows' && (
-          <div className="flex items-center gap-2.5">
+          <div
+            className="flex items-center gap-2.5 touch-none"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore capture fallback
+              }
+              const dir = dirFromArrowsX(e.currentTarget, e.clientX);
+              pulseHaptic(6);
+              arrowPointersRef.current.set(e.pointerId, dir);
+              syncArrowSteer();
+            }}
+            onPointerMove={(e) => {
+              if (!arrowPointersRef.current.has(e.pointerId)) return;
+              e.preventDefault();
+              const prevDir = arrowPointersRef.current.get(e.pointerId);
+              const nextDir = dirFromArrowsX(e.currentTarget, e.clientX);
+              if (nextDir !== prevDir) {
+                pulseHaptic(5);
+                arrowPointersRef.current.set(e.pointerId, nextDir);
+                syncArrowSteer();
+              }
+            }}
+            onPointerUp={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              arrowPointersRef.current.delete(e.pointerId);
+              syncArrowSteer();
+            }}
+            onPointerCancel={(e) => {
+              arrowPointersRef.current.delete(e.pointerId);
+              syncArrowSteer();
+            }}
+          >
             <button
               type="button"
               aria-label="Steer left"
-              className="cx-pedal w-[76px] h-[94px] rounded-[16px] flex items-center justify-center text-white/88"
-              {...bindArrow('left')}
+              data-active={active.left ? 'true' : 'false'}
+              className="pointer-events-none cx-pedal w-[76px] h-[94px] rounded-[16px] flex items-center justify-center text-white/88"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -261,8 +315,8 @@ export function TouchControls({
             <button
               type="button"
               aria-label="Steer right"
-              className="cx-pedal w-[76px] h-[94px] rounded-[16px] flex items-center justify-center text-white/88"
-              {...bindArrow('right')}
+              data-active={active.right ? 'true' : 'false'}
+              className="pointer-events-none cx-pedal w-[76px] h-[94px] rounded-[16px] flex items-center justify-center text-white/88"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -290,6 +344,7 @@ export function TouchControls({
               e.preventDefault();
               if (sliderPointerId.current !== null) return;
               sliderPointerId.current = e.pointerId;
+              setWheelDragging(true);
               try {
                 e.currentTarget.setPointerCapture(e.pointerId);
               } catch {
@@ -307,18 +362,22 @@ export function TouchControls({
               if (sliderPointerId.current !== e.pointerId) return;
               e.preventDefault();
               sliderPointerId.current = null;
+              setWheelDragging(false);
               setSliderPos(0);
               emitSteer(0);
             }}
             onPointerCancel={() => {
               sliderPointerId.current = null;
+              setWheelDragging(false);
               setSliderPos(0);
               emitSteer(0);
             }}
           >
             <svg
               viewBox="0 0 100 100"
-              className="w-[100px] h-[100px] pointer-events-none transition-transform duration-75 ease-out"
+              className={`w-[100px] h-[100px] pointer-events-none ${
+                wheelDragging ? '' : 'transition-transform duration-150 ease-out'
+              }`}
               style={{ transform: `rotate(${(sliderPos * 105).toFixed(1)}deg)` }}
               aria-hidden="true"
             >
@@ -426,28 +485,53 @@ export function TouchControls({
         </div>
       </div>
 
-      {/* Right Cluster: Pure sculpted translucent outline Gas (^^) & Brake (v) pedals */}
-      <div className="pointer-events-auto flex flex-col items-end gap-2.5">
+      {/* Right Cluster: Sculpted slide-capable translucent Gas (^^) & Brake (v) pedals */}
+      <div
+        className="pointer-events-auto flex flex-col items-end gap-2.5 touch-none"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore capture fallback
+          }
+          const pedal = pedalFromY(e.currentTarget, e.clientY);
+          pulseHaptic(7);
+          pedalPointersRef.current.set(e.pointerId, pedal);
+          syncPedals();
+        }}
+        onPointerMove={(e) => {
+          if (!pedalPointersRef.current.has(e.pointerId)) return;
+          e.preventDefault();
+          const prevPedal = pedalPointersRef.current.get(e.pointerId);
+          const nextPedal = pedalFromY(e.currentTarget, e.clientY);
+          if (nextPedal !== prevPedal) {
+            pulseHaptic(5);
+            pedalPointersRef.current.set(e.pointerId, nextPedal);
+            syncPedals();
+          }
+        }}
+        onPointerUp={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          pedalPointersRef.current.delete(e.pointerId);
+          syncPedals();
+        }}
+        onPointerCancel={(e) => {
+          pedalPointersRef.current.delete(e.pointerId);
+          syncPedals();
+        }}
+      >
         <button
           type="button"
           aria-label="Accelerate"
-          className={`cx-pedal cx-pedal-gas w-[78px] h-[82px] rounded-[16px] flex flex-col items-center justify-center ${
+          data-active={active.gas ? 'true' : 'false'}
+          className={`pointer-events-none cx-pedal cx-pedal-gas w-[78px] h-[82px] rounded-[16px] flex flex-col items-center justify-center ${
             autoGas && !brakeHeldRef.current && phase === 'playing'
               ? 'border-[#6EE7A8]/88 text-[#8CF4BC]'
               : 'text-white/90'
           }`}
-          {...bindBtn(
-            'gas',
-            () => {
-              manualGasRef.current = true;
-              onControl('throttle', 1);
-            },
-            () => {
-              manualGasRef.current = false;
-              if (!autoGas || brakeHeldRef.current) onControl('throttle', 0);
-            },
-            7
-          )}
         >
           <svg
             viewBox="0 0 24 24"
@@ -465,21 +549,8 @@ export function TouchControls({
         <button
           type="button"
           aria-label="Brake or reverse"
-          className="cx-pedal cx-pedal-brake w-[78px] h-[68px] rounded-[16px] flex items-center justify-center text-white/82"
-          {...bindBtn(
-            'brake',
-            () => {
-              brakeHeldRef.current = true;
-              onControl('brake', 1);
-              if (autoGas) onControl('throttle', 0);
-            },
-            () => {
-              brakeHeldRef.current = false;
-              onControl('brake', 0);
-              if (autoGas && phase === 'playing') onControl('throttle', 1);
-            },
-            7
-          )}
+          data-active={active.brake ? 'true' : 'false'}
+          className="pointer-events-none cx-pedal cx-pedal-brake w-[78px] h-[68px] rounded-[16px] flex items-center justify-center text-white/82"
         >
           <svg
             viewBox="0 0 24 24"

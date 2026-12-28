@@ -26,6 +26,357 @@
   --font-display: 'Big Shoulders Display', 'Barlow Condensed', sans-serif;
   --font-ui: 'Barlow Condensed', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  /* GPU-composited motorsport deceleration curves (no bounce/elastic) */
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Forza Horizon-inspired clean translucent motorsport cards (zero GPU backdrop-blur!) */
+@keyframes hzNavDrop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes hzRiseIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hzPanelSwap {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes hzHeroSwap {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes hzSheenSweep {
+  from {
+    transform: translate3d(-140%, 0, 0) skewX(-22deg);
+  }
+  to {
+    transform: translate3d(260%, 0, 0) skewX(-22deg);
+  }
+}
+
+.hz-enter-nav {
+  animation: hzNavDrop 320ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.hz-enter-hero {
+  animation: hzRiseIn 360ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.hz-enter-card {
+  animation: hzRiseIn 390ms var(--ease-out-expo) 55ms both;
+  will-change: transform, opacity;
+}
+
+.hz-enter-tiles {
+  animation: hzRiseIn 410ms var(--ease-out-expo) 105ms both;
+  will-change: transform, opacity;
+}
+
+.hz-enter-strip {
+  animation: hzRiseIn 420ms var(--ease-out-expo) 150ms both;
+  will-change: transform, opacity;
+}
+
+.hz-panel-swap {
+  animation: hzPanelSwap 240ms var(--ease-out-quint) both;
+  will-change: transform, opacity;
+}
+
+.hz-hero-swap {
+  animation: hzHeroSwap 260ms var(--ease-out-quint) both;
+  will-change: transform, opacity;
+}
+
+.hz-bar-gpu {
+  transform-origin: left center;
+  transition: transform 280ms var(--ease-out-quint);
+  will-change: transform;
+}
+
+.hz-card {
+  background: linear-gradient(180deg, rgba(32, 28, 26, 0.84) 0%, rgba(20, 18, 17, 0.90) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.65);
+}
+
+.hz-tile-dark {
+  background: linear-gradient(180deg, rgba(28, 25, 23, 0.80) 0%, rgba(18, 16, 15, 0.88) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 12px 30px -12px rgba(0, 0, 0, 0.60);
+  transition:
+    transform 160ms var(--ease-out-quart),
+    border-color 180ms var(--ease-out-quart),
+    background-color 180ms var(--ease-out-quart),
+    box-shadow 180ms var(--ease-out-quart);
+  will-change: transform;
+}
+
+.hz-tile-dark:hover {
+  border-color: rgba(255, 255, 255, 0.72);
+  background: linear-gradient(180deg, rgba(46, 41, 38, 0.90) 0%, rgba(26, 23, 21, 0.94) 100%);
+  transform: translate3d(0, -2px, 0);
+  box-shadow: 0 18px 34px -12px rgba(0, 0, 0, 0.72);
+}
+
+.hz-tile-dark:active {
+  transform: translate3d(0, 0, 0) scale(0.975);
+  transition-duration: 90ms;
+}
+
+.hz-tile-white {
+  background: linear-gradient(180deg, #faf9f6 0%, #efede8 100%);
+  border: 1px solid #ffffff;
+  color: #141518;
+  box-shadow: 0 14px 34px -12px rgba(0, 0, 0, 0.55);
+  transition:
+    transform 160ms var(--ease-out-quart),
+    box-shadow 180ms var(--ease-out-quart),
+    filter 180ms var(--ease-out-quart);
+  will-change: transform;
+}
+
+.hz-tile-white:hover {
+  filter: brightness(1.03);
+  transform: translate3d(0, -2px, 0);
+  box-shadow: 0 20px 42px -12px rgba(0, 0, 0, 0.66);
+}
+
+.hz-tile-white:active {
+  transform: translate3d(0, 0, 0) scale(0.975);
+  transition-duration: 90ms;
+}
+
+.hz-cta-orange {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 140ms var(--ease-out-quart),
+    background-color 160ms var(--ease-out-quart),
+    box-shadow 180ms var(--ease-out-quart);
+  will-change: transform;
+}
+
+.hz-cta-orange::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 38%;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.34) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  transform: translate3d(-140%, 0, 0) skewX(-22deg);
+  pointer-events: none;
+}
+
+.hz-cta-orange:hover:not(:disabled)::after,
+.hz-cta-orange:focus-visible::after {
+  animation: hzSheenSweep 540ms var(--ease-out-expo) forwards;
+}
+
+.hz-cta-orange:active:not(:disabled) {
+  transform: scale(0.98);
+  transition-duration: 85ms;
+}
+
+.hz-track-card {
+  transition:
+    transform 170ms var(--ease-out-quint),
+    box-shadow 190ms var(--ease-out-quart),
+    border-color 170ms var(--ease-out-quart);
+  will-change: transform;
+}
+
+.hz-track-card:active {
+  transform: translate3d(0, 0, 0) scale(0.96);
+  transition-duration: 85ms;
+}
+
+.hz-nav-tab {
+  position: relative;
+  transition: color 160ms var(--ease-out-quart), transform 140ms var(--ease-out-quart);
+}
+
+.hz-nav-tab::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -6px;
+  height: 2.5px;
+  background: #e85a24;
+  border-radius: 1px;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 220ms var(--ease-out-quint), opacity 180ms ease;
+  opacity: 0;
+}
+
+.hz-nav-tab:hover::after {
+  transform: scaleX(0.55);
+  opacity: 0.65;
+}
+
+.hz-nav-tab[data-active="true"]::after {
+  transform: scaleX(1);
+  opacity: 1;
+}
+
+.hz-bumper {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid rgba(255, 255, 255, 0.58);
+  border-radius: 4px;
+  background: rgba(14, 14, 16, 0.52);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.hz-btn-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 9999px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.hz-track-active {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #e85a24, 0 12px 28px rgba(0, 0, 0, 0.65);
+}
+
+.hz-pi-badge {
+  transform: skewX(-10deg);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.58);
+}
+
+.hz-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.24);
+  outline: none;
+  cursor: pointer;
+}
+
+.hz-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 16px;
+  border-radius: 2px;
+  background: #e85a24;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  transition: transform 120ms var(--ease-out-quart), background-color 120ms ease;
+}
+
+.hz-slider::-webkit-slider-thumb:hover,
+.hz-slider::-webkit-slider-thumb:active {
+  transform: scale(1.18);
+  background: #ff6e35;
+}
+
+.hz-slider::-moz-range-thumb {
+  width: 10px;
+  height: 16px;
+  border-radius: 2px;
+  background: #e85a24;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+/* Floating AAA Motorsport Command Dock & Showroom Glass (zero GPU backdrop-blur!) */
+.az-dock {
+  background: linear-gradient(180deg, rgba(16, 19, 25, 0.88) 0%, rgba(8, 10, 14, 0.94) 100%);
+  border: 1px solid rgba(237, 232, 223, 0.16);
+  box-shadow:
+    0 20px 50px -14px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+}
+
+.az-dock-card {
+  background: linear-gradient(160deg, rgba(16, 19, 25, 0.82) 0%, rgba(8, 10, 14, 0.90) 100%);
+  border: 1px solid rgba(237, 232, 223, 0.14);
+  box-shadow:
+    0 10px 26px -10px rgba(0, 0, 0, 0.82),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.az-dock-chip {
+  background: linear-gradient(160deg, rgba(20, 24, 30, 0.82) 0%, rgba(9, 11, 15, 0.90) 100%);
+  border: 1px solid rgba(237, 232, 223, 0.18);
+  box-shadow:
+    0 8px 22px -10px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+.az-hero-plaque {
+  background: linear-gradient(160deg, rgba(13, 16, 22, 0.84) 0%, rgba(7, 8, 12, 0.92) 100%);
+  border: 1px solid rgba(237, 232, 223, 0.18);
+  border-left: 3px solid #f2c200;
+  box-shadow:
+    0 16px 40px -12px rgba(0, 0, 0, 0.85),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+.az-spec-bar {
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Precision Motorsport Carbon Panel & Controls (ZERO GPU backdrop-blur!) */
@@ -203,11 +554,12 @@
 
 /* OFFSET-UI inspired Optical Obsidian instrument surface (zero backdrop-blur GPU readback!) */
 .obsidian-glass {
-  background: linear-gradient(165deg, rgba(10, 14, 15, 0.94) 0%, rgba(6, 7, 8, 0.97) 100%);
-  border-color: rgba(242, 242, 242, 0.14);
+  background-color: rgba(8, 10, 14, 0.94);
+  background-image: linear-gradient(165deg, rgba(14, 17, 23, 0.94) 0%, rgba(6, 8, 11, 0.97) 100%);
+  border-color: rgba(242, 242, 242, 0.16);
   box-shadow:
-    0 18px 42px -12px rgba(0, 0, 0, 0.82),
-    inset 0 1px 0 rgba(242, 242, 242, 0.09);
+    0 18px 42px -12px rgba(0, 0, 0, 0.86),
+    inset 0 1px 0 rgba(242, 242, 242, 0.10);
 }
 
 @keyframes az-sweep {
@@ -260,6 +612,7 @@
 }
 
 .corner-ticks {
+  background-color: rgba(9, 11, 16, 0.94);
   background-image:
     linear-gradient(to right, rgba(242, 194, 0, 0.72), rgba(242, 194, 0, 0.72)),
     linear-gradient(to bottom, rgba(242, 194, 0, 0.72), rgba(242, 194, 0, 0.72)),
@@ -744,14 +1097,15 @@ input[type="range"] {
   animation: azRotatePhone 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-/* Metallic sheen across paint chips */
+/* Metallic clearcoat sheen across paint chips */
 .metal-chip-sheen {
   background-image: linear-gradient(
     125deg,
-    rgba(255, 255, 255, 0.24) 0%,
-    rgba(255, 255, 255, 0.04) 28%,
-    rgba(0, 0, 0, 0.22) 66%,
-    rgba(255, 255, 255, 0.14) 100%
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(255, 255, 255, 0.12) 22%,
+    rgba(0, 0, 0, 0.28) 56%,
+    rgba(255, 255, 255, 0.22) 86%,
+    rgba(0, 0, 0, 0.16) 100%
   );
 }
 
@@ -1099,7 +1453,26 @@ input[type="range"] {
   }
   .az-switch-thumb,
   .az-progress-gpu,
-  .az-tile {
-    transition: none;
+  .az-tile,
+  .hz-tile-dark,
+  .hz-tile-white,
+  .hz-cta-orange,
+  .hz-track-card,
+  .hz-nav-tab,
+  .hz-nav-tab::after,
+  .hz-bar-gpu {
+    transition: none !important;
+  }
+
+  .hz-enter-nav,
+  .hz-enter-hero,
+  .hz-enter-card,
+  .hz-enter-tiles,
+  .hz-enter-strip,
+  .hz-panel-swap,
+  .hz-hero-swap,
+  .hz-cta-orange:hover:not(:disabled)::after,
+  .hz-cta-orange:focus-visible::after {
+    animation: none !important;
   }
 }

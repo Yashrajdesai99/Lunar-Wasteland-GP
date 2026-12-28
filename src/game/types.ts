@@ -176,22 +176,22 @@ export const TRACK_MAPS: readonly TrackMapMeta[] = [
   {
     id: 'mdx',
     environment: 'mdx',
-    planetLabel: 'CANYON',
-    name: 'MDX',
-    shortName: 'MDX',
-    subtitle: 'Sun-scorched layered canyon, mirror stream crossing, cracked boulders & red flags.',
-    biomeLabel: 'DESERT CANYON',
+    planetLabel: 'MEXICO',
+    name: 'CANYON APEX CIRCUIT',
+    shortName: 'CANYON APEX',
+    subtitle: 'Gantry Straight, Cliffside Sweep, Dust Devil Ridge, Apex Hairpin & Canyon S-Bends.',
+    biomeLabel: 'MEXICO CANYON',
     lengthLabel: '2.9 KM',
-    difficultyTag: 'EXTREME',
-    difficultyRank: 3,
+    difficultyTag: 'BALANCED',
+    difficultyRank: 2,
     laps: 3,
     bankDeg: 18,
     elevationM: 16,
-    accentHex: '#C84B24',
-    secondaryHex: '#E03A1E',
+    accentHex: '#17B2C4',
+    secondaryHex: '#E85A26',
     sunColorHex: '#FFE0B5',
-    earthRimHex: '#DF9B62',
-    badgeText: 'WASTELAND',
+    earthRimHex: '#7AAED8',
+    badgeText: 'HORIZON DIRT',
   },
   {
     id: 'frontier',
@@ -488,12 +488,13 @@ export function matchGraphicsPreset(graphics: GraphicsSettings): QualityTier | '
 
 export type CameraMode = 'chase_close' | 'chase_wide' | 'hood';
 
-export type PlayerPaintId = 'rust' | 'bone' | 'obsidian';
+export type PlayerPaintId = 'rust' | 'bone' | 'obsidian' | 'crimson' | 'cobalt' | 'military';
 
 export type PlayerVehicleId =
   | 'war_rig'
   | 'rx7_stock'
   | 'rx7_veilside'
+  | 'madmax_sports'
   | 'rammer'
   | 'blocker'
   | 'nitro_addict'
@@ -517,14 +518,15 @@ export interface PlayerVehicleOption {
 }
 
 export const PLAYER_VEHICLES: readonly PlayerVehicleOption[] = [
-  { id: 'war_rig', label: 'WAR RIG #07', shortLabel: 'WAR RIG', source: 'glb', category: 'wasteland', tintable: true, tag: 'MUSCLE', archetype: 'player', modelUrl: '/models/car_war_rig.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.26, number: '07' },
-  { id: 'rx7_stock', label: 'MAZDA RX-7', shortLabel: 'RX-7', source: 'glb', category: 'garage', tintable: false, tag: '3D · 0.3 MB', modelUrl: '/models/mazda_rx-7_car.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 4.9, number: '07' },
-  { id: 'rx7_veilside', label: 'VEILSIDE RX-7', shortLabel: 'VEILSIDE', source: 'glb', category: 'garage', tintable: false, tag: '3D · 3.9 MB', modelUrl: '/models/1997_veilside_fortune_mazda_rx-7_fd_tokyo_drift.glb', sizeMb: 3.9, defaultYaw: 0, targetLength: 4.95, number: '97' },
-  { id: 'rammer', label: 'THE RAMMER', shortLabel: 'RAMMER', source: 'glb', category: 'wasteland', tintable: true, tag: 'SPIKED', archetype: 'rammer', modelUrl: '/models/car_rammer.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.26, number: '13' },
-  { id: 'blocker', label: 'THE BLOCKER', shortLabel: 'TANKER', source: 'glb', category: 'wasteland', tintable: true, tag: '6X6 RIG', archetype: 'blocker', modelUrl: '/models/car_blocker.glb', sizeMb: 0.4, defaultYaw: 0, targetLength: 5.75, number: '44' },
-  { id: 'nitro_addict', label: 'NITRO ADDICT', shortLabel: 'NITRO', source: 'glb', category: 'wasteland', tintable: true, tag: 'DUNE', archetype: 'nitro_addict', modelUrl: '/models/car_nitro_addict.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 4.85, number: '88' },
-  { id: 'clean_killer', label: 'CLEAN KILLER', shortLabel: 'INTERCEPT', source: 'glb', category: 'wasteland', tintable: true, tag: 'AERO', archetype: 'clean_killer', modelUrl: '/models/car_clean_killer.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.42, number: '01' },
-  { id: 'wildcard', label: 'THE WILDCARD', shortLabel: 'WILDCARD', source: 'glb', category: 'wasteland', tintable: true, tag: 'TWIN V8', archetype: 'wildcard', modelUrl: '/models/car_wildcard.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 5.26, number: '69' },
+  { id: 'war_rig', label: 'WAR RIG #07', shortLabel: 'WAR RIG', source: 'glb', category: 'wasteland', tintable: true, tag: 'MUSCLE', archetype: 'player', modelUrl: '/models/car_war_rig.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 6.58, number: '07' },
+  { id: 'rx7_stock', label: 'MAZDA RX-7', shortLabel: 'RX-7', source: 'glb', category: 'garage', tintable: false, tag: '3D · 0.3 MB', modelUrl: '/models/mazda_rx-7_car.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 6.13, number: '07' },
+  { id: 'rx7_veilside', label: 'VEILSIDE RX-7', shortLabel: 'VEILSIDE', source: 'glb', category: 'garage', tintable: false, tag: '3D · 3.9 MB', modelUrl: '/models/1997_veilside_fortune_mazda_rx-7_fd_tokyo_drift.glb', sizeMb: 3.9, defaultYaw: 0, targetLength: 6.19, number: '97' },
+  { id: 'madmax_sports', label: 'MADMAX INTERCEPTOR', shortLabel: 'MADMAX', source: 'glb', category: 'garage', tintable: false, tag: '3D · 2.4 MB', modelUrl: '/models/madmax_sports_car.glb?v=2', sizeMb: 2.4, defaultYaw: 0, targetLength: 6.56, number: '00' },
+  { id: 'rammer', label: 'THE RAMMER', shortLabel: 'RAMMER', source: 'glb', category: 'wasteland', tintable: true, tag: 'SPIKED', archetype: 'rammer', modelUrl: '/models/car_rammer.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 6.58, number: '13' },
+  { id: 'blocker', label: 'THE BLOCKER', shortLabel: 'TANKER', source: 'glb', category: 'wasteland', tintable: true, tag: '6X6 RIG', archetype: 'blocker', modelUrl: '/models/car_blocker.glb', sizeMb: 0.4, defaultYaw: 0, targetLength: 7.19, number: '44' },
+  { id: 'nitro_addict', label: 'NITRO ADDICT', shortLabel: 'NITRO', source: 'glb', category: 'wasteland', tintable: true, tag: 'DUNE', archetype: 'nitro_addict', modelUrl: '/models/car_nitro_addict.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 6.06, number: '88' },
+  { id: 'clean_killer', label: 'CLEAN KILLER', shortLabel: 'INTERCEPT', source: 'glb', category: 'wasteland', tintable: true, tag: 'AERO', archetype: 'clean_killer', modelUrl: '/models/car_clean_killer.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 6.78, number: '01' },
+  { id: 'wildcard', label: 'THE WILDCARD', shortLabel: 'WILDCARD', source: 'glb', category: 'wasteland', tintable: true, tag: 'TWIN V8', archetype: 'wildcard', modelUrl: '/models/car_wildcard.glb', sizeMb: 0.3, defaultYaw: 0, targetLength: 6.58, number: '69' },
 ] as const;
 
 export interface PaintOption {
@@ -536,9 +538,12 @@ export interface PaintOption {
 }
 
 export const PLAYER_PAINTS: readonly PaintOption[] = [
-  { id: 'rust', label: 'RUST ORANGE', bodyHex: '#C75B21', accentHex: '#F2C200', stripeHex: '#EFE6D4' },
-  { id: 'bone', label: 'BONE DUST', bodyHex: '#C7BBA4', accentHex: '#C75B21', stripeHex: '#2A2320' },
-  { id: 'obsidian', label: 'OBSIDIAN IRON', bodyHex: '#26211E', accentHex: '#F2C200', stripeHex: '#C75B21' },
+  { id: 'rust', label: 'OXIDE RUST', bodyHex: '#B84418', accentHex: '#F2C200', stripeHex: '#EFE6D4' },
+  { id: 'crimson', label: 'CANDY CRIMSON', bodyHex: '#8F171A', accentHex: '#E8A838', stripeHex: '#EFE6D4' },
+  { id: 'cobalt', label: 'COBALT PEARL', bodyHex: '#1A4678', accentHex: '#7CC4FA', stripeHex: '#F2F4F8' },
+  { id: 'military', label: 'OLIVE TACTICAL', bodyHex: '#3F4A32', accentHex: '#D97A2B', stripeHex: '#CFC2A8' },
+  { id: 'bone', label: 'BONE DUST', bodyHex: '#CFC2A8', accentHex: '#C75B21', stripeHex: '#2A2320' },
+  { id: 'obsidian', label: 'OBSIDIAN IRON', bodyHex: '#1C1D22', accentHex: '#F2C200', stripeHex: '#C75B21' },
 ] as const;
 
 export interface DifficultyConfig {
@@ -796,6 +801,7 @@ export interface HudSnapshot {
   nearestLandmark?: string;
   nearestLandmarkDist?: number;
   muted: boolean;
+  mpWaiting?: boolean;
   launchQuality: '' | 'PERFECT' | 'BURNOUT' | 'STALL';
   launchRpm?: number; // 0..1 live rev needle during countdown sweet-spot launch
   impactFlash: number; // 0..1 red-rust ram flash
@@ -808,28 +814,40 @@ export interface MapRecord {
   bestLap: number | null;
 }
 
+export interface CarFinishSettings {
+  rustLevel: number; // 0..1
+  mudLevel: number; // 0..1
+  glossLevel: number; // 0..1
+}
+
 export interface PersistedSettings {
   mapId: MapId;
   difficulty: DifficultyId;
   paint: PlayerPaintId;
   vehicle: PlayerVehicleId;
+  carFinish: CarFinishSettings;
   quality: GraphicsPresetMode;
   graphics: GraphicsSettings;
   muted: boolean;
   bestRaceTime: number | null;
   bestLapTime: number | null;
   bestRecordsByMap: Partial<Record<MapId, MapRecord>>;
+  credits: number;
+  driverLevel: number;
 }
 
 export const DEFAULT_SETTINGS: PersistedSettings = {
-  mapId: 'crater_circuit',
+  mapId: 'frontier',
   difficulty: 'pro',
   paint: 'rust',
   vehicle: 'war_rig',
+  carFinish: { rustLevel: 0.62, mudLevel: 0.78, glossLevel: 0.86 },
   quality: 'auto',
   graphics: { ...GRAPHICS_PRESETS.high, frameBoost: 'balanced' },
   muted: false,
   bestRaceTime: null,
   bestLapTime: null,
   bestRecordsByMap: {},
+  credits: 50000,
+  driverLevel: 1,
 };

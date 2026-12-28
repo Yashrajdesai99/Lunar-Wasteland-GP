@@ -22,7 +22,13 @@ export interface PlayerCarState {
   miniTurboTimer: number; // >0 while slingshot / boost-strip surge is active
   driftReleasedBoost: boolean; // true for 1 tick when slingshot fires
   driftReleasedTier: 0 | 1 | 2; // 1 = quick snap boost, 2 = super slingshot
+  driftTierUp: 0 | 1 | 2; // 1-tick signal when drift charge arms tier 1 (amber) or tier 2 (cyan)
   cleanLandingBonus: boolean; // true for 1 tick on clean jump landing
+  upshiftEvent: boolean; // true for 1 tick on forward sequential upshift
+  shiftKick: number; // 0..1 decaying kick impulse on upshift for camera/feel
+  engineRpm: number; // 0..1 real sequential gearbox RPM for audio & HUD
+  curbRumble: number; // 0..1 apex rumble-strip intensity while straddling road edge
+  airPitchOffset: number; // W/S airborne nose-trim attitude offset (rad)
   driftSlipAngle: number;
   airborne: boolean;
   airTime: number;
@@ -156,6 +162,9 @@ export class PlayerVehiclePhysics {
   private driftGraceTimer = 0;
   private gripBlend = 8.2;
   private boostLatched = false;
+  private prevDriftTier: 0 | 1 | 2 = 0;
+  private shiftTimer = 0;
+  private airPitchTrim = 0;
 
   constructor(circuit: CraterCircuit) {
     this.circuit = circuit;
@@ -179,7 +188,13 @@ export class PlayerVehiclePhysics {
       miniTurboTimer: 0,
       driftReleasedBoost: false,
       driftReleasedTier: 0,
+      driftTierUp: 0,
       cleanLandingBonus: false,
+      upshiftEvent: false,
+      shiftKick: 0,
+      engineRpm: 0.14,
+      curbRumble: 0,
+      airPitchOffset: 0,
       driftSlipAngle: 0,
       airborne: false,
       airTime: 0,
@@ -230,7 +245,13 @@ export class PlayerVehiclePhysics {
     s.miniTurboTimer = 0;
     s.driftReleasedBoost = false;
     s.driftReleasedTier = 0;
+    s.driftTierUp = 0;
     s.cleanLandingBonus = false;
+    s.upshiftEvent = false;
+    s.shiftKick = 0;
+    s.engineRpm = 0.14;
+    s.curbRumble = 0;
+    s.airPitchOffset = 0;
     s.driftSlipAngle = 0;
     s.airborne = false;
     s.airTime = 0;
@@ -262,6 +283,9 @@ export class PlayerVehiclePhysics {
     this.driftGraceTimer = 0;
     this.gripBlend = 8.2;
     this.boostLatched = false;
+    this.prevDriftTier = 0;
+    this.shiftTimer = 0;
+    this.airPitchTrim = 0;
     if (!keepDamage) {
       s.boost = 35;
       s.damagePoints = 0;
@@ -576,7 +600,12 @@ export class PlayerVehiclePhysics {
     s.wallScrape = 0;
     s.driftReleasedBoost = false;
     s.driftReleasedTier = 0;
+    s.driftTierUp = 0;
     s.cleanLandingBonus = false;
+    s.upshiftEvent = false;
+    s.curbRumble = 0;
+    s.shiftKick *= Math.exp(-9.0 * dt);
+    if (this.shiftTimer > 0) this.shiftTimer = Math.max(0, this.shiftTimer - dt);
     s.drafting = isDrafting && racingActive && !s.airborne;
 
     if (s.miniTurboTimer > 0) s.miniTurboTimer = Math.max(0, s.miniTurboTimer - dt);
@@ -610,21 +639,28 @@ export class PlayerVehiclePhysics {
       s.boosting = false;
       s.drifting = false;
       s.driftCharge = 0;
+      this.prevDriftTier = 0;
+      s.airPitchOffset = 0;
+      this.airPitchTrim = 0;
+      const idleRev = 0.14 + Math.max(0, Math.min(1, input.throttle)) * 0.72;
+      s.engineRpm += (idleRev - s.engineRpm) * (1 - Math.exp(-9.5 * dt));
       return;
     }
 
-    // Progressive speed-sensitive steering: gentle micro-control on straights, crisp lock in hairpins
+    // Progressive speed-sensitive steering: ultra-steady center on straights, snappy full-lock & counter-steer catch
     const rawSteer = Math.max(-1, Math.min(1, Number.isFinite(input.steer) ? input.steer : 0));
-    const clampedSteer = Math.sign(rawSteer) * Math.pow(Math.abs(rawSteer), 1.18);
+    const clampedSteer = Math.sign(rawSteer) * Math.pow(Math.abs(rawSteer), 1.28);
     const isCentering = Math.abs(clampedSteer) < Math.abs(this.steerSmoothed);
     const isReversingDir = clampedSteer !== 0 && Math.sign(clampedSteer) !== Math.sign(this.steerSmoothed);
-    const steerRate = isReversingDir ? 19.5 : isCentering ? 16.5 : 11.2;
+    const preAbsSpd = Math.hypot(s.vel.x, s.vel.z);
+    const turnInRate = 13.6 - Math.min(2.8, (preAbsSpd / 60) * 2.8);
+    const steerRate = isReversingDir ? 21.5 : isCentering ? 17.8 : turnInRate;
     this.steerSmoothed += (clampedSteer - this.steerSmoothed) * (1 - Math.exp(-steerRate * dt));
     if (Math.abs(this.steerSmoothed) < 0.002 && clampedSteer === 0) this.steerSmoothed = 0;
 
     // Visual front wheel angle tracks smoothed steering cleanly
-    const targetSteer = -this.steerSmoothed * 0.58;
-    s.steerAngle += (targetSteer - s.steerAngle) * (1 - Math.exp(-15 * dt));
+    const targetSteer = -this.steerSmoothed * 0.62;
+    s.steerAngle += (targetSteer - s.steerAngle) * (1 - Math.exp(-17 * dt));
 
     const fwdX = -Math.sin(s.yaw);
     const fwdZ = -Math.cos(s.yaw);
@@ -660,49 +696,59 @@ export class PlayerVehiclePhysics {
       : (s.boosting ? 46 : PHYSICS_CONSTANTS.offTrackMaxSpeed);
     const maxFwd = roadMax + (sandMax - roadMax) * sandMix;
 
-    // Steering angular rate: smooth low-speed ramp + planted high-speed stability curve
+    // Steering angular rate: responsive low-speed U-turns + planted high-speed stability curve
     const absFwd = Math.abs(fwdVel);
-    const lowSpeedRamp = Math.min(1, absFwd / 6.8);
-    const highSpeedNorm = Math.max(0, Math.min(1, (absFwd - 22) / 42));
-    const speedStability = 1.0 - highSpeedNorm * 0.26;
+    const lowSpeedRamp = Math.min(1, absFwd / 5.4);
+    const highSpeedNorm = Math.max(0, Math.min(1, (absFwd - 24) / 42));
+    const speedStability = 1.0 - highSpeedNorm * 0.24;
     const steerSign = fwdVel >= -0.8 ? 1 : -1;
 
     const wasDrifting = s.drifting;
-    const isHandbrake = input.drift && absFwd > 8.5 && !s.airborne;
-    const isBrakeDrift = input.brake > 0.35 && Math.abs(clampedSteer) > 0.25 && fwdVel > 16 && !s.airborne;
+    const isHandbrake = input.drift && absFwd > 8.0 && !s.airborne;
+    const isBrakeDrift = input.brake > 0.32 && Math.abs(clampedSteer) > 0.22 && fwdVel > 15 && !s.airborne;
     const driftHeld = isHandbrake || isBrakeDrift;
 
     if (driftHeld && Math.abs(clampedSteer) > 0.05) {
-      this.driftGraceTimer = 0.22;
+      this.driftGraceTimer = 0.26;
     } else if (this.driftGraceTimer > 0) {
       this.driftGraceTimer = Math.max(0, this.driftGraceTimer - dt);
     }
 
     s.drifting =
       (driftHeld && Math.abs(this.steerSmoothed) > 0.04) ||
-      (this.driftGraceTimer > 0 && Math.abs(latVel) > 2.6 && !s.airborne && fwdVel > 10) ||
-      (Math.abs(latVel) > 4.9 && !s.airborne && fwdVel > 13.5);
+      (this.driftGraceTimer > 0 && Math.abs(latVel) > 2.3 && !s.airborne && fwdVel > 9.5) ||
+      (Math.abs(latVel) > 4.6 && !s.airborne && fwdVel > 13.0);
 
-    // Track drift charge -> releasing fires tiered SLINGSHOT MINI-TURBO!
+    // Track drift charge with CarX/Forza slip-angle sweet spot bonus -> tiered SLINGSHOT MINI-TURBO!
+    const slipAbs = Math.abs(Math.atan2(latVel, Math.max(4, absFwd)));
+    const sweetSpotBonus = slipAbs >= 0.22 && slipAbs <= 0.72 ? 1.28 : 1.0;
     if (s.drifting) {
-      s.driftCharge = Math.min(1, s.driftCharge + dt * (isHandbrake ? 1.28 : 1.02));
+      const chargeRate = (isHandbrake ? 1.32 : 1.08) * sweetSpotBonus;
+      s.driftCharge = Math.min(1, s.driftCharge + dt * chargeRate);
+      const curTier: 0 | 1 | 2 = s.driftCharge >= 0.72 ? 2 : s.driftCharge >= 0.42 ? 1 : 0;
+      if (curTier > this.prevDriftTier) {
+        s.driftTierUp = curTier;
+        this.prevDriftTier = curTier;
+      }
     } else if (wasDrifting && s.driftCharge >= 0.42) {
       const onRoad = !s.offTrack;
       const isSuper = s.driftCharge >= 0.72;
       s.miniTurboTimer = Math.max(
         s.miniTurboTimer,
-        isSuper ? (onRoad ? 1.22 : 0.72) : (onRoad ? 0.65 : 0.38)
+        isSuper ? (onRoad ? 1.28 : 0.75) : (onRoad ? 0.68 : 0.40)
       );
       s.boost = Math.min(100, s.boost + (isSuper ? (onRoad ? 16 : 8) : (onRoad ? 8 : 4)));
       s.driftReleasedBoost = true;
       s.driftReleasedTier = isSuper ? 2 : 1;
-      fwdVel += isSuper ? (onRoad ? 9.0 : 5.0) : (onRoad ? 5.2 : 2.8);
+      fwdVel += isSuper ? (onRoad ? 9.6 : 5.2) : (onRoad ? 5.6 : 3.0);
       s.driftCharge = 0;
+      this.prevDriftTier = 0;
     } else {
-      s.driftCharge = Math.max(0, s.driftCharge - dt * 1.15);
+      s.driftCharge = Math.max(0, s.driftCharge - dt * 1.2);
+      if (s.driftCharge < 0.36) this.prevDriftTier = 0;
     }
 
-    // Dynamic counter-steer assist + subtle weight-transfer turn-in bite on lift/brake
+    // Dynamic counter-steer stabilization + trail-braking/lift-off turn-in bite
     const slipSign = latVel > 0.5 ? 1 : latVel < -0.5 ? -1 : 0;
     const isCounterSteering =
       s.drifting &&
@@ -710,17 +756,20 @@ export class PlayerVehiclePhysics {
       Math.abs(this.steerSmoothed) > 0.08 &&
       Math.sign(this.steerSmoothed) === slipSign;
     const liftBrakeBite =
-      !s.drifting && !s.airborne && absFwd > 14 && (input.brake > 0.1 || input.throttle < 0.25)
-        ? 1.14
+      !s.drifting && !s.airborne && absFwd > 13 && (input.brake > 0.08 || input.throttle < 0.25)
+        ? 1.18
         : 1.0;
-    const baseTurnRate = (s.drifting ? (isCounterSteering ? 1.48 : 2.66) : 2.02) * liftBrakeBite;
-    const airSteerScale = s.airborne ? 0.46 : 1.0;
+    const baseTurnRate = (s.drifting ? (isCounterSteering ? 1.38 : 2.72) : 2.08) * liftBrakeBite;
+    const airSteerScale = s.airborne ? 0.5 : 1.0;
     s.yaw -= this.steerSmoothed * baseTurnRate * lowSpeedRamp * speedStability * steerSign * airSteerScale * dt;
 
-    // Gentle self-aligning angular pull when releasing steer during a drift to keep exits crisp
-    if (s.drifting && !isHandbrake && Math.abs(rawSteer) < 0.06 && Math.abs(latVel) > 1.8) {
-      const autoAlign = Math.max(-0.56, Math.min(0.56, latVel * 0.048));
+    // Gentle self-aligning pull during drift release & spin-out catch so big slides feel effortless
+    if (s.drifting && !isHandbrake && Math.abs(rawSteer) < 0.06 && Math.abs(latVel) > 1.6) {
+      const autoAlign = Math.max(-0.66, Math.min(0.66, latVel * 0.056));
       s.yaw += autoAlign * dt;
+    } else if (isCounterSteering && slipAbs > 0.55) {
+      const catchPull = Math.max(-0.72, Math.min(0.72, latVel * 0.062));
+      s.yaw += catchPull * dt;
     }
 
     // Recompute basis after yaw update
@@ -730,24 +779,26 @@ export class PlayerVehiclePhysics {
     const nRightZ = -Math.sin(s.yaw);
 
     if (!s.airborne) {
-      // Heavy raw V8 torque acceleration curve with snappy launch & confident throttle response
+      // Heavy raw V8 torque acceleration curve with crisp launch & sequential upshift cadence
       let accel = 0;
       if (input.throttle > 0) {
-        const torqueBoost = 1 + (1 - Math.min(1, absFwd / 48)) * 0.68;
-        accel += input.throttle * 32.5 * torqueBoost;
+        const torqueBoost = 1 + (1 - Math.min(1, absFwd / 48)) * 0.72;
+        const shiftCadence =
+          this.shiftTimer > 0.045 ? 0.78 : this.shiftTimer > 0 ? 1.14 : 1.0;
+        accel += input.throttle * 33.2 * torqueBoost * shiftCadence;
       }
       if (s.boosting) {
-        accel += 28.0;
+        accel += 28.5;
       }
       if (s.drafting) {
-        accel += 10.0;
+        accel += 10.5;
       }
       if (input.brake > 0) {
         if (fwdVel > 1.2) {
           // Stronger progressive braking bite at high speed, eases smoothly into reverse
-          accel -= input.brake * (isBrakeDrift ? 24.0 : 44.0);
+          accel -= input.brake * (isBrakeDrift ? 23.0 : 46.0);
         } else {
-          accel -= input.brake * 23.0; // punchy reverse recovery
+          accel -= input.brake * 24.0; // punchy reverse recovery
         }
       }
 
@@ -814,12 +865,13 @@ export class PlayerVehiclePhysics {
       this.gripBlend += (targetLatGrip - this.gripBlend) * (1 - Math.exp(-gripLerpRate * dt));
       latVel *= Math.exp(-this.gripBlend * dt);
 
-      // Subtle forward momentum transfer when powering through a counter-steered drift
-      if (s.drifting && input.throttle > 0.2 && !s.offTrack && absFwd > 14) {
-        const slipRatio = Math.min(1.6, Math.abs(latVel) / 9.5 + (isHandbrake ? 0.42 : 0));
-        s.boost = Math.min(100, s.boost + (17 + slipRatio * 14) * dt);
-        if (Math.abs(latVel) > 3.5) {
-          fwdVel = Math.min(maxFwd, fwdVel + Math.abs(latVel) * 0.12 * dt);
+      // Subtle forward momentum transfer when powering through a sweeping drift
+      if (s.drifting && input.throttle > 0.2 && !s.offTrack && absFwd > 13.5) {
+        const slipRatio = Math.min(1.65, Math.abs(latVel) / 9.0 + (isHandbrake ? 0.42 : 0));
+        s.boost = Math.min(100, s.boost + (18 + slipRatio * 15) * dt);
+        if (Math.abs(latVel) > 2.8) {
+          const driftDrive = isCounterSteering ? 0.22 : 0.16;
+          fwdVel = Math.min(maxFwd, fwdVel + Math.abs(latVel) * driftDrive * dt);
         }
       }
 
@@ -1085,74 +1137,105 @@ export class PlayerVehiclePhysics {
       this.stuckTimer = 0;
     }
 
-    // Spring-damper suspension compression + rough lunar regolith & brake/launch squat pulses
+    // Spring-damper suspension compression + curb rumble strips + rough lunar regolith & brake/launch squat pulses
     if (!s.airborne) {
       const spdNow = Math.hypot(s.vel.x, s.vel.z);
+      const latAbs = Math.abs(surface.lateralOffset);
+      const onCurbEdge =
+        spdNow > 6.0 &&
+        latAbs > surface.halfWidth - 1.35 &&
+        latAbs < surface.halfWidth + 1.45;
+      s.curbRumble = onCurbEdge ? Math.min(1, spdNow / 36) : 0;
+      const curbOsc =
+        s.curbRumble > 0.01
+          ? Math.sin(s.s * 3.6) * s.curbRumble * 2.25
+          : 0;
       const roughAmp = s.offTrack || probeNow.sandFactor > 0.25 ? 1.85 : 0.65;
       const bump =
         Math.sin(s.pos.x * 0.42 + s.pos.z * 0.37) *
         Math.cos(s.pos.z * 0.29 - s.pos.x * 0.23) *
         roughAmp *
         Math.min(1.2, spdNow / 24);
-      const loadKick = input.brake * 0.85 - (s.boosting ? 0.48 : input.throttle * 0.18);
-      s.suspensionVel += (bump + loadKick) * dt * 6.5;
+      const loadKick = input.brake * 1.05 - (s.boosting ? 0.56 : input.throttle * 0.22);
+      s.suspensionVel += (bump + curbOsc + loadKick) * dt * 6.5;
+      this.airPitchTrim *= Math.exp(-10.0 * dt);
     } else {
       // Unload suspension downward gently while airborne for full shock droop
       s.suspensionVel += (-0.22 - s.suspensionCompression) * 9.0 * dt;
+      // Subtle W/S mid-air nose pitch trim so players can nail flat lunar landings!
+      if (s.airTime > 0.06) {
+        const pitchCmd = input.brake - input.throttle; // S lifts nose (+), W dips nose (-) to match landing slope
+        const targetTrim = pitchCmd * 0.32;
+        this.airPitchTrim += (targetTrim - this.airPitchTrim) * (1 - Math.exp(-4.8 * dt));
+      }
     }
+    s.airPitchOffset = this.airPitchTrim;
     const springF = -48 * s.suspensionCompression - 8.8 * s.suspensionVel;
     s.suspensionVel += springF * dt;
     s.suspensionCompression = Math.max(-0.26, Math.min(0.52, s.suspensionCompression + s.suspensionVel * dt));
 
-    // Derived speed & gear readout
+    // Derived speed & 5-speed sequential gearbox with hysteresis (prevents gear hunting!)
     s.speedMs = Math.hypot(s.vel.x, s.vel.z);
     s.speedKmh = s.speedMs * 3.6;
     s.driftSlipAngle = Math.atan2(latVel, Math.max(4, Math.abs(fwdVel)));
     s.wheelSpin += (fwdVel / 0.52) * dt;
 
+    const prevGear = s.gearNum;
     if (fwdVel < -1.2) {
       s.gear = 'R';
       s.gearNum = 0;
-    } else if (s.speedKmh < 42) {
-      s.gear = '1';
-      s.gearNum = 1;
-    } else if (s.speedKmh < 82) {
-      s.gear = '2';
-      s.gearNum = 2;
-    } else if (s.speedKmh < 126) {
-      s.gear = '3';
-      s.gearNum = 3;
-    } else if (s.speedKmh < 172) {
-      s.gear = '4';
-      s.gearNum = 4;
     } else {
-      s.gear = '5';
-      s.gearNum = 5;
+      const upSpeeds = [0, 42, 82, 126, 172];
+      const downSpeeds = [0, 36, 76, 120, 166];
+      let nextGear = Math.max(1, prevGear);
+      while (nextGear < 5 && s.speedKmh >= upSpeeds[nextGear]) nextGear++;
+      while (nextGear > 1 && s.speedKmh < downSpeeds[nextGear - 1]) nextGear--;
+      s.gearNum = nextGear;
+      s.gear = String(nextGear);
+      if (nextGear > prevGear && prevGear >= 1 && s.speedKmh > 30 && !s.airborne && input.throttle > 0.15) {
+        s.upshiftEvent = true;
+        s.shiftKick = 1.0;
+        this.shiftTimer = 0.085;
+      }
+    }
+
+    // Authentic sequential RPM curve (0.14..0.98) across active gear band
+    if (s.gearNum === 0) {
+      s.engineRpm = Math.min(0.92, 0.2 + (Math.abs(fwdVel) / PHYSICS_CONSTANTS.reverseMaxSpeed) * 0.65);
+    } else {
+      const bandLow = s.gearNum === 1 ? 0 : s.gearNum === 2 ? 36 : s.gearNum === 3 ? 76 : s.gearNum === 4 ? 120 : 166;
+      const bandHigh = s.gearNum === 1 ? 42 : s.gearNum === 2 ? 82 : s.gearNum === 3 ? 126 : s.gearNum === 4 ? 172 : 242;
+      const rawBand = Math.max(0, Math.min(1, (s.speedKmh - bandLow) / Math.max(10, bandHigh - bandLow)));
+      const shiftDip = this.shiftTimer > 0.045 ? 0.18 : 0;
+      const targetRpm = Math.max(0.14, Math.min(0.98, 0.22 + rawBand * 0.72 + (s.boosting ? 0.06 : 0) - shiftDip));
+      s.engineRpm += (targetRpm - s.engineRpm) * (1 - Math.exp(-16.0 * dt));
     }
 
     // Separate terrain-plane alignment (for wheels/root) from dynamic chassis pitch/roll (squat/dive/lean)!
     const slopeDamp = 1 - Math.exp(-(s.airborne ? 6.5 : 16.0) * dt);
     const targetSlopePitch = s.airborne
-      ? Math.max(-0.28, Math.min(0.32, s.vel.y * 0.032))
+      ? Math.max(-0.34, Math.min(0.36, s.vel.y * 0.032 + this.airPitchTrim))
       : probeNow.slopePitch;
     const targetSlopeRoll = s.airborne ? 0 : probeNow.slopeRoll;
     s.slopePitch += (targetSlopePitch - s.slopePitch) * slopeDamp;
     s.slopeRoll += (targetSlopeRoll - s.slopeRoll) * slopeDamp;
 
+    const launchFactor = 1 - Math.min(1, s.speedMs / 36);
     const targetPitch = s.airborne
       ? targetSlopePitch
       : probeNow.slopePitch +
-        (s.boosting ? 0.048 : input.throttle * 0.018) -
-        input.brake * 0.038;
-    const rollSpeedScale = Math.min(1.25, s.speedMs / 28);
-    const slipLean = Math.max(-0.075, Math.min(0.075, latVel * 0.0072));
+        (s.boosting ? 0.056 : input.throttle * (0.018 + launchFactor * 0.014)) +
+        s.shiftKick * 0.022 -
+        input.brake * (0.036 + Math.min(0.018, s.speedMs / 180));
+    const rollSpeedScale = Math.min(1.28, s.speedMs / 26);
+    const slipLean = Math.max(-0.088, Math.min(0.088, latVel * 0.0085));
     const cornerRoll = Math.max(
-      -0.145,
-      Math.min(0.145, -this.steerSmoothed * 0.11 * rollSpeedScale + slipLean)
+      -0.165,
+      Math.min(0.165, -this.steerSmoothed * 0.125 * rollSpeedScale + slipLean)
     );
-    const targetRoll = s.airborne ? -this.steerSmoothed * 0.045 : probeNow.slopeRoll + cornerRoll;
+    const targetRoll = s.airborne ? -this.steerSmoothed * 0.065 : probeNow.slopeRoll + cornerRoll;
 
-    const damp = 1 - Math.exp(-11.5 * dt);
+    const damp = 1 - Math.exp(-12.2 * dt);
     s.pitch += (targetPitch - s.pitch) * damp;
     s.roll += (targetRoll - s.roll) * damp;
 
