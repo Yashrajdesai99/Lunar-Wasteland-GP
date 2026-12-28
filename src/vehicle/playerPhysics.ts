@@ -613,11 +613,12 @@ export class PlayerVehiclePhysics {
       return;
     }
 
-    // Progressive smoothed steering: crisp turn-in, ultra-snappy return & counter-steer
-    const clampedSteer = Math.max(-1, Math.min(1, Number.isFinite(input.steer) ? input.steer : 0));
+    // Progressive speed-sensitive steering: gentle micro-control on straights, crisp lock in hairpins
+    const rawSteer = Math.max(-1, Math.min(1, Number.isFinite(input.steer) ? input.steer : 0));
+    const clampedSteer = Math.sign(rawSteer) * Math.pow(Math.abs(rawSteer), 1.18);
     const isCentering = Math.abs(clampedSteer) < Math.abs(this.steerSmoothed);
     const isReversingDir = clampedSteer !== 0 && Math.sign(clampedSteer) !== Math.sign(this.steerSmoothed);
-    const steerRate = isReversingDir ? 18.0 : isCentering ? 15.0 : 10.5;
+    const steerRate = isReversingDir ? 19.5 : isCentering ? 16.5 : 11.2;
     this.steerSmoothed += (clampedSteer - this.steerSmoothed) * (1 - Math.exp(-steerRate * dt));
     if (Math.abs(this.steerSmoothed) < 0.002 && clampedSteer === 0) this.steerSmoothed = 0;
 
@@ -661,9 +662,9 @@ export class PlayerVehiclePhysics {
 
     // Steering angular rate: smooth low-speed ramp + planted high-speed stability curve
     const absFwd = Math.abs(fwdVel);
-    const lowSpeedRamp = Math.min(1, absFwd / 7.5);
-    const highSpeedNorm = Math.max(0, Math.min(1, (absFwd - 24) / 42));
-    const speedStability = 1.0 - highSpeedNorm * 0.24;
+    const lowSpeedRamp = Math.min(1, absFwd / 6.8);
+    const highSpeedNorm = Math.max(0, Math.min(1, (absFwd - 22) / 42));
+    const speedStability = 1.0 - highSpeedNorm * 0.26;
     const steerSign = fwdVel >= -0.8 ? 1 : -1;
 
     const wasDrifting = s.drifting;
@@ -716,9 +717,9 @@ export class PlayerVehiclePhysics {
     const airSteerScale = s.airborne ? 0.46 : 1.0;
     s.yaw -= this.steerSmoothed * baseTurnRate * lowSpeedRamp * speedStability * steerSign * airSteerScale * dt;
 
-    // Gentle self-aligning angular pull when drifting straight to keep exits crisp
-    if (s.drifting && !isHandbrake && Math.abs(clampedSteer) < 0.05 && Math.abs(latVel) > 2.0) {
-      const autoAlign = Math.max(-0.45, Math.min(0.45, latVel * 0.032));
+    // Gentle self-aligning angular pull when releasing steer during a drift to keep exits crisp
+    if (s.drifting && !isHandbrake && Math.abs(rawSteer) < 0.06 && Math.abs(latVel) > 1.8) {
+      const autoAlign = Math.max(-0.56, Math.min(0.56, latVel * 0.048));
       s.yaw += autoAlign * dt;
     }
 
@@ -798,8 +799,8 @@ export class PlayerVehiclePhysics {
       fwdVel += (accel - fwdVel * drag) * dt;
       fwdVel = Math.max(-PHYSICS_CONSTANTS.reverseMaxSpeed, Math.min(maxFwd, fwdVel));
 
-      // Smoothed lateral grip transition with confident sand bite to steer out of loose regolith
-      const baseNormalGrip = 8.6 + (LOOSE_SAND_PHYSICS.sandLatGrip - 8.6) * sandMix;
+      // Smoothed lateral grip transition with confident bite on tarmac & loose regolith
+      const baseNormalGrip = 9.4 + (LOOSE_SAND_PHYSICS.sandLatGrip - 9.4) * sandMix;
       const targetLatGrip = isHandbrake
         ? 1.85
         : isBrakeDrift

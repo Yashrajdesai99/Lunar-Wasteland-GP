@@ -65,7 +65,7 @@ export function MultiplayerModal({
       onClick={onClose}
     >
       <div
-        className="modal-enter az-panel corner-ticks w-full max-w-lg max-h-[92dvh] overflow-y-auto border border-[#EDE8DF]/26 p-5 sm:p-6 flex flex-col gap-4"
+        className="modal-enter az-modal-compact az-panel corner-ticks w-full max-w-lg max-h-[94dvh] overflow-y-auto border border-[#EDE8DF]/26 p-4 sm:p-6 flex flex-col gap-3 sm:gap-4"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { installUpgradedSoftShadowChunk } from '../visuals/softShadows';
 
 export interface AdaptiveRendererInstance {
   domElement: HTMLCanvasElement;
@@ -115,6 +116,10 @@ export async function createAdaptiveRenderer(
     powerPreference: 'high-performance',
   });
   const { gpuName, isSoftwareGl, isIntegratedGpu } = readGpuInfoFromContext(gl);
+
+  // Upgrade Three.js r188's stock 5-tap Vogel-disk PCF filter to 16-tap (discrete) / 9-tap (iGPU)
+  // before any scene materials compile so every shadow edge is silky smooth with zero banding.
+  installUpgradedSoftShadowChunk(isSoftwareGl || isIntegratedGpu ? 9 : 16);
 
   const webgl = new THREE.WebGLRenderer({
     canvas,

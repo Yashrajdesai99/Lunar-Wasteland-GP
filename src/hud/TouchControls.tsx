@@ -1,66 +1,176 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { InputState } from '../game/types';
 import { useIsTouchDevice } from './useIsTouchDevice';
+
+export type TouchSteerMode = 'arrows' | 'slider' | 'tilt';
+
+const STEER_MODE_KEY = 'az_touch_steer_mode';
+const AUTO_GAS_KEY = 'az_touch_auto_gas';
+
+function pulseHaptic(ms = 7): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(ms);
+    }
+  } catch {
+    // Ignore blocked vibration API
+  }
+}
+
+export function loadTouchSteerMode(): TouchSteerMode {
+  try {
+    const v = window.localStorage.getItem(STEER_MODE_KEY);
+    if (v === 'arrows' || v === 'slider' || v === 'tilt') return v;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'arrows';
+}
+
+export function loadTouchAutoGas(): boolean {
+  try {
+    return window.localStorage.getItem(AUTO_GAS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 interface TouchControlsProps {
   onControl: (key: keyof InputState, value: number | boolean) => void;
   boostPct?: number;
   boosting?: boolean;
   drifting?: boolean;
+  driftCharge?: number;
+  phase?: 'countdown' | 'playing' | 'paused';
+  steerMode?: TouchSteerMode;
+  autoGas?: boolean;
 }
 
 /**
- * Minimal translucent outline mobile landscape driving controls:
- * - Bottom-left: circular Nitro lightning ring above < and > steering rings (slide-to-steer safe)
- * - Bottom-right: compact Drift ring, notched Brake pedal (-), and tall Gas pedal (^)
+ * Ultra-translucent frosted-outline mobile landscape controls with TRUE
+ * independent multi-touch pointer tracking (zero dropped thumb switches!).
+ * - Bottom-left: airy glass < / > steering chevrons + stacked Nitro & Handbrake rings
+ * - Bottom-right: airy sculpted Gas (^^) & Brake (v) outline pedals
  */
 export function TouchControls({
   onControl,
   boostPct = 0,
   boosting = false,
   drifting = false,
+  driftCharge = 0,
+  phase = 'playing',
+  steerMode: externalSteerMode,
+  autoGas: externalAutoGas,
 }: TouchControlsProps) {
   const isTouch = useIsTouchDevice();
+  const [internalSteerMode] = useState<TouchSteerMode>(loadTouchSteerMode);
+  const [internalAutoGas] = useState<boolean>(loadTouchAutoGas);
+  const steerMode = externalSteerMode ?? internalSteerMode;
+  const autoGas = externalAutoGas ?? internalAutoGas;
+
   const [active, setActive] = useState<Record<string, boolean>>({});
-  const steerState = useRef<{ left: boolean; right: boolean; last: -1 | 0 | 1 }>({
-    left: false,
-    right: false,
-    last: 0,
-  });
+  const [sliderPos, setSliderPos] = useState(0);
+  const [tiltPos, setTiltPos] = useState(0);
+
+  // True independent multi-touch maps so rapid Left<->Right thumb switching NEVER drops inputs!
+  const arrowPointersRef = useRef<Map<number, 'left' | 'right'>>(new Map());
+  const sliderPointerId = useRef<number | null>(null);
+  const brakeHeldRef = useRef(false);
+  const manualGasRef = useRef(false);
+  const lastEmittedSteer = useRef(0);
+
+  const emitSteer = (val: number) => {
+    const clamped = Math.max(-1, Math.min(1, val));
+    if (Math.abs(clamped - lastEmittedSteer.current) > 0.008 || (clamped === 0 && lastEmittedSteer.current !== 0)) {
+      lastEmittedSteer.current = clamped;
+      onControl('steer', clamped);
+    }
+  };
+
+  const syncArrowSteer = () => {
+    let latest: 'left' | 'right' | null = null;
+    for (const dir of arrowPointersRef.current.values()) {
+      latest = dir;
+    }
+    const leftActive = Array.from(arrowPointersRef.current.values()).includes('left');
+    const rightActive = Array.from(arrowPointersRef.current.values()).includes('right');
+    setActive((s) => ({ ...s, left: leftActive, right: rightActive }));
+    emitSteer(latest === 'left' ? -1 : latest === 'right' ? 1 : 0);
+  };
+
+  useEffect(() => {
+    if (!isTouch) return;
+    if (!autoGas || phase !== 'playing') {
+      if (!manualGasRef.current) onControl('throttle', 0);
+      return;
+    }
+    onControl('throttle', brakeHeldRef.current ? 0 : 1);
+  }, [autoGas, phase, isTouch, onControl]);
+
+  useEffect(() => {
+    if (!isTouch || steerMode !== 'tilt' || phase === 'paused') return;
+    const onOrient = (e: DeviceOrientationEvent) => {
+      const orientAngle =
+        typeof screen !== 'undefined' && screen.orientation && typeof screen.orientation.angle === 'number'
+          ? screen.orientation.angle
+          : (window as unknown as { orientation?: number }).orientation ?? 90;
+      const beta = e.beta ?? 0;
+      const gamma = e.gamma ?? 0;
+      const rawAngle = orientAngle === 90 ? beta : orientAngle === -90 || orientAngle === 270 ? -beta : gamma;
+      const dead = 2.2;
+      const maxDeg = 20;
+      const norm =
+        Math.abs(rawAngle) <= dead
+          ? 0
+          : Math.sign(rawAngle) * Math.min(1, (Math.abs(rawAngle) - dead) / (maxDeg - dead));
+      setTiltPos(norm);
+      emitSteer(norm);
+    };
+    window.addEventListener('deviceorientation', onOrient);
+    return () => {
+      window.removeEventListener('deviceorientation', onOrient);
+      setTiltPos(0);
+      emitSteer(0);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTouch, steerMode, phase]);
+
+  useEffect(() => {
+    if (!isTouch) return;
+    if (phase === 'paused') {
+      arrowPointersRef.current.clear();
+      sliderPointerId.current = null;
+      brakeHeldRef.current = false;
+      manualGasRef.current = false;
+      lastEmittedSteer.current = 0;
+      onControl('steer', 0);
+      onControl('throttle', 0);
+      onControl('brake', 0);
+      onControl('drift', false);
+      onControl('boost', false);
+      setActive({});
+      setSliderPos(0);
+    }
+  }, [phase, isTouch, onControl]);
 
   if (!isTouch) return null;
 
-  const emitSteer = () => {
-    const { left, right, last } = steerState.current;
-    const next = left && right ? last : right ? 1 : left ? -1 : 0;
-    onControl('steer', next);
-  };
-
-  const setSteerDir = (dir: -1 | 1, pressed: boolean) => {
-    const key = dir === -1 ? 'left' : 'right';
-    steerState.current[key] = pressed;
-    if (pressed) {
-      steerState.current.last = dir;
-    } else if (steerState.current.last === dir) {
-      steerState.current.last = steerState.current.left ? -1 : steerState.current.right ? 1 : 0;
-    }
-    setActive((s) => ({ ...s, [key]: pressed }));
-    emitSteer();
-  };
-
-  const bindBtn = (id: string, onDown: () => void, onUp: () => void) => ({
-    onPointerDown: (e: React.PointerEvent) => {
+  const bindBtn = (id: string, onDown: () => void, onUp: () => void, hapticMs = 6) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
+      e.stopPropagation();
       try {
-        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore synthetic capture fallback
+        // Ignore capture fallback
       }
+      pulseHaptic(hapticMs);
       setActive((s) => ({ ...s, [id]: true }));
       onDown();
     },
-    onPointerUp: (e: React.PointerEvent) => {
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
+      e.stopPropagation();
       setActive((s) => ({ ...s, [id]: false }));
       onUp();
     },
@@ -71,159 +181,300 @@ export function TouchControls({
     'data-active': active[id] ? 'true' : 'false',
   });
 
-  const boostReady = boostPct >= 20;
+  const bindArrow = (dir: 'left' | 'right') => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture fallback
+      }
+      pulseHaptic(6);
+      arrowPointersRef.current.set(e.pointerId, dir);
+      syncArrowSteer();
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      arrowPointersRef.current.delete(e.pointerId);
+      syncArrowSteer();
+    },
+    onPointerCancel: (e: React.PointerEvent<HTMLButtonElement>) => {
+      arrowPointersRef.current.delete(e.pointerId);
+      syncArrowSteer();
+    },
+    'data-active': active[dir] ? 'true' : 'false',
+  });
+
+  const applySliderPointer = (el: HTMLElement, clientX: number) => {
+    const rect = el.getBoundingClientRect();
+    const normRaw = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const clamped = Math.max(-1, Math.min(1, normRaw));
+    const dead = 0.05;
+    const val =
+      Math.abs(clamped) < dead
+        ? 0
+        : Math.sign(clamped) * Math.min(1, (Math.abs(clamped) - dead) / (1 - dead));
+    setSliderPos(val);
+    emitSteer(val);
+  };
+
+  const nitroR = 23;
+  const nitroCirc = 2 * Math.PI * nitroR;
+  const nitroOffset = nitroCirc * (1 - Math.max(0, Math.min(100, boostPct)) / 100);
+  const nitroReady = boostPct >= 95;
+
+  const driftR = 25;
+  const driftCirc = 2 * Math.PI * driftR;
+  const driftOffset = driftCirc * (1 - Math.max(0, Math.min(1, driftCharge)));
 
   return (
     <div
-      className="pointer-events-none fixed inset-x-0 bottom-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.9rem,env(safe-area-inset-left))] pr-[max(0.9rem,env(safe-area-inset-right))] flex items-end justify-between z-30"
+      className="pointer-events-none fixed inset-x-0 bottom-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.95rem,env(safe-area-inset-left))] pr-[max(0.95rem,env(safe-area-inset-right))] flex items-end justify-between z-30 select-none"
+      style={{ WebkitTouchCallout: 'none' }}
       aria-label="Touch driving controls"
     >
-      {/* Left thumb cluster: Nitro ring stacked above minimal < > steering rings */}
-      <div className="pointer-events-auto flex flex-col items-start gap-3">
-        <button
-          type="button"
-          aria-label="Nitro boost"
-          className={`mobile-ctrl-ring w-12 h-12 rounded-full flex items-center justify-center relative ml-1 ${
-            boosting || active.boost
-              ? 'border-[#F2C200] bg-[#F2C200]/28 text-[#F2C200] shadow-[0_0_16px_rgba(242,194,0,0.45)]'
-              : boostReady
-                ? 'border-[#EDE8DF]/82 bg-[#08090C]/32 text-[#EDE8DF]'
-                : 'border-[#EDE8DF]/34 bg-[#08090C]/20 text-[#EDE8DF]/45'
-          }`}
-          {...bindBtn(
-            'boost',
-            () => onControl('boost', true),
-            () => onControl('boost', false)
-          )}
-        >
-          <svg viewBox="0 0 24 24" className="w-5 h-5 fill-current" aria-hidden="true">
-            <polygon points="13,2 4,14 11,14 10,22 20,10 13,10" />
-          </svg>
-        </button>
+      {/* Left Cluster: Pure airy glass < / > steering chevrons + stacked Nitro & Handbrake rings */}
+      <div className="pointer-events-auto flex items-end gap-3.5">
+        {steerMode === 'arrows' && (
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              aria-label="Steer left"
+              className="cx-pedal w-[76px] h-[94px] rounded-[16px] flex items-center justify-center text-white/88"
+              {...bindArrow('left')}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="w-9 h-9 fill-none stroke-current drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+                strokeWidth="2.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 5l-7 7 7 7" />
+              </svg>
+            </button>
 
-        <div
-          className="flex items-center gap-3 touch-none"
-          onPointerMove={(e) => {
-            if (e.buttons === 0 && e.pointerType === 'mouse') return;
-            if (!steerState.current.left && !steerState.current.right) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const midX = rect.left + rect.width * 0.5;
-            const nextDir: -1 | 1 = e.clientX < midX ? -1 : 1;
-            if (nextDir === -1 && !steerState.current.left) {
-              steerState.current.left = true;
-              steerState.current.right = false;
-              steerState.current.last = -1;
-              setActive((s) => ({ ...s, left: true, right: false }));
-              emitSteer();
-            } else if (nextDir === 1 && !steerState.current.right) {
-              steerState.current.right = true;
-              steerState.current.left = false;
-              steerState.current.last = 1;
-              setActive((s) => ({ ...s, left: false, right: true }));
-              emitSteer();
-            }
-          }}
-        >
-          <button
-            type="button"
-            aria-label="Steer left"
-            className="mobile-ctrl-ring w-[62px] h-[62px] rounded-full flex items-center justify-center border-[#EDE8DF]/58 bg-[#08090C]/22 text-[#EDE8DF]"
+            <button
+              type="button"
+              aria-label="Steer right"
+              className="cx-pedal w-[76px] h-[94px] rounded-[16px] flex items-center justify-center text-white/88"
+              {...bindArrow('right')}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="w-9 h-9 fill-none stroke-current drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+                strokeWidth="2.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9 5l7 7-7 7" />
+              </svg>
+            </button>
+          </div>
+        )}
+
+        {steerMode === 'slider' && (
+          <div
+            className="cx-pedal relative w-[166px] h-[68px] rounded-full flex items-center touch-none overflow-hidden"
             onPointerDown={(e) => {
               e.preventDefault();
-              setSteerDir(-1, true);
+              if (sliderPointerId.current !== null) return;
+              sliderPointerId.current = e.pointerId;
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore capture fallback
+              }
+              pulseHaptic(6);
+              applySliderPointer(e.currentTarget, e.clientX);
+            }}
+            onPointerMove={(e) => {
+              if (sliderPointerId.current !== e.pointerId) return;
+              e.preventDefault();
+              applySliderPointer(e.currentTarget, e.clientX);
             }}
             onPointerUp={(e) => {
+              if (sliderPointerId.current !== e.pointerId) return;
               e.preventDefault();
-              setSteerDir(-1, false);
+              sliderPointerId.current = null;
+              setSliderPos(0);
+              emitSteer(0);
             }}
-            onPointerCancel={() => setSteerDir(-1, false)}
-            onPointerLeave={(e) => {
-              if (e.pointerType === 'mouse' && e.buttons === 0) setSteerDir(-1, false);
+            onPointerCancel={() => {
+              sliderPointerId.current = null;
+              setSliderPos(0);
+              emitSteer(0);
             }}
-            data-active={active.left ? 'true' : 'false'}
           >
-            <svg viewBox="0 0 24 24" className="w-6 h-6 fill-none stroke-current" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M14.5 6L8.5 12l6 6" />
+            <div className="absolute inset-x-5 h-[2px] bg-white/28 rounded-full pointer-events-none" />
+            <div className="absolute left-1/2 -translate-x-1/2 w-[1.5px] h-4 bg-white/44 pointer-events-none" />
+            <div
+              className="w-[46px] h-[46px] rounded-full border-[1.8px] border-white/92 bg-white/18 flex items-center justify-center absolute left-1/2 pointer-events-none transition-transform duration-75 ease-out"
+              style={{ transform: `translate(calc(-50% + ${(sliderPos * 52).toFixed(1)}px), 0)` }}
+            >
+              <div className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.85)]" />
+            </div>
+          </div>
+        )}
+
+        {steerMode === 'tilt' && (
+          <div className="cx-pedal relative w-[158px] h-[54px] rounded-full flex items-center justify-center pointer-events-none">
+            <div className="absolute inset-x-5 h-[2px] bg-white/24 rounded-full" />
+            <div
+              className="w-7 h-7 rounded-full border-[1.6px] border-white/90 bg-white/22 absolute left-1/2 transition-transform duration-75 ease-out"
+              style={{ transform: `translate(calc(-50% + ${(tiltPos * 50).toFixed(1)}px), 0)` }}
+            />
+          </div>
+        )}
+
+        {/* Stacked circular translucent Nitro & Handbrake buttons */}
+        <div className="flex flex-col items-center gap-3 mb-0.5">
+          <button
+            type="button"
+            aria-label="Nitro boost"
+            className={`cx-circle-btn relative w-[52px] h-[52px] rounded-full flex items-center justify-center ${
+              boosting || active.boost
+                ? 'border-[#62D2D0] text-[#FFFFFF]'
+                : nitroReady
+                  ? 'cx-nitro-ready border-[#62D2D0]/90 text-[#62D2D0]'
+                  : boostPct >= 18
+                    ? 'text-white/90'
+                    : 'text-white/38'
+            }`}
+            {...bindBtn(
+              'boost',
+              () => onControl('boost', true),
+              () => onControl('boost', false),
+              12
+            )}
+          >
+            <svg viewBox="0 0 52 52" className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none" aria-hidden="true">
+              <circle cx="26" cy="26" r={nitroR} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="2.3" />
+              <circle
+                cx="26"
+                cy="26"
+                r={nitroR}
+                fill="none"
+                stroke={boosting ? '#FFFFFF' : '#62D2D0'}
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                strokeDasharray={nitroCirc.toFixed(1)}
+                strokeDashoffset={nitroOffset.toFixed(1)}
+                className="cx-arc-smooth"
+              />
+            </svg>
+            <svg viewBox="0 0 24 24" className="w-5 h-5 fill-current relative z-10 drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]" aria-hidden="true">
+              <polygon points="13,2 4,14 11,14 10,22 20,10 13,10" />
             </svg>
           </button>
+
           <button
             type="button"
-            aria-label="Steer right"
-            className="mobile-ctrl-ring w-[62px] h-[62px] rounded-full flex items-center justify-center border-[#EDE8DF]/58 bg-[#08090C]/22 text-[#EDE8DF]"
-            onPointerDown={(e) => {
-              e.preventDefault();
-              setSteerDir(1, true);
-            }}
-            onPointerUp={(e) => {
-              e.preventDefault();
-              setSteerDir(1, false);
-            }}
-            onPointerCancel={() => setSteerDir(1, false)}
-            onPointerLeave={(e) => {
-              if (e.pointerType === 'mouse' && e.buttons === 0) setSteerDir(1, false);
-            }}
-            data-active={active.right ? 'true' : 'false'}
+            aria-label="Handbrake drift"
+            className={`cx-circle-btn relative w-[56px] h-[56px] rounded-full flex items-center justify-center ${
+              drifting || active.drift ? 'border-[#F2C200] text-[#F2C200]' : 'text-white/86'
+            }`}
+            {...bindBtn(
+              'drift',
+              () => onControl('drift', true),
+              () => onControl('drift', false),
+              9
+            )}
           >
-            <svg viewBox="0 0 24 24" className="w-6 h-6 fill-none stroke-current" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M9.5 6l6 6-6 6" />
+            <svg viewBox="0 0 56 56" className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none" aria-hidden="true">
+              <circle cx="28" cy="28" r={driftR} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="2.1" />
+              {driftCharge > 0.02 && (
+                <circle
+                  cx="28"
+                  cy="28"
+                  r={driftR}
+                  fill="none"
+                  stroke={driftCharge >= 0.72 ? '#F2C200' : '#FFFFFF'}
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeDasharray={driftCirc.toFixed(1)}
+                  strokeDashoffset={driftOffset.toFixed(1)}
+                  className="cx-arc-smooth"
+                />
+              )}
+            </svg>
+            <svg viewBox="0 0 32 24" className="w-7 h-5 fill-current relative z-10 drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]" aria-hidden="true">
+              <path d="M5 17h22v2.4H5z" opacity="0.72" />
+              <path d="M8 14.5l13.5-5.6a2.2 2.2 0 0 1 2.9 1.2l.4 1.1-15.6 5.2-1.2-1.9z" />
+              <circle cx="8.5" cy="16" r="2.2" />
             </svg>
           </button>
         </div>
       </div>
 
-      {/* Right thumb cluster: Drift ring + minimal notched Brake & tall Gas pedals */}
-      <div className="pointer-events-auto flex items-end gap-2.5">
-        <div className="flex flex-col items-end gap-2.5 mb-0.5">
-          <button
-            type="button"
-            aria-label="Handbrake drift"
-            className={`mobile-ctrl-ring w-11 h-11 rounded-full flex items-center justify-center ${
-              drifting || active.drift
-                ? 'border-[#D96B27] bg-[#D96B27]/34 text-[#EDE8DF]'
-                : 'border-[#EDE8DF]/50 bg-[#08090C]/22 text-[#EDE8DF]/86'
-            }`}
-            {...bindBtn(
-              'drift',
-              () => onControl('drift', true),
-              () => onControl('drift', false)
-            )}
-          >
-            <svg viewBox="0 0 24 24" className="w-5 h-5 fill-none stroke-current" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="5" />
-              <path d="M5 18c1.5-1.5 2-3.5 2-6M19 6c-1.5 1.5-2 3.5-2 6" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            aria-label="Brake or reverse"
-            className="mobile-pedal mobile-pedal-brake w-[52px] h-[56px] flex flex-col items-center justify-between py-2.5 text-[#EDE8DF]"
-            {...bindBtn(
-              'brake',
-              () => onControl('brake', 1),
-              () => onControl('brake', 0)
-            )}
-          >
-            <span className="w-4 h-[2px] bg-current opacity-80" />
-            <span className="w-5 h-[2px] bg-current opacity-45" />
-          </button>
-        </div>
-
+      {/* Right Cluster: Pure sculpted translucent outline Gas (^^) & Brake (v) pedals */}
+      <div className="pointer-events-auto flex flex-col items-end gap-2.5">
         <button
           type="button"
           aria-label="Accelerate"
-          className="mobile-pedal mobile-pedal-gas w-[58px] h-[108px] flex flex-col items-center justify-between py-4 text-[#EDE8DF]"
+          className={`cx-pedal cx-pedal-gas w-[78px] h-[82px] rounded-[16px] flex flex-col items-center justify-center ${
+            autoGas && !brakeHeldRef.current && phase === 'playing'
+              ? 'border-[#6EE7A8]/88 text-[#8CF4BC]'
+              : 'text-white/90'
+          }`}
           {...bindBtn(
             'gas',
-            () => onControl('throttle', 1),
-            () => onControl('throttle', 0)
+            () => {
+              manualGasRef.current = true;
+              onControl('throttle', 1);
+            },
+            () => {
+              manualGasRef.current = false;
+              if (!autoGas || brakeHeldRef.current) onControl('throttle', 0);
+            },
+            7
           )}
         >
-          <svg viewBox="0 0 24 14" className="w-5 h-3 fill-none stroke-current" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M4 11l8-8 8 8" />
+          <svg
+            viewBox="0 0 24 24"
+            className="w-8 h-8 fill-none stroke-current drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M5 13l7-7 7 7" />
+            <path d="M5 19l7-7 7 7" opacity="0.58" />
           </svg>
-          <svg viewBox="0 0 24 10" className="w-4 h-2.5 fill-none stroke-current opacity-55" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M5 8l7-6 7 6" />
+        </button>
+
+        <button
+          type="button"
+          aria-label="Brake or reverse"
+          className="cx-pedal cx-pedal-brake w-[78px] h-[68px] rounded-[16px] flex items-center justify-center text-white/82"
+          {...bindBtn(
+            'brake',
+            () => {
+              brakeHeldRef.current = true;
+              onControl('brake', 1);
+              if (autoGas) onControl('throttle', 0);
+            },
+            () => {
+              brakeHeldRef.current = false;
+              onControl('brake', 0);
+              if (autoGas && phase === 'playing') onControl('throttle', 1);
+            },
+            7
+          )}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="w-8 h-8 fill-none stroke-current drop-shadow-[0_1px_4px_rgba(0,0,0,0.65)]"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M5 9l7 7 7-7" />
           </svg>
         </button>
       </div>

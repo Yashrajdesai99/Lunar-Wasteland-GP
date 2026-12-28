@@ -75,6 +75,8 @@ import {
   type CompressedAssetPipeline,
 } from '../visuals/assetPipeline';
 import { buildLunarWorld, type WorldHandles } from '../visuals/worldBuilder';
+import { createHdriSkyBundle } from '../visuals/hdriSky';
+import { getSoftShadowParams } from '../visuals/subsurfaceScattering';
 import {
   clearGeometryBufferCache,
   generateLunarTerrainBuffersAsync,
@@ -275,8 +277,9 @@ export class LunarGameEngine {
   private sunLight!: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight | null = null;
   private earthRimLight: THREE.DirectionalLight | null = null;
-  private envTarget: THREE.WebGLCubeRenderTarget | null = null;
-  private readonly envCache = new Map<string, THREE.WebGLCubeRenderTarget>();
+  private envTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly envCache = new Map<string, THREE.WebGLRenderTarget>();
+  private readonly bgCache = new Map<string, THREE.DataTexture>();
   private showroomKey: THREE.SpotLight | null = null;
   private showroomRim: THREE.PointLight | null = null;
   private showroomCoolFill: THREE.PointLight | null = null;
@@ -320,6 +323,8 @@ export class LunarGameEngine {
   private lastSunCastShadow: boolean | null = null;
   private lastSunShadowSize = 0;
   private lastSunShadowExtent = 0;
+  private lastSunShadowRadius = -1;
+  private lastCsmMapSize = 0;
   private lastCsmShadowMask = -1;
   private lastCsmRadiusScale = -1;
   private readonly prevTaaCamPos = new THREE.Vector3(1e9, 1e9, 1e9);
@@ -750,10 +755,16 @@ export class LunarGameEngine {
     this.scene.add(hemi);
 
     const mapPal = mapCfg.palette;
+    const initSoftShadows = getSoftShadowParams(
+      mapCfg.environment,
+      this.graphicsSettings.shadowQuality,
+      this.handle.isIntegratedGpu,
+      this.isAndroid
+    );
     this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
-    const baseShadowSize = this.handle.isIntegratedGpu || this.isAndroid ? 1024 : 2048;
+    const baseShadowSize = initSoftShadows.singleMapSize;
     this.sunLight.shadow.mapSize.width = baseShadowSize;
     this.sunLight.shadow.mapSize.height = baseShadowSize;
     this.lastSunShadowSize = baseShadowSize;
@@ -765,9 +776,10 @@ export class LunarGameEngine {
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 10;
     this.sunLight.shadow.camera.far = 480;
-    this.sunLight.shadow.bias = -0.0012;
-    this.sunLight.shadow.normalBias = 0.085;
-    this.sunLight.shadow.radius = 0.28;
+    this.sunLight.shadow.bias = initSoftShadows.singleBias;
+    this.sunLight.shadow.normalBias = initSoftShadows.singleNormalBias;
+    this.sunLight.shadow.radius = initSoftShadows.singleRadius;
+    this.lastSunShadowRadius = initSoftShadows.singleRadius;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -913,17 +925,18 @@ export class LunarGameEngine {
             }
           },
           parent: this.scene,
-          shadowMapSize: this.isAndroid ? 1024 : 1024,
+          shadowMapSize: initSoftShadows.cascadeMapSize,
           lightDirection: lightDir,
           lightIntensity: mapPal.sunIntensity,
           camera: this.camera,
           lightMargin: 180,
-          shadowBias: -0.00018,
+          shadowBias: -0.00022,
         });
         this.csm.fade = true;
-        const cascadeBiases = [-0.00012, -0.00022, -0.00038, -0.00065];
-        const cascadeNormalBiases = [0.016, 0.028, 0.045, 0.075];
-        const cascadeRadii = [0.22, 0.32, 0.45, 0.65];
+        this.lastCsmMapSize = initSoftShadows.cascadeMapSize;
+        const cascadeBiases = [-0.00018, -0.00028, -0.00046, -0.00072];
+        const cascadeNormalBiases = [0.022, 0.036, 0.056, 0.088];
+        const cascadeRadii = initSoftShadows.cascadeRadii;
         for (let i = 0; i < this.csm.lights.length; i++) {
           const cl = this.csm.lights[i];
           const k = Math.min(i, cascadeBiases.length - 1);
@@ -1235,370 +1248,45 @@ export class LunarGameEngine {
     const worldEnv = this.circuit.config.environment;
     const pal = this.circuit.config.palette;
     const envKey = `${worldEnv}|${this.sunOffset.x.toFixed(1)},${this.sunOffset.y.toFixed(1)},${this.sunOffset.z.toFixed(1)}|${pal.earthRimHex}`;
+    const envIntensity =
+      worldEnv === 'europa' ? 1.08 : worldEnv === 'lunar' ? 0.94 : worldEnv === 'mars' ? 1.02 : 1.04;
     const cached = this.envCache.get(envKey);
-    if (cached) {
+    const cachedBg = this.bgCache.get(envKey);
+    if (cached && cachedBg) {
       this.envTarget = cached;
       this.scene.environment = cached.texture;
+      this.scene.environmentIntensity = envIntensity;
+      this.scene.background = cachedBg;
       return;
     }
-    const disposables: Array<{ dispose: () => void }> = [];
-    const track = <T extends { dispose: () => void }>(item: T): T => {
-      disposables.push(item);
-      return item;
-    };
     let pmrem: THREE.PMREMGenerator | null = null;
     try {
-      const envScene = new THREE.Scene();
-      const worldEnv = this.circuit.config.environment;
-
-      // 1. Environment-specific PMREM sky dome (Lunar vacuum | Mars dust | Europa arctic | MDX golden-hour canyon)
-      const skyGeo = track(new THREE.SphereGeometry(52, 24, 16));
-      const skyColor =
-        worldEnv === 'frontier'
-          ? new THREE.Color().setRGB(0.32, 0.48, 0.68)
-          : worldEnv === 'mdx'
-            ? new THREE.Color().setRGB(0.76, 0.46, 0.24)
-            : worldEnv === 'mars'
-              ? new THREE.Color().setRGB(0.55, 0.26, 0.13)
-              : worldEnv === 'europa'
-                ? new THREE.Color().setRGB(0.035, 0.085, 0.18)
-                : new THREE.Color().setRGB(0.004, 0.005, 0.011);
-      const skyMat = track(
-        new THREE.MeshBasicMaterial({
-          color: skyColor,
-          side: THREE.BackSide,
-          fog: false,
-        })
+      const isLight = Boolean(this.handle?.isSoftwareGl || this.handle?.isIntegratedGpu);
+      const bundle = createHdriSkyBundle(
+        {
+          environment: worldEnv,
+          sunDir: this.sunOffset,
+          earthDir: EARTH_DIRECTION,
+        },
+        isLight
       );
-      envScene.add(new THREE.Mesh(skyGeo, skyMat));
-
-      if (worldEnv === 'mdx') {
-        // Authentic MDX Golden-Hour Desert Canyon PMREM (size 128, zero lunar ash/colony floodlights!)
-        // Pale desert blue zenith -> dusty peach sky -> glowing golden horizon -> sunlit terracotta walls -> warm sand -> cool water glint
-        const sandGround = new THREE.Mesh(
-          track(new THREE.CircleGeometry(48, 32)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.56, 0.28, 0.11),
-              side: THREE.DoubleSide,
-              fog: false,
-            })
-          )
-        );
-        sandGround.rotation.x = -Math.PI / 2;
-        sandGround.position.y = -11;
-        envScene.add(sandGround);
-
-        // Subtle cool teal water-crossing bounce strip directly ahead (-Z) so wet rocks/chrome catch desert oasis contrast
-        const waterGlint = new THREE.Mesh(
-          track(new THREE.CircleGeometry(14, 24)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.06, 0.34, 0.44),
-              transparent: true,
-              opacity: 0.58,
-              side: THREE.DoubleSide,
-              fog: false,
-            })
-          )
-        );
-        waterGlint.rotation.x = -Math.PI / 2;
-        waterGlint.position.set(0, -10.2, -16);
-        envScene.add(waterGlint);
-
-        // Glowing golden-orange dust horizon ring
-        const horizonBand = new THREE.Mesh(
-          track(new THREE.CylinderGeometry(45, 45, 11, 32, 1, true)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(1.18, 0.62, 0.26),
-              side: THREE.BackSide,
-              fog: false,
-            })
-          )
-        );
-        horizonBand.position.y = 0.5;
-        envScene.add(horizonBand);
-
-        // 4 sunlit warm terracotta canyon-wall silhouettes flanking the horizon
-        const wallMat = track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(0.62, 0.25, 0.10),
-            side: THREE.BackSide,
-            fog: false,
-          })
-        );
-        const wallGeo = track(new THREE.PlaneGeometry(34, 15));
-        const wallSpecs: ReadonlyArray<readonly [number, number, number]> = [
-          [-34, -2, -4],
-          [34, -1, 2],
-          [-6, -3, 36],
-          [8, -3, -38],
-        ];
-        for (let wi = 0; wi < wallSpecs.length; wi++) {
-          const [wx, wy, wz] = wallSpecs[wi];
-          const wall = new THREE.Mesh(wallGeo, wallMat);
-          wall.position.set(wx, wy, wz);
-          wall.lookAt(0, wy, 0);
-          envScene.add(wall);
-        }
-
-        // Pale blue high-altitude desert zenith cap
-        const zenithCap = new THREE.Mesh(
-          track(new THREE.CircleGeometry(38, 32)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.28, 0.48, 0.68),
-              side: THREE.DoubleSide,
-              fog: false,
-            })
-          )
-        );
-        zenithCap.rotation.x = Math.PI / 2;
-        zenithCap.position.y = 24;
-        envScene.add(zenithCap);
-      } else if (worldEnv === 'frontier') {
-        const sandGround = new THREE.Mesh(
-          track(new THREE.CircleGeometry(48, 32)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.52, 0.34, 0.19),
-              side: THREE.DoubleSide,
-              fog: false,
-            })
-          )
-        );
-        sandGround.rotation.x = -Math.PI / 2;
-        sandGround.position.y = -11;
-        envScene.add(sandGround);
-        const zenithCap = new THREE.Mesh(
-          track(new THREE.CircleGeometry(34, 32)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.18, 0.38, 0.62),
-              side: THREE.DoubleSide,
-              fog: false,
-            })
-          )
-        );
-        zenithCap.rotation.x = Math.PI / 2;
-        zenithCap.position.y = 26;
-        envScene.add(zenithCap);
-      } else if (worldEnv === 'mars') {
-        const dustGround = new THREE.Mesh(
-          track(new THREE.CircleGeometry(48, 32)),
-          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.42, 0.17, 0.08), side: THREE.DoubleSide, fog: false }))
-        );
-        dustGround.rotation.x = -Math.PI / 2;
-        dustGround.position.y = -11;
-        envScene.add(dustGround);
-      } else if (worldEnv === 'europa') {
-        const iceGround = new THREE.Mesh(
-          track(new THREE.CircleGeometry(48, 32)),
-          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(0.32, 0.56, 0.78), side: THREE.DoubleSide, fog: false }))
-        );
-        iceGround.rotation.x = -Math.PI / 2;
-        iceGround.position.y = -11;
-        envScene.add(iceGround);
-        const jupBounce = new THREE.Mesh(
-          track(new THREE.CircleGeometry(18, 32)),
-          track(new THREE.MeshBasicMaterial({ color: new THREE.Color().setRGB(1.45, 0.96, 0.52), fog: false }))
-        );
-        jupBounce.position.set(0, 6, -34);
-        jupBounce.lookAt(0, 0, 0);
-        envScene.add(jupBounce);
-      }
-
-      // 2. Blazing small Apollo sun disc + soft layered solar corona aligned with sunOffset
-      const sunDir = this.sunOffset.clone().normalize();
-      const sunPos = sunDir.clone().multiplyScalar(38);
-      const sunCore = new THREE.Mesh(
-        track(new THREE.CircleGeometry(2.35, 32)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(24.0, 21.6, 17.4),
-            fog: false,
-          })
-        )
-      );
-      sunCore.position.copy(sunPos);
-      sunCore.lookAt(0, 0, 0);
-      envScene.add(sunCore);
-
-      const sunInnerHalo = new THREE.Mesh(
-        track(new THREE.CircleGeometry(4.4, 32)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(4.6, 3.85, 2.75),
-            transparent: true,
-            opacity: 0.42,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          })
-        )
-      );
-      sunInnerHalo.position.copy(sunDir).multiplyScalar(38.4);
-      sunInnerHalo.lookAt(0, 0, 0);
-      envScene.add(sunInnerHalo);
-
-      const sunOuterHalo = new THREE.Mesh(
-        track(new THREE.CircleGeometry(9.0, 32)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(1.15, 0.92, 0.65),
-            transparent: true,
-            opacity: 0.16,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          })
-        )
-      );
-      sunOuterHalo.position.copy(sunDir).multiplyScalar(38.8);
-      sunOuterHalo.lookAt(0, 0, 0);
-      envScene.add(sunOuterHalo);
-
-      // 3. Luminous sapphire-blue Earth globe hemisphere fill aligned with EARTH_DIRECTION (skipped on warm MDX desert!)
-      if (worldEnv !== 'mdx' && worldEnv !== 'frontier') {
-      const earthDir = new THREE.Vector3(EARTH_DIRECTION.x, EARTH_DIRECTION.y, EARTH_DIRECTION.z).normalize();
-      const earthAtmoWide = new THREE.Mesh(
-        track(new THREE.CircleGeometry(24, 32)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(0.09, 0.24, 0.66),
-            transparent: true,
-            opacity: 0.36,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          })
-        )
-      );
-      earthAtmoWide.position.copy(earthDir).multiplyScalar(37.5);
-      earthAtmoWide.lookAt(0, 0, 0);
-      earthAtmoWide.renderOrder = 0;
-      envScene.add(earthAtmoWide);
-
-      const earthAtmo = new THREE.Mesh(
-        track(new THREE.CircleGeometry(14.5, 36)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(0.24, 0.58, 1.68),
-            transparent: true,
-            opacity: 0.48,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          })
-        )
-      );
-      earthAtmo.position.copy(earthDir).multiplyScalar(36.8);
-      earthAtmo.lookAt(0, 0, 0);
-      earthAtmo.renderOrder = 1;
-      envScene.add(earthAtmo);
-
-      const earthCore = new THREE.Mesh(
-        track(new THREE.CircleGeometry(8.8, 36)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(0.42, 1.15, 3.2),
-            depthWrite: false,
-            fog: false,
-          })
-        )
-      );
-      earthCore.position.copy(earthDir).multiplyScalar(36.0);
-      earthCore.lookAt(0, 0, 0);
-      earthCore.renderOrder = 2;
-      envScene.add(earthCore);
-
-      const earthCloudCrescent = new THREE.Mesh(
-        track(new THREE.CircleGeometry(6.3, 32)),
-        track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(1.45, 1.82, 2.55),
-            transparent: true,
-            opacity: 0.5,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          })
-        )
-      );
-      earthCloudCrescent.position.copy(earthDir).multiplyScalar(34.2).addScaledVector(sunDir, 2.15);
-      earthCloudCrescent.lookAt(0, 0, 0);
-      earthCloudCrescent.renderOrder = 3;
-      envScene.add(earthCloudCrescent);
-      }
-
-      // 4. Dim warm-ash regolith ground bounce strip & colony floodlights (non-desert worlds only!)
-      if (worldEnv !== 'mdx' && worldEnv !== 'frontier') {
-        const regolithFloor = new THREE.Mesh(
-          track(new THREE.CircleGeometry(46, 36)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.19, 0.165, 0.135),
-              side: THREE.DoubleSide,
-              fog: false,
-            })
-          )
-        );
-        regolithFloor.rotation.x = -Math.PI / 2;
-        regolithFloor.position.y = -11;
-        envScene.add(regolithFloor);
-
-        const sunlitAshStrip = new THREE.Mesh(
-          track(new THREE.CircleGeometry(24, 28)),
-          track(
-            new THREE.MeshBasicMaterial({
-              color: new THREE.Color().setRGB(0.32, 0.27, 0.205),
-              transparent: true,
-              opacity: 0.45,
-              blending: THREE.AdditiveBlending,
-              depthWrite: false,
-              fog: false,
-            })
-          )
-        );
-        sunlitAshStrip.rotation.x = -Math.PI / 2;
-        sunlitAshStrip.position.set(sunDir.x * 16, -9.8, sunDir.z * 16);
-        envScene.add(sunlitAshStrip);
-
-        // 5. Subtle distant warm rust/cadmium Colony floodlight bounce ribbons on horizon
-        const floodMat = track(
-          new THREE.MeshBasicMaterial({
-            color: new THREE.Color().setRGB(1.05, 0.48, 0.16),
-            transparent: true,
-            opacity: 0.34,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-            fog: false,
-          })
-        );
-        const floodGeo = track(new THREE.PlaneGeometry(24, 2.2));
-        const floodA = new THREE.Mesh(floodGeo, floodMat);
-        floodA.position.set(-14, -2.5, -24);
-        floodA.lookAt(0, 0, 0);
-        envScene.add(floodA);
-        const floodB = new THREE.Mesh(floodGeo, floodMat);
-        floodB.position.set(16, -3.0, 26);
-        floodB.lookAt(0, 0, 0);
-        envScene.add(floodB);
-      }
-
       pmrem = new THREE.PMREMGenerator(renderer);
-      const target = pmrem.fromScene(envScene, 0.02, 0.1, 100, { size: 256 });
+      pmrem.compileEquirectangularShader();
+      const target = pmrem.fromEquirectangular(bundle.envTexture);
+      // Dispose transient equirectangular IBL source once baked into PMREM mip chain
+      bundle.envTexture.dispose();
+
       this.envCache.set(envKey, target);
+      this.bgCache.set(envKey, bundle.backgroundTexture);
       this.envTarget = target;
       this.scene.environment = target.texture;
-      this.scene.environmentIntensity = 0.88;
+      this.scene.environmentIntensity = envIntensity;
+      this.scene.background = bundle.backgroundTexture;
     } catch {
       this.envTarget = null;
       this.scene.environment = null;
     } finally {
       pmrem?.dispose();
-      for (const item of disposables) item.dispose();
     }
   }
 
@@ -3150,12 +2838,14 @@ export class LunarGameEngine {
         r.shadowMap.needsUpdate = true;
       }
     }
+    const softShadows = getSoftShadowParams(
+      this.circuit.config.environment,
+      g.shadowQuality,
+      this.handle.isIntegratedGpu,
+      this.isAndroid
+    );
     if (this.sunLight && !this.csm) {
-      const targetMapSize = mdxIgpuLeanShadow
-        ? 768
-        : this.handle.isIntegratedGpu || this.isAndroid
-          ? 1024
-          : 2048;
+      const targetMapSize = softShadows.singleMapSize;
       const targetExtent = mdxIgpuLeanShadow ? 64 : 96;
       if (this.lastSunShadowSize !== targetMapSize) {
         this.lastSunShadowSize = targetMapSize;
@@ -3172,10 +2862,13 @@ export class LunarGameEngine {
         this.sunLight.shadow.camera.bottom = -targetExtent;
         this.sunLight.shadow.camera.near = mdxIgpuLeanShadow ? 12 : 10;
         this.sunLight.shadow.camera.far = mdxIgpuLeanShadow ? 360 : 480;
-        this.sunLight.shadow.radius = mdxIgpuLeanShadow ? 1.85 : 0.28;
-        this.sunLight.shadow.bias = mdxIgpuLeanShadow ? -0.0014 : -0.0012;
-        this.sunLight.shadow.normalBias = mdxIgpuLeanShadow ? 0.09 : 0.085;
         this.sunLight.shadow.camera.updateProjectionMatrix();
+      }
+      if (Math.abs(this.lastSunShadowRadius - softShadows.singleRadius) > 0.01) {
+        this.lastSunShadowRadius = softShadows.singleRadius;
+        this.sunLight.shadow.radius = softShadows.singleRadius;
+        this.sunLight.shadow.bias = softShadows.singleBias;
+        this.sunLight.shadow.normalBias = softShadows.singleNormalBias;
       }
     }
     if (this.csm) {
@@ -3193,15 +2886,18 @@ export class LunarGameEngine {
                 ? 1
                 : 0;
       const shadowMaxActiveCascades = Math.min(rawCascades, fbCascadeCap);
-      const radiusScale =
-        g.shadowQuality === 'ultra'
-          ? 0.72
-          : g.shadowQuality === 'high'
-            ? 1.0
-            : g.shadowQuality === 'medium'
-              ? 1.25
-              : 1.5;
-      const baseRadii = [0.22, 0.32, 0.45, 0.65];
+      const baseRadii = softShadows.cascadeRadii;
+      const targetCsmSize = softShadows.cascadeMapSize;
+      if (this.lastCsmMapSize !== targetCsmSize && targetCsmSize > 0) {
+        this.lastCsmMapSize = targetCsmSize;
+        this.csm.shadowMapSize = targetCsmSize;
+        for (let i = 0; i < this.csm.lights.length; i++) {
+          const cl = this.csm.lights[i];
+          cl.shadow.mapSize.set(targetCsmSize, targetCsmSize);
+          cl.shadow.map?.dispose();
+          cl.shadow.map = null;
+        }
+      }
       const activeCount = shadowsOn ? shadowMaxActiveCascades : 0;
       for (let i = 0; i < this.csm.lights.length; i++) {
         const cl = this.csm.lights[i];
@@ -3210,7 +2906,7 @@ export class LunarGameEngine {
         cl.shadow.autoUpdate = active;
         cl.shadow.needsUpdate = active && r instanceof THREE.WebGLRenderer && !r.shadowMap.autoUpdate;
         cl.shadow.intensity = active ? 1.0 : 0.0;
-        cl.shadow.radius = baseRadii[Math.min(i, baseRadii.length - 1)] * radiusScale;
+        cl.shadow.radius = baseRadii[Math.min(i, baseRadii.length - 1)];
       }
       if (this.sunLight) {
         // Reproduce HEAD's exact CSMShader lighting parity: inactive cascades in HEAD fell into the
@@ -4263,12 +3959,19 @@ export class LunarGameEngine {
     // Keep directional sun / CSM shadow frustums synced when shadows are active
     const ps = this.playerPhysics.state;
     if (!this.csm) {
+      // Snap shadow camera target to texel grid so soft PCF penumbras never crawl/shimmer while moving
+      const extent = this.lastSunShadowExtent > 0 ? this.lastSunShadowExtent : 96;
+      const mapSz = this.lastSunShadowSize > 0 ? this.lastSunShadowSize : 1024;
+      const texelWorld = (extent * 2) / mapSz;
+      const tx = Math.floor(ps.pos.x / texelWorld) * texelWorld;
+      const tz = Math.floor(ps.pos.z / texelWorld) * texelWorld;
+      const ty = ps.pos.y;
       this.sunLight.position.set(
-        ps.pos.x + this.sunOffset.x,
-        ps.pos.y + this.sunOffset.y,
-        ps.pos.z + this.sunOffset.z
+        tx + this.sunOffset.x,
+        ty + this.sunOffset.y,
+        tz + this.sunOffset.z
       );
-      this.sunLight.target.position.set(ps.pos.x, ps.pos.y, ps.pos.z);
+      this.sunLight.target.position.set(tx, ty, tz);
     }
     const csmRefreshNow =
       !this.handle.isIntegratedGpu &&
@@ -4524,7 +4227,7 @@ export class LunarGameEngine {
     this.perfEmitTimer += frameDt;
     if (this.phase === 'playing' || this.phase === 'countdown') {
       this.hudEmitTimer += frameDt;
-      if (this.hudEmitTimer >= 0.08) {
+      if (this.hudEmitTimer >= 0.055) {
         this.hudEmitTimer = 0;
         this.emitHud();
       }
@@ -6081,9 +5784,14 @@ export class LunarGameEngine {
       gl.dispose();
     }
     this.gantryLights.length = 0;
-    if (this.scene) this.scene.environment = null;
+    if (this.scene) {
+      this.scene.environment = null;
+      this.scene.background = null;
+    }
     for (const rt of this.envCache.values()) rt.dispose();
     this.envCache.clear();
+    for (const tex of this.bgCache.values()) tex.dispose();
+    this.bgCache.clear();
     this.envTarget = null;
     this.world?.dispose();
     this.playerCar?.dispose?.();

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { type QualityPreset } from './WorldConfig';
+import { installUpgradedSoftShadowChunk } from '../../visuals/softShadows';
 
 export interface GpuInfo {
   readonly rendererName: string;
@@ -45,6 +46,7 @@ export class FrontierRenderer {
   constructor(container: HTMLElement, initialPreset: QualityPreset) {
     this.container = container;
     this.gpu = detectGpu();
+    installUpgradedSoftShadowChunk(this.gpu.isSoftware || this.gpu.isIntegrated ? 9 : 16);
 
     this.webgl = new THREE.WebGLRenderer({
       antialias: !this.gpu.isSoftware,

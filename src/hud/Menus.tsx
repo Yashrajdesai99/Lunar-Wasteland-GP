@@ -205,7 +205,7 @@ function IconAlertTriangle({ className = 'w-3.5 h-3.5' }: { className?: string }
 function TitleLogoSvg() {
   return (
     <div className="flex flex-col items-start select-none" aria-label="APEX ZERO GP">
-      <div className="flex items-center gap-2 mb-2.5">
+      <div className="az-title-eyebrow flex items-center gap-2 mb-2.5 whitespace-nowrap">
         <span className="px-2.5 py-0.5 bg-[#F2C200] text-[#08090C] font-mono-hud text-[9.5px] font-bold tracking-[0.2em]">
           MOTORSPORT DIVISION
         </span>
@@ -213,11 +213,11 @@ function TitleLogoSvg() {
           5 WORLDS · {TRACK_MAPS.length} CIRCUITS
         </span>
       </div>
-      <div className="font-display font-black text-[clamp(3.8rem,7.2vw,5.6rem)] leading-[0.82] tracking-[0.025em] text-[#EDE8DF] drop-shadow-[0_6px_24px_rgba(0,0,0,0.82)]">
+      <div className="az-title-wordmark font-display font-black text-[clamp(3.8rem,7.2vw,5.6rem)] leading-[0.82] tracking-[0.025em] text-[#EDE8DF] drop-shadow-[0_6px_24px_rgba(0,0,0,0.82)] whitespace-nowrap">
         APEX <span className="text-[#F2C200]">ZERO</span>{' '}
         <span className="text-[#D96B27] font-extrabold text-[0.72em] tracking-[0.06em]">GP</span>
       </div>
-      <div className="mt-2 flex items-center gap-2">
+      <div className="az-title-logo-sub mt-2 flex items-center gap-2">
         <span className="h-[3px] w-16 bg-[#F2C200]" />
         <span className="h-[3px] w-8 bg-[#D96B27]" />
         <span className="h-[3px] w-4 bg-[#EDE8DF]/55" />
@@ -267,7 +267,7 @@ export function TitleOverlay({
 }: TitleOverlayProps) {
   const activeMap = TRACK_MAPS.find((m) => m.id === mapId) ?? TRACK_MAPS[0];
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-8 md:p-12 overflow-y-auto">
+    <div className="az-title-shell pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-8 md:p-12 overflow-y-auto">
       {/* Asymmetric left dark scrim keeping the right 2/3 live 3D vista wide open */}
       <div
         className="pointer-events-none fixed inset-y-0 left-0 w-full md:w-[62%] -z-10"
@@ -284,19 +284,23 @@ export function TitleOverlay({
       />
 
       {/* Minimal top bar spacer */}
-      <div className="h-2" />
+      <div className="h-1 sm:h-2" />
 
-      <div className="max-w-xl my-auto">
-        <div className="az-fade-up">
+      <div className="az-title-content max-w-xl my-auto">
+        <div className="az-fade-up az-title-logo">
           <TitleLogoSvg />
         </div>
 
-        <p className="az-fade-up-1 mt-5 text-lg sm:text-[1.28rem] text-[#EDE8DF]/86 max-w-[44ch] leading-snug font-medium tracking-[0.01em] hud-text-shadow">
+        <p className="az-title-desc az-fade-up-1 mt-4 sm:mt-5 text-base sm:text-[1.28rem] text-[#EDE8DF]/86 max-w-[44ch] leading-snug font-medium tracking-[0.01em] hud-text-shadow">
           High-torque V8 &amp; rotary racing across Moon, Mars, Europa, MDX Canyon, and the expanded 5.7 km Last Frontier with full interior bunker tunnel &amp; open-map exploration.
         </p>
 
-        {/* Clean 7-Circuit Selector Strip */}
-        <div className="az-fade-up-2 pointer-events-auto mt-6 grid grid-cols-4 sm:grid-cols-7 gap-1.5 max-w-[660px]" role="group" aria-label="Select track map">
+        {/* Clean 7-Circuit Selector Strip (horizontal swipe on narrow phones, 7-col grid on desktop) */}
+        <div
+          className="az-title-strip az-fade-up-2 az-mobile-scroll pointer-events-auto mt-5 sm:mt-6 flex sm:grid sm:grid-cols-7 gap-1.5 max-w-[660px] pb-1 sm:pb-0"
+          role="group"
+          aria-label="Select track map"
+        >
           {TRACK_MAPS.map((m) => {
             const active = m.id === activeMap.id;
             const stripeColor = m.accentHex;
@@ -306,7 +310,7 @@ export function TitleOverlay({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSelectMap(m.id)}
-                className={`wasteland-btn az-tile group relative flex flex-col items-stretch gap-1 px-1.5 pt-2 pb-1.5 text-left rounded-[3px] overflow-hidden ${
+                className={`wasteland-btn az-tile group relative shrink-0 w-[76px] sm:w-auto snap-start flex flex-col items-stretch gap-1 px-1.5 pt-2 pb-1.5 text-left rounded-[3px] overflow-hidden ${
                   active
                     ? '!border-[#F2C200] shadow-[0_0_0_1px_rgba(242,194,0,0.55),0_12px_28px_-10px_rgba(242,194,0,0.22)] text-[#EDE8DF] -translate-y-0.5'
                     : 'text-[#EDE8DF]/76 hover:!border-[#EDE8DF]/45 hover:text-[#EDE8DF] hover:-translate-y-0.5'
@@ -339,14 +343,14 @@ export function TitleOverlay({
         </div>
 
         {/* Primary Motorsport CTAs: RACE + EXPLORE FULL MAP + GARAGE */}
-        <div className="az-fade-up-3 pointer-events-auto mt-5 flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5 w-full sm:w-fit">
+        <div className="az-title-ctas az-fade-up-3 pointer-events-auto mt-4 sm:mt-5 flex flex-wrap items-center gap-2 w-full sm:w-fit">
           <button
             type="button"
             data-start="true"
             onClick={onQuickRace}
-            className="wasteland-btn az-hero-cta group px-9 py-3.5 font-display font-black text-[1.78rem] leading-none tracking-[0.10em] border border-[#F2C200]/75 rounded-[3px] whitespace-nowrap"
+            className="wasteland-btn az-hero-cta group px-6 sm:px-9 py-2.5 sm:py-3.5 font-display font-black text-2xl sm:text-[1.78rem] leading-none tracking-[0.10em] border border-[#F2C200]/75 rounded-[3px] whitespace-nowrap"
           >
-            <span className="flex items-center justify-center gap-2.5">
+            <span className="flex items-center justify-center gap-2">
               <IconPlay className="w-4 h-4 transition-transform duration-150 group-hover:translate-x-0.5" />
               RACE {activeMap.shortName}
             </span>
@@ -355,11 +359,11 @@ export function TitleOverlay({
             <button
               type="button"
               onClick={onExploreMap}
-              className="wasteland-btn az-tile px-6 py-3.5 hover:!border-[#D96B27] text-[#EDE8DF] font-display font-black text-xl leading-none tracking-[0.10em] border-l-[3px] !border-l-[#D96B27] rounded-[3px] whitespace-nowrap"
+              className="wasteland-btn az-tile px-4 sm:px-6 py-2.5 sm:py-3.5 hover:!border-[#D96B27] text-[#EDE8DF] font-display font-black text-lg sm:text-xl leading-none tracking-[0.10em] border-l-[3px] !border-l-[#D96B27] rounded-[3px] whitespace-nowrap"
             >
-              <span className="flex items-center justify-center gap-2">
+              <span className="flex items-center justify-center gap-1.5 sm:gap-2">
                 <IconMap className="w-4 h-4 text-[#D96B27]" />
-                EXPLORE MAP
+                EXPLORE
               </span>
             </button>
           )}
@@ -367,9 +371,9 @@ export function TitleOverlay({
             <button
               type="button"
               onClick={onOpenMultiplayer}
-              className="wasteland-btn az-tile px-6 py-3.5 hover:!border-[#48B87E] text-[#EDE8DF] font-display font-black text-xl leading-none tracking-[0.10em] border-l-[3px] !border-l-[#48B87E] rounded-[3px] whitespace-nowrap"
+              className="wasteland-btn az-tile px-4 sm:px-6 py-2.5 sm:py-3.5 hover:!border-[#48B87E] text-[#EDE8DF] font-display font-black text-lg sm:text-xl leading-none tracking-[0.10em] border-l-[3px] !border-l-[#48B87E] rounded-[3px] whitespace-nowrap"
             >
-              <span className="flex items-center justify-center gap-2">
+              <span className="flex items-center justify-center gap-1.5 sm:gap-2">
                 <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-[#48B87E]" strokeWidth="2.2" aria-hidden="true">
                   <circle cx="9" cy="8" r="3" />
                   <circle cx="17" cy="9" r="2.5" />
@@ -383,17 +387,17 @@ export function TitleOverlay({
           <button
             type="button"
             onClick={() => onOpenSelect('circuit')}
-            className="wasteland-btn az-tile px-6 py-3.5 hover:!border-[#F2C200] text-[#EDE8DF] font-display font-black text-xl leading-none tracking-[0.10em] rounded-[3px] whitespace-nowrap"
+            className="wasteland-btn az-tile px-4 sm:px-6 py-2.5 sm:py-3.5 hover:!border-[#F2C200] text-[#EDE8DF] font-display font-black text-lg sm:text-xl leading-none tracking-[0.10em] rounded-[3px] whitespace-nowrap"
           >
-            <span className="flex items-center justify-center gap-2">
+            <span className="flex items-center justify-center gap-1.5 sm:gap-2">
               <IconGrid className="w-4 h-4 text-[#F2C200]" />
-              CIRCUITS &amp; GARAGE
+              GARAGE
             </span>
           </button>
         </div>
 
         {/* Utility Row + Frame Booster Quick Chip */}
-        <div className="az-fade-up-3 pointer-events-auto mt-4 flex flex-wrap items-center gap-2.5 text-[10.5px] font-mono-hud tracking-[0.14em] text-[#EDE8DF]/82">
+        <div className="az-title-utils az-fade-up-3 pointer-events-auto mt-3 sm:mt-4 flex flex-wrap items-center gap-2 text-[10px] sm:text-[10.5px] font-mono-hud tracking-[0.14em] text-[#EDE8DF]/82">
           <button
             type="button"
             onClick={onOpenHowTo}
@@ -435,8 +439,8 @@ export function TitleOverlay({
         </div>
       </div>
 
-      {/* Minimal borderless bottom keybind legend */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[10.5px] font-mono-hud tracking-[0.14em] text-[#EDE8DF]/72">
+      {/* Minimal borderless bottom keybind legend (hidden on compact touch devices) */}
+      <div className="az-kbd-legend hidden md:flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[10.5px] font-mono-hud tracking-[0.14em] text-[#EDE8DF]/72">
         <span className="inline-flex items-center gap-1.5">
           <kbd className="px-1.5 py-0.5 bg-[#08090C]/80 border border-[#EDE8DF]/22 text-[#EDE8DF]">WASD</kbd>
           DRIVE
@@ -530,7 +534,7 @@ export function SelectOverlay({
   const clampedProgress = Math.max(0, Math.min(100, Math.round(vehicleProgress)));
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col md:flex-row md:items-center md:justify-end justify-end p-3 sm:p-4 md:p-5">
+    <div className="az-select-shell pointer-events-none fixed inset-0 z-20 flex flex-col md:flex-row md:items-center md:justify-end justify-end p-3 sm:p-4 md:p-5">
       {/* Subtle right edge scrim only on desktop so left/center 3D turntable car stays crystal clear & unobstructed */}
       <div
         className="pointer-events-none hidden md:block fixed inset-y-0 right-0 w-[44%] -z-10"
@@ -541,7 +545,7 @@ export function SelectOverlay({
       />
 
       {/* Interactive 360° orbit hint positioned safely away from the rail */}
-      <div className="pointer-events-none fixed top-4 left-4 md:top-auto md:bottom-6 md:left-6 flex items-center gap-2.5 px-3 py-1.5 bg-[#0D0A08]/86 border border-[#EFE6D4]/25">
+      <div className="az-select-hint pointer-events-none fixed top-4 left-4 md:top-auto md:bottom-6 md:left-6 flex items-center gap-2.5 px-3 py-1.5 bg-[#0D0A08]/86 border border-[#EFE6D4]/25">
         <span className="orbit-hint-drift text-[#F2C200] flex items-center">
           <IconOrbit360 className="w-4 h-4" />
         </span>
@@ -554,7 +558,7 @@ export function SelectOverlay({
       {/* Floating Obsidian-Glass Loadout Rail */}
       <aside
         aria-label="Garage grid setup"
-        className="pointer-events-auto obsidian-glass corner-ticks border border-[#EFE6D4]/28 w-full md:w-[388px] lg:w-[412px] p-3.5 sm:p-4 md:p-5 flex flex-col gap-3 max-h-[62dvh] md:max-h-[calc(100dvh-2.5rem)] overflow-y-auto"
+        className="az-select-rail pointer-events-auto obsidian-glass corner-ticks border border-[#EFE6D4]/28 w-full md:w-[388px] lg:w-[412px] p-3.5 sm:p-4 md:p-5 flex flex-col gap-3 max-h-[62dvh] md:max-h-[calc(100dvh-2.5rem)] overflow-y-auto"
       >
         {/* Rail heading */}
         <div className="border-b border-[#EFE6D4]/18 pb-2.5 flex items-end justify-between gap-3">
@@ -979,12 +983,12 @@ interface ModalFrameProps {
 function ModalFrame({ title, subtitle, onClose, children }: ModalFrameProps) {
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/84"
+      className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-[#0D0A08]/84"
       role="dialog"
       aria-modal="true"
       aria-label={title}
     >
-      <div className="modal-enter obsidian-glass corner-ticks w-full max-w-lg border border-[#EFE6D4]/30 p-6 sm:p-7">
+      <div className="modal-enter az-modal-compact obsidian-glass corner-ticks w-full max-w-lg max-h-[94dvh] overflow-y-auto border border-[#EFE6D4]/30 p-5 sm:p-7">
         <div className="flex items-start justify-between gap-4 border-b border-[#EFE6D4]/20 pb-3.5 mb-5">
           <div>
             <h2 className="font-display font-black text-4xl sm:text-5xl text-[#EFE6D4] leading-none tracking-wide">
@@ -1025,7 +1029,15 @@ export function HowToPlayModal({ onClose }: { onClose: () => void }) {
 
   return (
     <ModalFrame title="HOW TO PLAY" subtitle="SURVIVE THREE LAPS" onClose={onClose}>
-      <div className="space-y-5">
+      <div className="space-y-4">
+        <div className="bg-[#0B0D11] border border-[#F2C200]/30 p-3 flex flex-col gap-1.5">
+          <div className="font-mono-hud text-[9.5px] font-bold tracking-[0.16em] text-[#F2C200]">
+            MOBILE LANDSCAPE CONTROLS
+          </div>
+          <p className="text-[13px] text-[#EDE8DF]/82 leading-snug">
+            Use <strong>ARROWS</strong> (edge-slide analog), <strong>SLIDER</strong>, or <strong>TILT</strong> gyro steering on the left. Toggle <strong>AUTO GAS</strong> on the right to focus purely on drifting &amp; nitro — holding Brake temporarily overrides throttle.
+          </p>
+        </div>
         <div className="divide-y divide-[#EFE6D4]/12 border-b border-[#EFE6D4]/18">
           {bindings.map((row) => (
             <div key={row.key} className="flex items-center justify-between gap-4 py-2.5 text-sm">
@@ -1801,15 +1813,15 @@ export function PauseModal({
 }: PauseModalProps) {
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#07080A]/84"
+      className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-[#07080A]/84"
       role="dialog"
       aria-modal="true"
       aria-label="Game paused"
     >
-      <div className="modal-enter az-panel corner-ticks w-full max-w-sm border border-[#EDE8DF]/24 p-6 sm:p-7">
-        <div className="border-b border-[#EDE8DF]/16 pb-3 mb-5 flex items-baseline justify-between gap-2">
+      <div className="modal-enter az-modal-compact az-panel corner-ticks w-full max-w-md max-h-[94dvh] overflow-y-auto border border-[#EDE8DF]/24 p-5 sm:p-7">
+        <div className="border-b border-[#EDE8DF]/16 pb-2.5 mb-4 flex items-baseline justify-between gap-2">
           <div>
-            <h2 className="font-display font-black text-5xl text-[#EDE8DF] leading-none tracking-wide">
+            <h2 className="font-display font-black text-4xl sm:text-5xl text-[#EDE8DF] leading-none tracking-wide">
               PAUSED
             </h2>
             {mapName && (
@@ -1818,14 +1830,14 @@ export function PauseModal({
               </div>
             )}
           </div>
-          <span className="font-mono-hud text-[10px] tracking-[0.2em] text-[#EDE8DF]/65 shrink-0">[P / ESC]</span>
+          <span className="hidden sm:inline font-mono-hud text-[10px] tracking-[0.2em] text-[#EDE8DF]/65 shrink-0">[P / ESC]</span>
         </div>
 
-        <div className="flex flex-col gap-2">
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             onClick={onResume}
-            className="wasteland-btn btn-machined w-full py-3 bg-[#F2C200] hover:bg-[#ffd11a] text-[#08090C] font-display font-black text-2xl leading-none tracking-[0.12em] flex items-center justify-center gap-2.5"
+            className="wasteland-btn btn-machined col-span-2 w-full py-3 bg-[#F2C200] hover:bg-[#ffd11a] text-[#08090C] font-display font-black text-2xl leading-none tracking-[0.12em] flex items-center justify-center gap-2.5"
           >
             <IconPlay className="w-4 h-4" />
             RESUME
@@ -1833,41 +1845,41 @@ export function PauseModal({
           <button
             type="button"
             onClick={onRestart}
-            className="wasteland-btn btn-machined w-full py-2.5 bg-[#D96B27] hover:bg-[#e57b37] text-[#08090C] font-display font-black text-xl leading-none tracking-[0.12em] flex items-center justify-center gap-2.5"
+            className="wasteland-btn btn-machined w-full py-2.5 bg-[#D96B27] hover:bg-[#e57b37] text-[#08090C] font-display font-black text-lg sm:text-xl leading-none tracking-[0.1em] flex items-center justify-center gap-2"
           >
-            <IconRotateCcw className="w-4 h-4" />
-            {exploreMode ? 'RESET EXPLORE' : 'RESTART RACE'}
+            <IconRotateCcw className="w-4 h-4 shrink-0" />
+            {exploreMode ? 'RESET' : 'RESTART'}
           </button>
           {onToggleExplore && (
             <button
               type="button"
               onClick={onToggleExplore}
-              className="wasteland-btn w-full py-2.5 bg-[#171A20] border border-[#D96B27]/65 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
+              className="wasteland-btn w-full py-2.5 bg-[#171A20] border border-[#D96B27]/65 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-base sm:text-lg leading-none tracking-[0.08em] flex items-center justify-center gap-1.5"
             >
-              <IconMap className="w-4 h-4 text-[#D96B27]" />
-              {exploreMode ? 'SWITCH TO RACE MODE' : 'EXPLORE FULL MAP'}
+              <IconMap className="w-4 h-4 text-[#D96B27] shrink-0" />
+              {exploreMode ? 'RACE MODE' : 'EXPLORE'}
             </button>
           )}
           <button
             type="button"
             onClick={onSwitchCircuit}
-            className="wasteland-btn w-full py-2.5 bg-[#14171D] border border-[#EDE8DF]/22 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
+            className="wasteland-btn w-full py-2.5 bg-[#14171D] border border-[#EDE8DF]/22 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-base sm:text-lg leading-none tracking-[0.08em] flex items-center justify-center gap-1.5"
           >
-            <IconGrid className="w-4 h-4 text-[#F2C200]" />
-            SWITCH CIRCUIT
+            <IconGrid className="w-4 h-4 text-[#F2C200] shrink-0" />
+            CIRCUITS
           </button>
           <button
             type="button"
             onClick={onSettings}
-            className="wasteland-btn w-full py-2.5 bg-[#14171D] border border-[#EDE8DF]/22 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
+            className="wasteland-btn w-full py-2.5 bg-[#14171D] border border-[#EDE8DF]/22 hover:border-[#F2C200] text-[#EDE8DF] font-display font-bold text-base sm:text-lg leading-none tracking-[0.08em] flex items-center justify-center gap-1.5"
           >
-            <IconSliders className="w-4 h-4" />
-            SETTINGS &amp; FPS BOOST
+            <IconSliders className="w-4 h-4 shrink-0" />
+            SETTINGS
           </button>
           <button
             type="button"
             onClick={onMainMenu}
-            className="wasteland-btn w-full py-2.5 bg-[#08090C]/90 border border-[#EDE8DF]/18 hover:border-[#EDE8DF]/55 text-[#EDE8DF]/82 font-display font-bold text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
+            className="wasteland-btn col-span-2 w-full py-2.5 bg-[#08090C]/90 border border-[#EDE8DF]/18 hover:border-[#EDE8DF]/55 text-[#EDE8DF]/82 font-display font-bold text-base sm:text-lg leading-none tracking-[0.12em] flex items-center justify-center gap-2"
           >
             <IconHome className="w-4 h-4" />
             MAIN MENU
@@ -1909,13 +1921,13 @@ export function ResultsModal({ results, onRestart, onNextMap, nextMapName, onMen
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-[#0D0A08]/88"
+      className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-4 bg-[#0D0A08]/88"
       role="dialog"
       aria-modal="true"
       aria-label="Race results"
     >
       <div
-        className={`modal-enter obsidian-glass corner-ticks w-full max-w-2xl border p-6 sm:p-8 ${
+        className={`modal-enter az-modal-compact obsidian-glass corner-ticks w-full max-w-2xl max-h-[94dvh] overflow-y-auto border p-4 sm:p-8 ${
           won ? 'border-[#F2C200] podium-first-border' : 'border-[#EFE6D4]/32'
         }`}
       >

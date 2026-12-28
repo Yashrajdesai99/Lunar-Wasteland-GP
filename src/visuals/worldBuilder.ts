@@ -12,6 +12,7 @@ import { quantizeGeometryAttributes } from './meshQuantize';
 import { buildFrontierWorld } from './frontierWorldBuilder';
 import { buildMdxWorld } from './mdxWorldBuilder';
 import { TerrainOcclusionCuller } from './occlusionCuller';
+import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
 import type { ProceduralTexturePack } from './textures';
 import type { LunarTerrainBuffers, MdxFloorBuffers } from './terrainBuffers';
 
@@ -777,24 +778,41 @@ export async function buildLunarWorld(
         uniform vec3 uSunDir;
         uniform vec3 uSkyTint;
         varying vec3 vDir;
+        float mHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+        float mNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(mHash(i),mHash(i+vec2(1,0)),f.x),mix(mHash(i+vec2(0,1)),mHash(i+vec2(1,1)),f.x),f.y);}
+        float mFbm(vec2 p){float v=mNoise(p)*0.55;p=mat2(0.8,-0.6,0.6,0.8)*p*2.08+3.1;v+=mNoise(p)*0.30;p=mat2(0.8,0.6,-0.6,0.8)*p*2.14-1.7;return v+mNoise(p)*0.15;}
         void main() {
           vec3 d = normalize(vDir);
+          vec3 L = normalize(uSunDir);
           float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
           float elev = max(0.0, d.y);
-          // Iconic butterscotch-peach Martian horizon fading into burnt terracotta zenith
-          vec3 horizonCol = vec3(0.86, 0.44, 0.22);
-          vec3 midCol = vec3(0.54, 0.24, 0.12);
-          vec3 zenithCol = vec3(0.22, 0.095, 0.055);
+          float sunDot = max(0.0, dot(d, L));
+          float sunSide = smoothstep(-0.4, 0.85, dot(d, L));
+          // Authentic Martian Rayleigh/Mie sky: dusky plum-indigo anti-solar zenith -> apricot-butterscotch horizon
+          vec3 horizonCol = vec3(0.90, 0.45, 0.21);
+          vec3 midCol = vec3(0.50, 0.23, 0.12);
+          vec3 zenithCol = mix(vec3(0.11, 0.068, 0.088), vec3(0.19, 0.095, 0.060), sunSide);
           vec3 col = mix(horizonCol, midCol, smoothstep(0.0, 0.28, elev));
-          col = mix(col, zenithCol, smoothstep(0.22, 0.85, elev));
+          col = mix(col, zenithCol, smoothstep(0.20, 0.88, elev));
+          // High-altitude Martian dust & water-ice cirrus wisps with sun self-shadow
+          if (d.y > 0.025) {
+            vec2 cuv = d.xz / (d.y + 0.20);
+            float cn = mFbm(cuv * vec2(1.35, 2.2) + vec2(2.4, -1.1));
+            float cd = smoothstep(0.47, 0.78, cn) * smoothstep(0.025, 0.18, d.y) * 0.34;
+            float lit = 1.0 - smoothstep(0.42, 0.76, mFbm(cuv * vec2(1.35, 2.2) + L.xz * 0.18 + vec2(2.4, -1.1)));
+            col = mix(col, mix(vec3(0.52, 0.28, 0.20), vec3(1.06, 0.68, 0.42), lit), cd);
+          }
           // Subtle horizontal blowing dust storm strata near horizon
           float band = 0.5 + 0.5 * sin(d.y * 28.0 + d.x * 4.5 + cos(d.z * 3.8) * 1.6);
           col += vec3(0.16, 0.075, 0.032) * exp(-elev * 7.5) * band;
-          // Warm Mie forward-scattered Martian dust halo around sun
-          float sunDot = max(0.0, dot(d, normalize(uSunDir)));
-          col += vec3(1.0, 0.72, 0.42) * (pow(sunDot, 10.0) * 0.34 + pow(sunDot, 72.0) * 0.9);
-          // Below-horizon dust bounce so distant terrain gaps never flicker black
-          col = mix(vec3(0.32, 0.14, 0.07), col, smoothstep(0.36, 0.52, h));
+          // Authentic Curiosity/Perseverance pale slate-blue Mie forward-scatter solar aureole!
+          float g = 0.80;
+          float mieBlue = (1.0 - g*g) / (4.0 * 3.14159 * pow(max(0.06, 1.0 + g*g - 2.0*g*dot(d, L)), 1.5));
+          col += vec3(0.34, 0.48, 0.76) * min(mieBlue * 0.48, 1.45);
+          col += vec3(1.0, 0.88, 0.78) * pow(sunDot, 72.0) * 0.85;
+          // Below-horizon dust bounce + anti-banding dither
+          col = mix(vec3(0.34, 0.14, 0.07), col, smoothstep(0.36, 0.52, h));
+          col += (mHash(gl_FragCoord.xy) - 0.5) * 0.004;
           gl_FragColor = vec4(col, 1.0);
         }
       `
@@ -803,24 +821,34 @@ export async function buildLunarWorld(
         uniform vec3 uSunDir;
         uniform vec3 uSkyTint;
         varying vec3 vDir;
+        float eHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+        float eNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(eHash(i),eHash(i+vec2(1,0)),f.x),mix(eHash(i+vec2(0,1)),eHash(i+vec2(1,1)),f.x),f.y);}
         void main() {
           vec3 d = normalize(vDir);
           float elev = clamp(d.y, -0.2, 1.0);
-          // Deep arctic sapphire zenith fading into pale icy-cyan cryo horizon veil
-          vec3 zenithCol = vec3(0.004, 0.012, 0.034);
-          vec3 midCol = vec3(0.016, 0.048, 0.105);
-          vec3 horCol = vec3(0.085, 0.20, 0.34);
+          // Deep arctic sapphire zenith fading into luminous icy-cyan cryo horizon veil
+          vec3 zenithCol = vec3(0.003, 0.011, 0.032);
+          vec3 midCol = vec3(0.015, 0.048, 0.112);
+          vec3 horCol = vec3(0.088, 0.225, 0.38);
           vec3 col = mix(horCol, midCol, smoothstep(0.0, 0.24, max(0.0, elev)));
           col = mix(col, zenithCol, smoothstep(0.18, 0.78, max(0.0, elev)));
-          // Faint icy cryosphere ribbon shimmer sweeping upper-mid sky
-          float aurLat = dot(d, normalize(vec3(-0.34, 0.86, 0.38)));
-          float aurMask = exp(-(aurLat * aurLat) * 28.0) * smoothstep(0.04, 0.35, elev);
-          float wave = 0.6 + 0.4 * sin(d.x * 9.0 + d.z * 7.0);
-          col += vec3(0.03, 0.16, 0.26) * aurMask * wave * 0.58;
-          col += vec3(0.12, 0.05, 0.16) * aurMask * (1.0 - wave) * 0.22;
-          // Crisp cool solar corona scatter
+          // Multi-layered shimmering Jovian-magnetosphere aurora curtains (cyan/teal -> violet crown!)
+          float aurLat = dot(d, normalize(vec3(-0.32, 0.88, 0.35)));
+          float aurMask = exp(-(aurLat * aurLat) * 24.0) * smoothstep(0.03, 0.32, elev);
+          float n1 = eNoise(vec2(atan(d.z, d.x) * 4.5, elev * 6.0));
+          float n2 = eNoise(vec2(atan(d.z, d.x) * 11.0 - 2.1, elev * 14.0 + 1.4));
+          float curtain = smoothstep(0.32, 0.82, n1 * 0.65 + n2 * 0.35);
+          col += vec3(0.04, 0.28, 0.42) * aurMask * curtain * 0.85;
+          col += vec3(0.22, 0.08, 0.36) * aurMask * curtain * smoothstep(0.34, 0.76, elev) * 0.55;
+          // Crisp spectral diamond star dust
+          if (elev > 0.02) {
+            float st = eHash(floor(vec2(atan(d.z, d.x) * 190.0, elev * 190.0)));
+            col += vec3(0.75, 0.90, 1.25) * smoothstep(0.992, 0.999, st) * 0.65;
+          }
+          // Crisp cool solar corona scatter + anti-banding dither
           float sunDot = max(0.0, dot(d, normalize(uSunDir)));
-          col += vec3(0.18, 0.34, 0.52) * pow(sunDot, 20.0) * 0.35;
+          col += vec3(0.20, 0.38, 0.60) * pow(sunDot, 18.0) * 0.42;
+          col += (eHash(gl_FragCoord.xy) - 0.5) * 0.003;
           gl_FragColor = vec4(col, 1.0);
         }
       `
@@ -2159,6 +2187,7 @@ export async function buildLunarWorld(
   // 4-Layer GPU Texture Splatting + Rotated Domain-Warped Anti-Tiling + Dual-Tone Horizon Rim (CSM-safe v3!)
   // Skipped on integrated/software GPUs where baked vertex colors + 1 planar lookup cut fragment cost by ~90%!
   if (!isSoftwareGl) {
+    const sssProf = getWorldSssProfile(isMars ? 'mars' : isEuropa ? 'europa' : 'lunar');
     terrainMat.onBeforeCompile = (shader) => {
     shader.uniforms.uLwSunDir = lwSharedUniforms.uLwSunDir;
     shader.uniforms.uLwEarthDir = lwSharedUniforms.uLwEarthDir;
@@ -2214,7 +2243,8 @@ export async function buildLunarWorld(
         vec3 triWeights(vec3 n) {
           vec3 w = pow(max(vec3(0.0001), abs(n)), vec3(4.5));
           return w / (w.x + w.y + w.z);
-        }`
+        }
+        ${SSS_GLSL_HELPERS}`
       )
       .replace(
         '#include <map_fragment>',
@@ -2366,10 +2396,32 @@ export async function buildLunarWorld(
         float tRidge = smoothstep(0.10, 0.42, 1.0 - clamp(tNW.y, 0.0, 1.0));
         float tSunRim = smoothstep(-0.15, 0.72, dot(tNW, normalize(uLwSunDir)));
         float tEarthRim = smoothstep(-0.2, 0.68, dot(tNW, normalize(uLwEarthDir)));
-        totalEmissiveRadiance += (vec3(0.95, 0.76, 0.46) * tSunRim + vec3(0.20, 0.44, 0.85) * tEarthRim * 0.65) * tFres * tRidge * 0.14;`
+        totalEmissiveRadiance += (vec3(0.95, 0.76, 0.46) * tSunRim + vec3(0.20, 0.44, 0.85) * tEarthRim * 0.65) * tFres * tRidge * 0.14;
+        // Dual-Lobe Chromatic Beer-Lambert Subsurface Scattering (AO-gated so deep cracks stay dark!)
+        // + sparse HDR crystalline ice / quartz regolith micro-glints!
+        vec3 tSunL = normalize(uLwSunDir);
+        float tCavGate = smoothstep(0.18, 0.92, clamp(vTerrainData.w, 0.0, 1.0));
+        float tSssThickness = clamp((0.26 + tRidge * 0.50 + clamp(vTerrainData.y, 0.0, 1.0) * 0.36) * tCavGate, 0.0, 1.0);
+        vec3 tSssBright = vec3(${sssProf.tintRgb[0].toFixed(3)}, ${sssProf.tintRgb[1].toFixed(3)}, ${sssProf.tintRgb[2].toFixed(3)});
+        vec3 tSssDeep = vec3(${sssProf.deepTintRgb[0].toFixed(3)}, ${sssProf.deepTintRgb[1].toFixed(3)}, ${sssProf.deepTintRgb[2].toFixed(3)});
+        totalEmissiveRadiance += evalDualLobeSSS(
+          tNW,
+          tViewW,
+          tSunL,
+          tSssBright,
+          tSssDeep,
+          tSssThickness,
+          ${sssProf.distortion.toFixed(3)},
+          ${sssProf.power.toFixed(3)},
+          ${sssProf.wrap.toFixed(3)},
+          ${sssProf.intensity.toFixed(3)}
+        );
+        float tCamDist = length(cameraPosition - vWorldPosTri);
+        float tGlint = evalMicroGlint(vWorldPosTri, tNW, tViewW, tSunL, tCamDist);
+        totalEmissiveRadiance += tSssBright * (tGlint * ${sssProf.glintStrength.toFixed(3)} * tCavGate);`
       );
     };
-    terrainMat.customProgramCacheKey = () => 'lunar-splat-pbr-v3';
+    terrainMat.customProgramCacheKey = () => `lunar-splat-pbr-v5-dlsss-${isMars ? 'mars' : isEuropa ? 'europa' : 'lunar'}`;
   }
 
   const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);

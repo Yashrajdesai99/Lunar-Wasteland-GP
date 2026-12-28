@@ -101,7 +101,7 @@ const INITIAL_HUD: HudSnapshot = {
   cameraMode: 'chase_close',
   fps: 60,
   frameTimeMs: 16.6,
-  frameBoost: 'off',
+  frameBoost: 'balanced',
   drsScale: 1.0,
   effectiveResPct: 100,
   exploreMode: false,

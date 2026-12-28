@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { getWorldSssProfile, SSS_GLSL_HELPERS } from '../../../visuals/subsurfaceScattering';
 
 export interface TerrainShaderTextures {
   sandMap: THREE.Texture;
@@ -128,7 +129,8 @@ export function patchTerrainStandardMaterial(
           vec3 cy = texture2D( s, wp.xz * sc ).rgb;
           vec3 cz = texture2D( s, wp.xy * sc ).rgb;
           return cx * w.x + cy * w.y + cz * w.z;
-        }`
+        }
+        ${SSS_GLSL_HELPERS}`
       )
       .replace(
         '#include <map_fragment>',
@@ -251,9 +253,32 @@ export function patchTerrainStandardMaterial(
           pert = normalize( pert + lfN2 * 0.45 );
           normal = normalize( normal + vec3( pert.x, pert.y, 0.0 ) * lfNStrength );
         }`
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        `#include <opaque_fragment>
+        #if NUM_DIR_LIGHTS > 0
+          vec3 lfSssN = normalize( normal );
+          vec3 lfSssV = normalize( vViewPosition );
+          vec3 lfSssL = normalize( directionalLights[ 0 ].direction );
+          float lfSssSlope = clamp( 1.0 - normalize( vLFWorldNormal ).y, 0.0, 1.0 );
+          float lfSssThick = clamp( ( 1.0 - smoothstep( 0.28, 0.65, lfSssSlope ) ) * ( 0.35 + 0.65 * clamp( vLFWorldPos.y * 0.03 + 0.5, 0.0, 1.0 ) ), 0.0, 1.0 );
+          gl_FragColor.rgb += evalDualLobeSSS(
+            lfSssN, lfSssV, lfSssL,
+            vec3( ${getWorldSssProfile('frontier').tintRgb.map((c) => c.toFixed(3)).join(', ')} ),
+            vec3( ${getWorldSssProfile('frontier').deepTintRgb.map((c) => c.toFixed(3)).join(', ')} ),
+            lfSssThick,
+            ${getWorldSssProfile('frontier').distortion.toFixed(3)},
+            ${getWorldSssProfile('frontier').power.toFixed(3)},
+            ${getWorldSssProfile('frontier').wrap.toFixed(3)},
+            ${(getWorldSssProfile('frontier').intensity * 0.90).toFixed(3)}
+          );
+          float lfGlint = evalMicroGlint( vLFWorldPos, normalize( vLFWorldNormal ), normalize( cameraPosition - vLFWorldPos ), normalize( transformDirectionByInverseViewMatrix( lfSssL, viewMatrix ) ), length( cameraPosition - vLFWorldPos ) );
+          gl_FragColor.rgb += vec3( 1.0, 0.88, 0.64 ) * ( lfGlint * ${getWorldSssProfile('frontier').glintStrength.toFixed(3)} * ( 1.0 - smoothstep( 0.25, 0.52, lfSssSlope ) ) );
+        #endif`
       );
   };
 
-  mat.customProgramCacheKey = () => 'the-last-frontier-terrain-v1';
+  mat.customProgramCacheKey = () => 'the-last-frontier-terrain-v3-dlsss';
   return uniforms;
 }

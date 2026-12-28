@@ -547,12 +547,14 @@ export class WastelandParticlePool {
           vec3 litTint    = mix(dustLit, sootLit, vSmoke);
           vec3 col = mix(shadowTint, litTint, clamp(crest, 0.0, 1.0));
 
-          // Crisp cinema silver-lining backlit rim & grazing Apollo Mie forward scatter
-          float rimMask = smoothstep(0.16, 0.45, r) * (1.0 - smoothstep(0.45, 0.5, r));
-          float backlit = clamp(0.36 + sunDot * 1.32, 0.0, 1.0);
-          vec3 rimHue = mix(vec3(0.34, 0.27, 0.19), vec3(0.16, 0.10, 0.065), vSmoke);
-          col += rimHue * rimMask * (backlit * 1.0 + vMie * 1.25);
-          col += mix(vec3(0.22, 0.16, 0.09), vec3(0.08, 0.048, 0.025), vSmoke) * vMie * (0.5 + 0.5 * (1.0 - sphereZ * 0.55));
+          // Cinema dual-tone volumetric SSS / Mie forward scatter through billowing dust plumes!
+          float rimMask = smoothstep(0.14, 0.44, r) * (1.0 - smoothstep(0.44, 0.5, r));
+          float backlit = clamp(0.34 + sunDot * 1.48, 0.0, 1.2);
+          float thinScatter = clamp(1.0 - tex.a * 0.72, 0.15, 1.0);
+          vec3 rimBright = mix(vec3(0.48, 0.36, 0.22), vec3(0.22, 0.12, 0.06), vSmoke);
+          vec3 sssDeep = mix(vec3(0.32, 0.14, 0.05), vec3(0.12, 0.045, 0.02), vSmoke);
+          col += rimBright * rimMask * (backlit * 1.15 + vMie * 1.65) * thinScatter;
+          col += mix(sssDeep, rimBright * 0.62, vMie) * vMie * (0.55 + 0.55 * (1.0 - sphereZ * 0.52));
 
           // High-energy warm ember / fireball under-glow when soot or ejecta sweeps past boost flames or shunts
           if (vHeat > 0.004) {

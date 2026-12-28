@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { SKY_FRAGMENT_SHADER, SKY_VERTEX_SHADER } from '../shaders/atmosphere/skyShader';
+import { createHdriSkyTexture } from '../../visuals/hdriSky';
 
 export class SkySystem {
   public readonly mesh: THREE.Mesh;
@@ -100,8 +101,20 @@ export class SkySystem {
     this.lastBakeElev = elev;
     this.lastBakeCloud = cloud;
     const prev = this.envRT;
-    this.envRT = this.pmrem.fromScene(this.envScene, 0.03);
+    const hdriTex = createHdriSkyTexture({
+      environment: 'frontier',
+      sunDir: this.sunDir,
+      mode: 'environment',
+      cloudCover: cloud,
+      cloudDarkness: this.material.uniforms.uCloudDarkness.value as number,
+      hazeStrength: this.material.uniforms.uHazeStrength.value as number,
+      width: 512,
+      height: 256,
+    });
+    this.envRT = this.pmrem.fromEquirectangular(hdriTex);
+    hdriTex.dispose();
     scene.environment = this.envRT.texture;
+    scene.environmentIntensity = 1.0;
     if (prev) prev.dispose();
   }
 

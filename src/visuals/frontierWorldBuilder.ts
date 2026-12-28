@@ -7,6 +7,7 @@ import {
   createWorldGroundSampler,
 } from '../track/meshRaycaster';
 import type { ProceduralTexturePack } from './textures';
+import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
 import type {
   BoostZone,
   SolidCollisionResult,
@@ -432,15 +433,24 @@ export function buildFrontierWorld(
           sky = mix(sky, vec3(0.88, 0.72, 0.54), exp(-h * 6.0) * 0.48);
           // Mie solar scatter + HDR blazing sun disc (triggers Emissive Bloom!)
           float sd = max(dot(d, s), 0.0);
-          sky += vec3(1.0, 0.76, 0.44) * pow(sd, 10.0) * 0.48;
-          sky += vec3(3.6, 2.9, 2.0) * smoothstep(0.9988, 0.9997, sd);
+          float sunSide = smoothstep(-0.35, 0.85, dot(d, s));
+          // Chappuis ozone Belt-of-Venus lavender-rose twilight band opposite sun
+          float belt = exp(-pow((h - 0.13) / 0.09, 2.0)) * (1.0 - sunSide);
+          sky = mix(sky, vec3(0.62, 0.45, 0.56), belt * 0.28);
+          sky += vec3(1.0, 0.76, 0.44) * pow(sd, 10.0) * 0.52;
+          sky += vec3(3.8, 3.0, 2.1) * smoothstep(0.9988, 0.9997, sd);
           if (d.y > 0.02) {
             vec2 cuv = d.xz / (d.y + 0.18) + vec2(uTime * 0.006, 0.0);
             float cl = sfbm(cuv * 0.85);
-            float alpha = smoothstep(0.50, 0.82, cl) * smoothstep(0.02, 0.16, d.y) * 0.62;
-            vec3 cCol = mix(vec3(0.86, 0.78, 0.68), vec3(1.0, 0.86, 0.64), pow(sd, 3.0) * 0.5);
+            float alpha = smoothstep(0.49, 0.80, cl) * smoothstep(0.02, 0.16, d.y) * 0.68;
+            // 2-tap Beer-Lambert directional sun self-shadowing + silver lining rim
+            float clSun = sfbm(cuv * 0.85 + s.xz * 0.16) + sfbm(cuv * 0.85 + s.xz * 0.34);
+            float trans = exp(-max(0.0, clSun - 0.88) * 1.45);
+            float silver = (1.0 - alpha * 0.78) * pow(sd, 4.0) * 0.68;
+            vec3 cCol = mix(vec3(0.36, 0.33, 0.38), mix(vec3(0.88, 0.80, 0.70), vec3(1.18, 0.94, 0.68), pow(sd, 3.0) * 0.6), trans) + vec3(1.1, 0.86, 0.56) * silver;
             sky = mix(sky, cCol, alpha);
           }
+          sky += (sh(gl_FragCoord.xy) - 0.5) * 0.004;
           gl_FragColor = vec4(sky, 1.0);
         }
       `,
@@ -555,6 +565,7 @@ export function buildFrontierWorld(
         varying vec3 vFrPosW;
         varying vec3 vFrNormW;
         ${FRONTIER_CAUSTICS_GLSL}
+        ${SSS_GLSL_HELPERS}
         float frHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
         float frNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);return mix(mix(frHash(i),frHash(i+vec2(1,0)),f.x),mix(frHash(i+vec2(0,1)),frHash(i+vec2(1,1)),f.x),f.y);}
         vec3 frTri(sampler2D s, vec3 wp, vec3 wn, float sc){
@@ -620,12 +631,23 @@ export function buildFrontierWorld(
       .replace(
         '#include <dithering_fragment>',
         `#include <dithering_fragment>
-        // --- SUBSURFACE SCATTERING (backlit warm golden dune crests!) ---
+        // --- DUAL-LOBE CHROMATIC SSS + QUARTZ SAND MICRO-GLINTS ---
         vec3 sV = normalize(cameraPosition - vFrPosW);
         vec3 sL = normalize(uSunDir);
         vec3 sN = normalize(vFrNormW);
-        float sss = pow(clamp(dot(sV, -sL + sN * 0.42), 0.0, 1.0), 3.2) * (1.0 - smoothstep(0.32, 0.62, 1.0 - sN.y));
-        gl_FragColor.rgb += vec3(0.55, 0.32, 0.12) * sss * 0.28;
+        float sThick = (1.0 - smoothstep(0.32, 0.68, 1.0 - sN.y)) * (0.45 + 0.55 * clamp(vFrPosW.y * 0.04 + 0.5, 0.0, 1.0));
+        gl_FragColor.rgb += evalDualLobeSSS(
+          sN, sV, sL,
+          vec3(${getWorldSssProfile('frontier').tintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          vec3(${getWorldSssProfile('frontier').deepTintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          sThick,
+          ${getWorldSssProfile('frontier').distortion.toFixed(3)},
+          ${getWorldSssProfile('frontier').power.toFixed(3)},
+          ${getWorldSssProfile('frontier').wrap.toFixed(3)},
+          ${(getWorldSssProfile('frontier').intensity * 0.90).toFixed(3)}
+        );
+        float sGlint = evalMicroGlint(vFrPosW, sN, sV, sL, length(cameraPosition - vFrPosW));
+        gl_FragColor.rgb += vec3(1.0, 0.88, 0.64) * (sGlint * ${getWorldSssProfile('frontier').glintStrength.toFixed(3)} * (1.0 - smoothstep(0.28, 0.55, 1.0 - sN.y)));
         // --- FRESNEL RIM LIGHT on canyon ridges & horizon silhouettes ---
         float rim = pow(1.0 - max(dot(sN, sV), 0.0), 4.0);
         float sunFacing = 0.35 + 0.65 * max(dot(sN, sL), 0.0);
@@ -636,7 +658,7 @@ export function buildFrontierWorld(
         gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.84, 0.70, 0.54), clamp(lowHaze * 0.36, 0.0, 0.42));`
       );
   };
-  terrainMat.customProgramCacheKey = () => 'apex-frontier-terrain-v1';
+  terrainMat.customProgramCacheKey = () => 'apex-frontier-terrain-v3-dlsss';
 
   const terrainMesh = new THREE.Mesh(tGeo, terrainMat);
   terrainMesh.receiveShadow = true;
@@ -722,7 +744,8 @@ export function buildFrontierWorld(
         uniform vec2 uStreamHalfSize;
         uniform float uWaterY;
         varying vec3 vRdWp;
-        ${FRONTIER_CAUSTICS_GLSL}`
+        ${FRONTIER_CAUSTICS_GLSL}
+        ${SSS_GLSL_HELPERS}`
       )
       .replace(
         '#include <map_fragment>',
@@ -1719,7 +1742,8 @@ export function buildFrontierWorld(
         uniform float uWaterY;
         varying float vCav;
         varying vec3 vBWp;
-        ${FRONTIER_CAUSTICS_GLSL}`
+        ${FRONTIER_CAUSTICS_GLSL}
+        ${SSS_GLSL_HELPERS}`
       )
       .replace(
         '#include <map_fragment>',

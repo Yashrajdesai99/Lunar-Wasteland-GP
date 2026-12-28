@@ -6,6 +6,7 @@ import {
 } from '../track/meshRaycaster';
 import { createMdxTextures } from './mdxTextures';
 import type { ProceduralTexturePack } from './textures';
+import { getWorldSssProfile, SSS_GLSL_HELPERS } from './subsurfaceScattering';
 import type { BoostZone, BuildWorldOptions, SolidCollisionResult, WorldCollider, WorldHandles, WorldLandmarkPin } from './worldBuilder';
 
 function mulberry32(seed: number): () => number {
@@ -116,6 +117,7 @@ const MDX_WORLD_LIGHT_GLSL = `
     float density = 0.0020 * (0.5 * (hLow + hCam));
     return clamp(1.0 - exp(-dist * density), 0.0, 0.46);
   }
+  ${SSS_GLSL_HELPERS}
 `;
 
 // Generates a tiny 64x64 soft radial contact-shadow sprite texture (zero external deps, 1-draw-call grounding!)
@@ -514,6 +516,9 @@ export function buildMdxWorld(
           // Clean angular brightness balance (cooler deep sky opposite the sun, golden scatter toward sun)
           float sunSide = smoothstep(-0.35, 0.85, cosTheta);
           col = mix(col * vec3(0.90, 0.96, 1.06), col, sunSide * 0.65 + 0.35);
+          // Chappuis ozone Belt-of-Venus anti-solar lavender-rose twilight band opposite the golden sun
+          float beltOfVenus = exp(-pow((elev - 0.14) / 0.085, 2.0)) * (1.0 - sunSide);
+          col = mix(col, vec3(0.60, 0.38, 0.52), beltOfVenus * 0.34);
 
           // Henyey-Greenstein Mie aureole + crisp solar glow + burning core disc
           float mieBroad = hgPhase(cosTheta, 0.74) * (0.30 + 0.95 * airmass);
@@ -825,11 +830,25 @@ export function buildMdxWorld(
         `#include <opaque_fragment>
         vec3 mdxFlrN = normalize(vMdxNormW);
         vec3 mdxFlrV = normalize(cameraPosition - vMdxPosW);
-        gl_FragColor.rgb += mdxWetSsr(mdxFlrN, mdxFlrV, normalize(uSunDir), mdxWet * (1.0 - mdxSubmerged * 0.65));
+        vec3 mdxFlrL = normalize(uSunDir);
+        float mdxSandThick = clamp((0.32 + edgeMix * 0.52) * (1.0 - mdxWet * 0.85) * (1.0 - mdxSubmerged), 0.0, 1.0);
+        gl_FragColor.rgb += evalDualLobeSSS(
+          mdxFlrN, mdxFlrV, mdxFlrL,
+          vec3(${getWorldSssProfile('mdx').tintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          vec3(${getWorldSssProfile('mdx').deepTintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          mdxSandThick,
+          ${getWorldSssProfile('mdx').distortion.toFixed(3)},
+          ${getWorldSssProfile('mdx').power.toFixed(3)},
+          ${getWorldSssProfile('mdx').wrap.toFixed(3)},
+          ${(getWorldSssProfile('mdx').intensity * 0.78).toFixed(3)}
+        );
+        float mdxSandGlint = evalMicroGlint(vMdxPosW, mdxFlrN, mdxFlrV, mdxFlrL, sqrt(mdxDistSq));
+        gl_FragColor.rgb += vec3(1.0, 0.84, 0.54) * (mdxSandGlint * ${getWorldSssProfile('mdx').glintStrength.toFixed(3)} * (1.0 - mdxWet) * (1.0 - mdxSubmerged));
+        gl_FragColor.rgb += mdxWetSsr(mdxFlrN, mdxFlrV, mdxFlrL, mdxWet * (1.0 - mdxSubmerged * 0.65));
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vMdxPosW, cameraPosition, uWaterY));`
       );
   };
-  floorMat.customProgramCacheKey = () => 'mdx-canyon-floor-v3';
+  floorMat.customProgramCacheKey = () => 'mdx-canyon-floor-v5-dlsss';
 
   const floorMesh = new THREE.Mesh(floorGeo, floorMat);
   floorMesh.receiveShadow = true;
@@ -1006,13 +1025,26 @@ export function buildMdxWorld(
         '#include <opaque_fragment>',
         `#include <opaque_fragment>
         vec3 cfV = normalize(cameraPosition - vCliffPosW);
+        vec3 cfN = normalize(vCliffNormW);
+        vec3 cfL = normalize(uSunDir);
         float cfDist = length(cameraPosition - vCliffPosW);
         float cfRimFade = 1.0 - smoothstep(140.0, 520.0, cfDist);
-        gl_FragColor.rgb += mdxFresnelRim(normalize(vCliffNormW), cfV, normalize(uSunDir), 0.34 * cfRimFade);
+        float cfSssThick = clamp((0.35 + 0.55 * (1.0 - abs(cfN.y))) * cfRimFade, 0.0, 1.0);
+        gl_FragColor.rgb += evalDualLobeSSS(
+          cfN, cfV, cfL,
+          vec3(${getWorldSssProfile('mdx').tintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          vec3(${getWorldSssProfile('mdx').deepTintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          cfSssThick,
+          ${getWorldSssProfile('mdx').distortion.toFixed(3)},
+          ${getWorldSssProfile('mdx').power.toFixed(3)},
+          ${getWorldSssProfile('mdx').wrap.toFixed(3)},
+          ${(getWorldSssProfile('mdx').intensity * 0.90).toFixed(3)}
+        );
+        gl_FragColor.rgb += mdxFresnelRim(cfN, cfV, cfL, 0.34 * cfRimFade);
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vCliffPosW, cameraPosition, uWaterY));`
       );
   };
-  cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v2';
+  cliffMat.customProgramCacheKey = () => 'mdx-stratified-cliff-v4-dlsss';
 
   // Helper using circuit's 2D spatial grid (only values < 14m matter; max halfWidth = 19.5m -> radius 36m is exact)
   const nearIdxTmp: number[] = [];
@@ -1319,12 +1351,23 @@ export function buildMdxWorld(
         vec3 bV = normalize(cameraPosition - vBldPosW);
         vec3 bL = normalize(uSunDir);
         vec3 bNrm = normalize(vBldNormW);
+        float bSssThick = clamp((0.28 + 0.50 * clamp(vCavityAo, 0.0, 1.0)) * (1.0 - bSub * 0.85) * (1.0 - bWet * 0.55), 0.0, 1.0);
+        gl_FragColor.rgb += evalDualLobeSSS(
+          bNrm, bV, bL,
+          vec3(${getWorldSssProfile('mdx').tintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          vec3(${getWorldSssProfile('mdx').deepTintRgb.map((c) => c.toFixed(3)).join(', ')}),
+          bSssThick,
+          ${getWorldSssProfile('mdx').distortion.toFixed(3)},
+          ${getWorldSssProfile('mdx').power.toFixed(3)},
+          ${getWorldSssProfile('mdx').wrap.toFixed(3)},
+          ${(getWorldSssProfile('mdx').intensity * 0.78).toFixed(3)}
+        );
         gl_FragColor.rgb += mdxFresnelRim(bNrm, bV, bL, 0.36 * (1.0 - bSub * 0.78));
         gl_FragColor.rgb += mdxWetSsr(bNrm, bV, bL, bWet * (1.0 - bSub * 0.7));
         gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColorLin, mdxHeightFogFactor(vBldPosW, cameraPosition, uWaterY));`
       );
   };
-  boulderMat.customProgramCacheKey = () => 'mdx-cracked-boulder-v2';
+  boulderMat.customProgramCacheKey = () => 'mdx-cracked-boulder-v4-dlsss';
 
   interface BoulderEntry {
     x: number;

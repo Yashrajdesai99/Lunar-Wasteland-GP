@@ -71,37 +71,6 @@
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 0 18px rgba(255, 255, 255, 0.06);
 }
 
-.fh-strip-muted {
-  background: linear-gradient(90deg, rgba(16, 18, 22, 0.58) 0%, rgba(16, 18, 22, 0.44) 100%);
-  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.45);
-}
-
-.fh-strip-magenta {
-  background: linear-gradient(90deg, #e51370 0%, #f51b7c 100%);
-  box-shadow: 0 6px 18px -6px rgba(245, 27, 124, 0.55);
-}
-
-.fh-tach-halo {
-  background: radial-gradient(circle at 50% 54%, rgba(10, 12, 16, 0.38) 0%, rgba(10, 12, 16, 0.22) 56%, rgba(10, 12, 16, 0) 76%);
-}
-
-.fh-ghost-icon {
-  background: rgba(12, 14, 18, 0.26);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  color: rgba(255, 255, 255, 0.88);
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
-}
-
-.fh-ghost-icon:hover {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.62);
-  color: #ffffff;
-}
-
-.fh-text-shadow {
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.72), 0 1px 2px rgba(0, 0, 0, 0.85);
-}
-
 /* Smooth GPU-composited UI entry & tab transitions */
 @keyframes azFadeUp {
   0% {
@@ -391,16 +360,300 @@
   transform: translateY(2px) scale(0.95);
 }
 
-/* Minimal translucent outline mobile landscape controls (zero clutter, zero blur) */
+/* Global native-feel mobile web app behavior (zero tap highlight, zero 300ms delay, zero pull-to-refresh bounce) */
+html,
+body,
+#root {
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+button,
+[role="button"],
+select,
+input[type="checkbox"],
+input[type="range"] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Smooth horizontal snap scroll without bulky scrollbars on mobile circuit strips */
+.az-mobile-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.az-mobile-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* Compact landscape-phone layout guards (iPhone / Android landscape height ~360-440px) */
+@media (max-height: 500px) and (orientation: landscape) {
+  .az-title-shell {
+    padding: max(0.5rem, env(safe-area-inset-top)) max(0.9rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.9rem, env(safe-area-inset-left)) !important;
+    overflow-y: auto !important;
+  }
+  .az-title-content {
+    max-width: 100% !important;
+  }
+  .az-title-logo {
+    max-width: none !important;
+  }
+  .az-title-eyebrow {
+    margin-bottom: 0.25rem !important;
+  }
+  .az-title-eyebrow span {
+    font-size: 8px !important;
+    padding: 0.1rem 0.45rem !important;
+  }
+  .az-title-wordmark {
+    font-size: 3.1rem !important;
+    line-height: 0.85 !important;
+  }
+  .az-title-logo-sub {
+    display: none !important;
+  }
+  .az-title-desc {
+    display: none !important;
+  }
+  .az-title-strip {
+    margin-top: 0.5rem !important;
+    max-width: 590px !important;
+  }
+  .az-title-strip button {
+    padding-top: 0.3rem !important;
+    padding-bottom: 0.22rem !important;
+    gap: 0.15rem !important;
+  }
+  .az-title-ctas {
+    margin-top: 0.55rem !important;
+    flex-wrap: nowrap !important;
+    gap: 0.45rem !important;
+  }
+  .az-title-ctas button {
+    padding: 0.55rem 0.95rem !important;
+    font-size: 1.15rem !important;
+  }
+  .az-title-utils {
+    margin-top: 0.45rem !important;
+  }
+  .az-title-utils button,
+  .az-title-utils span {
+    padding-top: 0.28rem !important;
+    padding-bottom: 0.28rem !important;
+    font-size: 9px !important;
+  }
+  .az-kbd-legend {
+    display: none !important;
+  }
+  .az-select-shell {
+    flex-direction: row !important;
+    align-items: stretch !important;
+    justify-content: flex-end !important;
+    padding: max(0.5rem, env(safe-area-inset-top)) max(0.6rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(0.6rem, env(safe-area-inset-left)) !important;
+  }
+  .az-select-rail {
+    width: min(390px, 56vw) !important;
+    max-height: 100% !important;
+    padding: 0.65rem 0.75rem !important;
+    gap: 0.5rem !important;
+  }
+  .az-select-hint {
+    top: max(0.6rem, env(safe-area-inset-top)) !important;
+    bottom: auto !important;
+    left: max(0.75rem, env(safe-area-inset-left)) !important;
+  }
+  .az-modal-compact {
+    padding: 0.9rem 1.1rem !important;
+  }
+}
+
+/* Ultra-translucent sculpted frosted-outline mobile controls (airy glass, ZERO blur, buttery GPU press!) */
+.cx-pedal {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(16, 20, 26, 0.14) 55%, rgba(8, 10, 14, 0.24) 100%);
+  border: 1.4px solid rgba(255, 255, 255, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.28),
+    0 4px 14px rgba(0, 0, 0, 0.22);
+  transition:
+    transform 85ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 95ms ease,
+    border-color 95ms ease,
+    box-shadow 110ms ease,
+    color 95ms ease;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+  will-change: transform;
+}
+
+.cx-pedal:active,
+.cx-pedal[data-active="true"] {
+  transform: scale(0.94);
+  border-color: rgba(255, 255, 255, 0.94);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0.12) 100%);
+  box-shadow:
+    inset 0 0 14px rgba(255, 255, 255, 0.26),
+    0 0 18px rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.cx-pedal-gas[data-active="true"],
+.cx-pedal-gas:active {
+  border-color: rgba(154, 244, 198, 0.96);
+  background: linear-gradient(180deg, rgba(98, 218, 158, 0.28) 0%, rgba(56, 168, 114, 0.1) 100%);
+  box-shadow:
+    inset 0 0 16px rgba(110, 231, 168, 0.3),
+    0 0 20px rgba(98, 218, 158, 0.26);
+  color: #e9fff3;
+}
+
+.cx-pedal-brake[data-active="true"],
+.cx-pedal-brake:active {
+  border-color: rgba(255, 118, 92, 0.96);
+  background: linear-gradient(180deg, rgba(227, 65, 48, 0.28) 0%, rgba(168, 36, 24, 0.1) 100%);
+  box-shadow:
+    inset 0 0 16px rgba(255, 108, 84, 0.28),
+    0 0 20px rgba(227, 65, 48, 0.24);
+  color: #ffece8;
+}
+
+.cx-circle-btn {
+  background: radial-gradient(circle at 50% 28%, rgba(255, 255, 255, 0.09) 0%, rgba(10, 14, 18, 0.18) 68%, rgba(6, 8, 12, 0.32) 100%);
+  border: 1.4px solid rgba(255, 255, 255, 0.38);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 4px 14px rgba(0, 0, 0, 0.24);
+  transition:
+    transform 85ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 95ms ease,
+    border-color 95ms ease,
+    box-shadow 110ms ease,
+    color 95ms ease;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+  will-change: transform;
+}
+
+.cx-circle-btn:active,
+.cx-circle-btn[data-active="true"] {
+  transform: scale(0.91);
+  border-color: rgba(255, 255, 255, 0.95);
+  background: radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0.1) 100%);
+  box-shadow: inset 0 0 12px rgba(255, 255, 255, 0.28), 0 0 16px rgba(255, 255, 255, 0.2);
+}
+
+.cx-nitro-ready {
+  animation: cxNitroPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes cxNitroPulse {
+  0%, 100% {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 10px rgba(98, 210, 208, 0.28);
+  }
+  50% {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 0 18px rgba(98, 210, 208, 0.62);
+  }
+}
+
+.cx-tach-shell {
+  background: radial-gradient(circle at 46% 32%, rgba(44, 52, 60, 0.84) 0%, rgba(16, 20, 26, 0.88) 54%, rgba(6, 8, 12, 0.94) 100%);
+  border: 1.8px solid rgba(240, 244, 246, 0.72);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.48),
+    inset 0 1px 1px rgba(255, 255, 255, 0.28),
+    inset 0 0 16px rgba(0, 0, 0, 0.62);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.cx-tach-redline {
+  border-color: rgba(255, 82, 68, 0.96);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.48),
+    0 0 18px rgba(227, 57, 43, 0.48),
+    inset 0 0 18px rgba(227, 57, 43, 0.22);
+}
+
+.cx-needle-gpu {
+  transform-origin: 92px 92px;
+  transition: transform 95ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.cx-marker-gpu {
+  transition: transform 95ms linear;
+  will-change: transform;
+}
+
+.cx-arc-smooth {
+  transition: stroke-dashoffset 110ms linear;
+}
+
+.cx-lcd {
+  background: linear-gradient(180deg, #c6dad0 0%, #a5bfb3 100%);
+  border: 1px solid rgba(16, 28, 24, 0.68);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3), 0 0 6px rgba(184, 204, 194, 0.14);
+  color: #0e1d17;
+}
+
+.cx-micro-icon {
+  background: rgba(12, 16, 20, 0.36);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  color: rgba(255, 255, 255, 0.92);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 2px 8px rgba(0, 0, 0, 0.26);
+  transition: border-color 120ms ease, background-color 120ms ease, transform 90ms ease;
+}
+
+.cx-micro-icon:active,
+.cx-micro-icon:hover {
+  border-color: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.18);
+  transform: scale(0.94);
+}
+
+.cx-text-shadow {
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.86), 0 1px 2px rgba(0, 0, 0, 0.92);
+}
+
+.cx-minimap-glass {
+  background: radial-gradient(circle at 42% 30%, rgba(36, 44, 52, 0.48) 0%, rgba(12, 16, 22, 0.56) 72%, rgba(6, 8, 12, 0.68) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.56);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.38),
+    inset 0 1px 1px rgba(255, 255, 255, 0.22);
+}
+
+.cx-chip-subtle {
+  background: rgba(10, 14, 18, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.78);
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.cx-chip-subtle:hover,
+.cx-chip-subtle:active {
+  border-color: rgba(255, 255, 255, 0.64);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.14);
+}
+
 .mobile-ctrl-ring {
   border: 1.5px solid rgba(237, 232, 223, 0.56);
   transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), background-color 110ms ease, border-color 110ms ease;
   touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 
 .mobile-ctrl-ring:active,
 .mobile-ctrl-ring[data-active="true"] {
-  transform: scale(0.91);
+  transform: scale(0.92);
   border-color: #f2c200;
   background-color: rgba(242, 194, 0, 0.24);
   color: #f2c200;
@@ -408,9 +661,47 @@
 
 .mobile-pedal {
   border: 1.5px solid rgba(237, 232, 223, 0.52);
-  background: rgba(8, 9, 12, 0.24);
+  background: rgba(8, 9, 12, 0.26);
   transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), background-color 110ms ease, border-color 110ms ease;
   touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+/* APEX ZERO GP Motorsport HUD Utility Surfaces (zero pink/magenta, zero backdrop-blur!) */
+.az-strip-muted {
+  background: linear-gradient(90deg, rgba(8, 9, 12, 0.72) 0%, rgba(16, 19, 24, 0.44) 100%);
+  border-left: 2.5px solid rgba(237, 232, 223, 0.48);
+  transform: skewX(-10deg);
+}
+
+.az-strip-accent {
+  background: linear-gradient(90deg, rgba(217, 107, 39, 0.86) 0%, rgba(242, 194, 0, 0.68) 100%);
+  border-left: 2.5px solid #f2c200;
+  transform: skewX(-10deg);
+}
+
+.az-ghost-icon {
+  background: rgba(8, 9, 12, 0.52);
+  border: 1px solid rgba(237, 232, 223, 0.26);
+  color: rgba(237, 232, 223, 0.88);
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.az-ghost-icon:hover {
+  border-color: #f2c200;
+  color: #f2c200;
+  background: rgba(8, 9, 12, 0.74);
+}
+
+.az-tach-halo {
+  background: radial-gradient(circle, rgba(8, 9, 12, 0.62) 0%, rgba(8, 9, 12, 0.34) 64%, rgba(8, 9, 12, 0) 76%);
+}
+
+.az-minimap-ring {
+  background: rgba(8, 9, 12, 0.58);
+  border: 1.5px solid rgba(237, 232, 223, 0.38);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
 }
 
 .mobile-pedal-gas {

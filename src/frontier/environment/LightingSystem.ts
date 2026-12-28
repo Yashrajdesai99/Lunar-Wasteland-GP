@@ -6,19 +6,21 @@ export class LightingSystem {
   public readonly hemi: THREE.HemisphereLight;
   public readonly ambient: THREE.AmbientLight;
   private shadowDistance: number;
+  private shadowMapSize: number;
 
   constructor(scene: THREE.Scene, preset: QualityPreset) {
     this.shadowDistance = preset.shadowDistance;
+    this.shadowMapSize = preset.shadowMapSize;
 
-    // Primary desert sunlight with texel-snapped directional shadow camera
+    // Primary desert sunlight with texel-snapped soft PCF directional shadow camera
     this.sun = new THREE.DirectionalLight(0xfff1d6, 3.1);
     this.sun.castShadow = preset.shadowsEnabled;
     this.sun.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
     this.sun.shadow.camera.near = 20;
     this.sun.shadow.camera.far = 900;
-    this.sun.shadow.bias = -0.0005;
-    this.sun.shadow.normalBias = 0.04;
-    this.sun.shadow.radius = 2.0;
+    this.sun.shadow.bias = -0.00045;
+    this.sun.shadow.normalBias = 0.055;
+    this.sun.shadow.radius = 3.8;
     this.updateShadowFrustum(preset.shadowDistance);
 
     // Sky-to-sand hemisphere bounce so shaded industrial steel retains rich readable detail!
@@ -41,11 +43,13 @@ export class LightingSystem {
 
   public applyQuality(preset: QualityPreset): void {
     this.sun.castShadow = preset.shadowsEnabled;
+    this.shadowMapSize = preset.shadowMapSize;
     if (this.sun.shadow.mapSize.x !== preset.shadowMapSize) {
       this.sun.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
       this.sun.shadow.map?.dispose();
       this.sun.shadow.map = null;
     }
+    this.sun.shadow.radius = preset.shadowMapSize >= 2048 ? 3.8 : 3.2;
     this.updateShadowFrustum(preset.shadowDistance);
   }
 
@@ -56,8 +60,8 @@ export class LightingSystem {
     sunScale: number,
     ambientScale: number
   ): void {
-    // Snap shadow target to texel grid to prevent shimmering shadows while moving!
-    const snap = Math.max(1, (this.shadowDistance * 2) / 1024);
+    // Snap shadow target to exact shadow-map texel grid to prevent shimmering soft penumbras!
+    const snap = Math.max(0.25, (this.shadowDistance * 2) / Math.max(256, this.shadowMapSize));
     const tx = Math.floor(focusPos.x / snap) * snap;
     const tz = Math.floor(focusPos.z / snap) * snap;
     const ty = focusPos.y;
