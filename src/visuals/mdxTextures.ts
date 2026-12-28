@@ -1,8 +1,15 @@
 import * as THREE from 'three';
 import { buildMdxCanvases } from './mdxTextureSuites';
 import type { CanvasFactory } from './textureSuites';
-import { runTextureJobsInWorkers, supportsTextureWorkers } from './textureWorkerPool';
-import { loadCachedSuiteBitmaps, saveCachedSuiteFromBitmaps } from './indexedDbTextureCache';
+import {
+  rawImagesToCanvases,
+  runTextureJobsInWorkers,
+  supportsTextureWorkers,
+} from './textureWorkerPool';
+import {
+  loadCachedSuiteCanvases,
+  saveCachedSuiteFromCanvases,
+} from './indexedDbTextureCache';
 
 export interface MdxTexturePack {
   sandAlbedo: THREE.Texture;
@@ -132,10 +139,9 @@ export async function preloadMdxTexturesAsync(
   const cacheId = isLight ? 'mdx-light' : 'mdx-full';
   const p = (async () => {
     try {
-      const idbHit = await loadCachedSuiteBitmaps(cacheId, 17);
+      const idbHit = await loadCachedSuiteCanvases(cacheId, 17);
       if (idbHit) {
         if (epoch !== mdxCacheEpoch) {
-          for (const bm of idbHit) bm.close?.();
           throw new Error('MDX texture cache disposed');
         }
         const pack = assembleMdxPack(idbHit, anisotropy);
@@ -143,16 +149,16 @@ export async function preloadMdxTexturesAsync(
         return pack;
       }
       if (supportsTextureWorkers()) {
-        const [bitmaps] = await runTextureJobsInWorkers([{ suite: 'mdx', isLight }]);
+        const [rawImgs] = await runTextureJobsInWorkers([{ suite: 'mdx', isLight }]);
         if (epoch !== mdxCacheEpoch) {
-          for (const bm of bitmaps) bm.close?.();
           throw new Error('MDX texture cache disposed');
         }
-        const pack = assembleMdxPack(bitmaps, anisotropy);
+        const canvases = rawImagesToCanvases(rawImgs);
+        const pack = assembleMdxPack(canvases, anisotropy);
         mdxPackCache.set(isLight, pack);
         if (typeof window !== 'undefined') {
           window.setTimeout(() => {
-            void saveCachedSuiteFromBitmaps(cacheId, bitmaps);
+            void saveCachedSuiteFromCanvases(cacheId, canvases);
           }, 1500);
         }
         return pack;

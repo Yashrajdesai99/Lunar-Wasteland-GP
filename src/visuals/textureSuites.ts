@@ -685,28 +685,30 @@ export function buildTrackSuite(makeCanvas: CanvasFactory): CanvasLike[] {
   tctx.putImageData(trImg, 0, 0);
   tbctx.putImageData(trBImg, 0, 0);
 
-  // Stamp sharp oil drips & dark coolant splatter near center lane (wrapped toroidally in Y!)
-  for (let i = 0; i < 42; i++) {
-    const ox = TR_SIZE * (0.34 + trRng() * 0.32);
+  // Stamp subtle longitudinal tire-oil & rubber streaks near center lane (wrapped toroidally in Y!)
+  // Narrow X radius compensates for ~2:1 road width-to-tile aspect so marks never read as oval spots.
+  for (let i = 0; i < 36; i++) {
+    const ox = TR_SIZE * (0.28 + trRng() * 0.44);
     const oy = trRng() * TR_SIZE;
-    const rad = 5 + trRng() * 14;
-    const streak = 24 + trRng() * 96;
+    const radX = 1.6 + trRng() * 2.6;
+    const radY = 14 + trRng() * 34;
+    const streak = 36 + trRng() * 120;
     for (const wy of [oy, oy - TR_SIZE, oy + TR_SIZE]) {
-      if (wy < -streak - rad || wy > TR_SIZE + streak + rad) continue;
-      const og = tctx.createLinearGradient(ox, wy - rad * 0.5, ox, wy + streak);
-      og.addColorStop(0, 'rgba(18, 12, 8, 0.72)');
-      og.addColorStop(0.28, 'rgba(26, 18, 12, 0.45)');
-      og.addColorStop(1, 'rgba(26, 18, 12, 0)');
+      if (wy < -streak - radY || wy > TR_SIZE + streak + radY) continue;
+      const og = tctx.createLinearGradient(ox, wy - radY * 0.5, ox, wy + streak);
+      og.addColorStop(0, 'rgba(22, 16, 12, 0.22)');
+      og.addColorStop(0.32, 'rgba(28, 22, 16, 0.14)');
+      og.addColorStop(1, 'rgba(28, 22, 16, 0)');
       tctx.fillStyle = og;
       tctx.beginPath();
-      tctx.ellipse(ox, wy, rad, rad * 0.85, 0, 0, Math.PI * 2);
+      tctx.ellipse(ox, wy, radX, radY, 0, 0, Math.PI * 2);
       tctx.fill();
-      tctx.fillRect(ox - rad * 0.36, wy, rad * 0.72, streak);
+      tctx.fillRect(ox - radX * 0.55, wy, radX * 1.1, streak);
 
       // Subtle glossy compacted oil depression in bump map
-      tbctx.fillStyle = 'rgba(72, 72, 72, 0.28)';
+      tbctx.fillStyle = 'rgba(72, 72, 72, 0.12)';
       tbctx.beginPath();
-      tbctx.ellipse(ox, wy, rad * 0.9, rad * 0.7, 0, 0, Math.PI * 2);
+      tbctx.ellipse(ox, wy, radX, radY * 0.85, 0, 0, Math.PI * 2);
       tbctx.fill();
     }
   }

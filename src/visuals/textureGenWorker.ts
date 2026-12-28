@@ -12,12 +12,18 @@ import {
   type TextureSuiteId,
 } from './textureSuites';
 
+export interface WorkerRawTexture {
+  width: number;
+  height: number;
+  buffer: ArrayBuffer;
+}
+
 export type WorkerTextureJob =
   | { jobId: number; suite: TextureSuiteId }
   | { jobId: number; suite: 'mdx'; isLight: boolean };
 
 export type WorkerTextureResponse =
-  | { jobId: number; ok: true; bitmaps: ImageBitmap[] }
+  | { jobId: number; ok: true; images: WorkerRawTexture[] }
   | { jobId: number; ok: false; error: string };
 
 const makeOffscreen: CanvasFactory = (w: number, h: number) => {
@@ -27,7 +33,7 @@ const makeOffscreen: CanvasFactory = (w: number, h: number) => {
   return [c, ctx];
 };
 
-self.onmessage = async (ev: MessageEvent<WorkerTextureJob>) => {
+self.onmessage = (ev: MessageEvent<WorkerTextureJob>) => {
   const msg = ev.data;
   try {
     let canvases: OffscreenCanvas[];
@@ -57,13 +63,25 @@ self.onmessage = async (ev: MessageEvent<WorkerTextureJob>) => {
         canvases = buildMdxCanvases(msg.isLight, makeOffscreen);
         break;
     }
-    // WebGL ignores UNPACK_FLIP_Y_WEBGL for ImageBitmap, so bake flipY directly in createImageBitmap
-    // to match HTMLCanvasElement + CanvasTexture(flipY=true) bit-for-bit across all browsers!
-    const bitmaps = await Promise.all(
-      canvases.map((c) => createImageBitmap(c, { imageOrientation: 'flipY' }))
-    );
-    const reply: WorkerTextureResponse = { jobId: msg.jobId, ok: true, bitmaps };
-    self.postMessage(reply, bitmaps);
+
+    // Transfer raw RGBA pixel buffers zero-copy instead of ImageBitmap({ imageOrientation: 'flipY' }),
+    // which returns blank [0,0,0,0] bitmaps on some Chromium/ANGLE/SwiftShader configurations.
+    const images: WorkerRawTexture[] = [];
+    const transfers: Transferable[] = [];
+    for (const c of canvases) {
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('OffscreenCanvas 2D context lost');
+      const imgData = ctx.getImageData(0, 0, c.width, c.height);
+      images.push({
+        width: c.width,
+        height: c.height,
+        buffer: imgData.data.buffer,
+      });
+      transfers.push(imgData.data.buffer);
+    }
+
+    const reply: WorkerTextureResponse = { jobId: msg.jobId, ok: true, images };
+    self.postMessage(reply, transfers);
   } catch (err) {
     const reply: WorkerTextureResponse = {
       jobId: msg.jobId,

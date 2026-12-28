@@ -1,8 +1,12 @@
-import type { WorkerTextureJob, WorkerTextureResponse } from './textureGenWorker';
+import type {
+  WorkerRawTexture,
+  WorkerTextureJob,
+  WorkerTextureResponse,
+} from './textureGenWorker';
 import type { TextureSuiteId } from './textureSuites';
 
 interface PendingJob {
-  resolve: (bitmaps: ImageBitmap[]) => void;
+  resolve: (images: WorkerRawTexture[]) => void;
   reject: (err: Error) => void;
 }
 
@@ -17,8 +21,39 @@ export function supportsTextureWorkers(): boolean {
   poolSupported =
     typeof Worker !== 'undefined' &&
     typeof OffscreenCanvas !== 'undefined' &&
-    typeof ImageBitmap !== 'undefined';
+    typeof ImageData !== 'undefined';
   return poolSupported;
+}
+
+/** Converts transferred raw RGBA buffers into standard HTMLCanvasElements (guaranteed flipY-safe in WebGL2). */
+export function rawImagesToCanvases(images: WorkerRawTexture[]): HTMLCanvasElement[] {
+  const canvases: HTMLCanvasElement[] = [];
+  for (const img of images) {
+    const bytes = new Uint8ClampedArray(img.buffer);
+    // Guard against browsers whose OffscreenCanvas 2D context silently returns zeroed pixels
+    const sampleLen = bytes.length;
+    if (sampleLen >= 16) {
+      let anyNonZero = false;
+      const step = Math.max(4, Math.floor(sampleLen / 64) & ~3);
+      for (let i = 0; i < sampleLen; i += step) {
+        if (bytes[i] | bytes[i + 1] | bytes[i + 2] | bytes[i + 3]) {
+          anyNonZero = true;
+          break;
+        }
+      }
+      if (!anyNonZero) {
+        throw new Error('Worker returned blank RGBA texture buffer');
+      }
+    }
+    const c = document.createElement('canvas');
+    c.width = img.width;
+    c.height = img.height;
+    const ctx = c.getContext('2d');
+    if (!ctx) throw new Error('HTMLCanvasElement 2D context unavailable');
+    ctx.putImageData(new ImageData(bytes, img.width, img.height), 0, 0);
+    canvases.push(c);
+  }
+  return canvases;
 }
 
 /**
@@ -28,14 +63,14 @@ export function supportsTextureWorkers(): boolean {
 export async function runTextureJobsInWorkers(
   jobs: JobPayload[],
   onJobDone?: (completed: number, total: number) => void
-): Promise<ImageBitmap[][]> {
+): Promise<WorkerRawTexture[][]> {
   if (!supportsTextureWorkers()) {
     throw new Error('Texture workers unsupported');
   }
   const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2;
   const workerCount = Math.max(1, Math.min(jobs.length, 4, hw));
   const workers: Worker[] = [];
-  const results: ImageBitmap[][] = new Array(jobs.length);
+  const results: WorkerRawTexture[][] = new Array(jobs.length);
   const pending = new Map<number, PendingJob>();
   let nextIdx = 0;
   let completed = 0;
@@ -64,8 +99,8 @@ export async function runTextureJobsInWorkers(
             ? { jobId: jobIdx, suite: 'mdx', isLight: job.isLight }
             : { jobId: jobIdx, suite: job.suite };
         pending.set(jobIdx, {
-          resolve: (bitmaps) => {
-            results[jobIdx] = bitmaps;
+          resolve: (images) => {
+            results[jobIdx] = images;
             completed++;
             onJobDone?.(completed, jobs.length);
             if (completed >= jobs.length) {
@@ -102,7 +137,7 @@ export async function runTextureJobsInWorkers(
           if (!p) return;
           pending.delete(data.jobId);
           if (data.ok) {
-            p.resolve(data.bitmaps);
+            p.resolve(data.images);
           } else {
             p.reject(new Error(data.error));
           }
@@ -117,13 +152,6 @@ export async function runTextureJobsInWorkers(
       }
     });
     return results;
-  } catch (err) {
-    // Release any already-returned bitmaps on error
-    for (const group of results) {
-      if (!group) continue;
-      for (const bm of group) bm.close?.();
-    }
-    throw err;
   } finally {
     cleanup();
   }

@@ -1073,8 +1073,8 @@ export async function buildLunarWorld(
     worldRoot.add(pts);
   };
 
-  buildStarLayer(isSoftwareGl ? 900 : 4000, isSoftwareGl ? 2.5 : 2.1, 0.24, 0.48, 1969, 0.24);
-  buildStarLayer(isSoftwareGl ? 160 : 700, isSoftwareGl ? 3.8 : 3.4, 0.65, 0.55, 1972, 0.42);
+  buildStarLayer(isSoftwareGl ? 900 : 4000, isSoftwareGl ? 1.9 : 1.7, 0.22, 0.46, 1969, 0.22);
+  buildStarLayer(isSoftwareGl ? 160 : 700, isSoftwareGl ? 2.9 : 2.6, 0.62, 0.52, 1972, 0.38);
 
   // Crisp InstancedMesh hero diamond stars (1 draw call)
   const heroStarCount = isSoftwareGl ? 120 : 480;
@@ -1366,8 +1366,8 @@ export async function buildLunarWorld(
           float oceanMask = smoothstep(0.004, 0.036, blueExcess);
           vec3 hVec = normalize(s + v);
           float spec = pow(max(0.0, dot(n, hVec)), 36.0) * oceanMask * (1.0 - cloudShadow * 0.5) * dayMask;
-          float terminator = exp(-pow((ndl + 0.02) / 0.10, 2.0));
-          vec3 duskTint = vec3(1.0, 0.44, 0.16) * terminator * 0.18;
+          float terminator = exp(-pow((ndl + 0.02) / 0.16, 2.0));
+          vec3 duskTint = vec3(0.45, 0.56, 0.78) * terminator * 0.04;
           vec3 nightBase = mix(albedo * vec3(0.068, 0.118, 0.22), vec3(0.010, 0.028, 0.072), oceanMask * 0.62);
           vec3 dayCol = albedo * (0.06 + 1.18 * pow(max(0.0, ndl), 0.85)) * (1.0 - cloudShadow * 0.52);
           dayCol += vec3(0.75, 0.88, 1.0) * spec * 0.6;
@@ -2157,6 +2157,8 @@ export async function buildLunarWorld(
   }
 
   let fastTerrainMap: THREE.Texture | null = null;
+  let fastTerrainNormal: THREE.Texture | null = null;
+  let fastTerrainRoughness: THREE.Texture | null = null;
   if (isSoftwareGl) {
     fastTerrainMap = trackTex(textures.regolithMap.clone());
     fastTerrainMap.wrapS = THREE.RepeatWrapping;
@@ -2164,6 +2166,20 @@ export async function buildLunarWorld(
     fastTerrainMap.repeat.set(112, 112);
     fastTerrainMap.anisotropy = 4;
     fastTerrainMap.needsUpdate = true;
+
+    fastTerrainNormal = trackTex(textures.regolithNormal.clone());
+    fastTerrainNormal.wrapS = THREE.RepeatWrapping;
+    fastTerrainNormal.wrapT = THREE.RepeatWrapping;
+    fastTerrainNormal.repeat.set(112, 112);
+    fastTerrainNormal.anisotropy = 4;
+    fastTerrainNormal.needsUpdate = true;
+
+    fastTerrainRoughness = trackTex(textures.regolithRoughness.clone());
+    fastTerrainRoughness.wrapS = THREE.RepeatWrapping;
+    fastTerrainRoughness.wrapT = THREE.RepeatWrapping;
+    fastTerrainRoughness.repeat.set(112, 112);
+    fastTerrainRoughness.anisotropy = 4;
+    fastTerrainRoughness.needsUpdate = true;
   }
 
   const terrainMat = trackMat(
@@ -2171,12 +2187,12 @@ export async function buildLunarWorld(
       color: 0xffffff,
       vertexColors: true,
       map: isSoftwareGl && fastTerrainMap ? fastTerrainMap : textures.regolithMap,
-      normalMap: textures.regolithNormal,
-      normalScale: new THREE.Vector2(isSoftwareGl ? 0.30 : 0.72, isSoftwareGl ? 0.30 : 0.72),
-      roughnessMap: textures.regolithRoughness,
-      roughness: isEuropa ? 0.46 : 0.96,
+      normalMap: isSoftwareGl && fastTerrainNormal ? fastTerrainNormal : textures.regolithNormal,
+      normalScale: new THREE.Vector2(isSoftwareGl ? 0.85 : 0.82, isSoftwareGl ? 0.85 : 0.82),
+      roughnessMap: isSoftwareGl && fastTerrainRoughness ? fastTerrainRoughness : textures.regolithRoughness,
+      roughness: isEuropa ? 0.56 : 0.96,
       metalness: circuit.config.terrainMetalness ?? 0.03,
-      envMapIntensity: isSoftwareGl ? (isEuropa ? 0.36 : 0.12) : (circuit.config.terrainEnvIntensity ?? 0.12),
+      envMapIntensity: isSoftwareGl ? (isEuropa ? 0.14 : isMars ? 0.09 : 0.05) : (circuit.config.terrainEnvIntensity ?? 0.09),
     })
   );
 
@@ -2504,20 +2520,20 @@ export async function buildLunarWorld(
 
   const mtnMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xffffff,
+      color: isMars || isEuropa ? 0xffffff : 0xb4aea5,
       vertexColors: true,
       map: textures.regolithMap,
       normalMap: textures.regolithNormal,
-      normalScale: new THREE.Vector2(1.45, 1.45),
+      normalScale: new THREE.Vector2(1.55, 1.55),
       roughnessMap: textures.regolithRoughness,
       roughness: 1.0,
       metalness: 0.03,
-      envMapIntensity: 0.05,
+      envMapIntensity: isEuropa ? 0.06 : 0.025,
       flatShading: false,
       side: THREE.DoubleSide,
     })
   );
-  applyLunarWeathering(mtnMat, { tag: 'mtn', dustAmt: 0.12, edgeAmt: 0.0, rimStrength: 0.22 });
+  applyLunarWeathering(mtnMat, { tag: 'mtn', dustAmt: 0.08, edgeAmt: 0.0, rimStrength: 0.06 });
   const mountainMesh = new THREE.Mesh(mtnGeo, mtnMat);
   mountainMesh.castShadow = false;
   mountainMesh.receiveShadow = false;
@@ -2591,10 +2607,10 @@ export async function buildLunarWorld(
       vertexColors: true,
       map: textures.trackMap,
       bumpMap: textures.trackBump,
-      bumpScale: 1.05,
-      roughness: 0.97,
+      bumpScale: 0.22,
+      roughness: 0.96,
       metalness: 0.02,
-      envMapIntensity: 0.2,
+      envMapIntensity: 0.08,
       transparent: true,
       depthWrite: false,
       polygonOffset: true,
@@ -2602,6 +2618,58 @@ export async function buildLunarWorld(
       polygonOffsetUnits: -2,
     })
   );
+  // Crisp multi-scale basalt tarmac grain, subtle fissures & matte roughness breakup complementing trackMap!
+  roadMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vRoadPosW;`
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+        vRoadPosW = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vRoadPosW;
+        float rdHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float rdNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(rdHash(i), rdHash(i + vec2(1.0, 0.0)), f.x),
+            mix(rdHash(i + vec2(0.0, 1.0)), rdHash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }`
+      )
+      .replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+        vec2 rdP = vRoadPosW.xz;
+        float rdMacro = rdNoise(rdP * 0.24 - vec2(3.2, 5.8));
+        float rdMid = rdNoise(rdP * 1.15 + vec2(7.3, -4.1));
+        float rdFine = rdNoise(rdP * 3.85 + rdMid * 0.8);
+        // Subtle weathered micro-fissures layered cleanly over trackMap ruts & curbs
+        float rdCrackA = 1.0 - smoothstep(0.0, 0.05, abs(rdNoise(rdP * 0.42 + rdMacro * 0.7) - 0.5));
+        float rdGrit = mix(0.88, 1.12, rdMacro * 0.36 + rdMid * 0.36 + rdFine * 0.28);
+        diffuseColor.rgb *= rdGrit * (1.0 - rdCrackA * 0.18);`
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        float rdSpecBreak = rdNoise(vRoadPosW.xz * 1.65);
+        roughnessFactor = clamp(0.86 + rdSpecBreak * 0.12, 0.84, 0.99);`
+      );
+  };
+  roadMat.customProgramCacheKey = () => 'lunar-road-micrograin-v4';
   const roadMesh = new THREE.Mesh(roadGeo, roadMat);
   roadMesh.receiveShadow = true;
   roadMesh.castShadow = false;
@@ -5603,16 +5671,16 @@ export async function buildLunarWorld(
     new THREE.MeshBasicMaterial({
       map: colonyLightmapTex,
       transparent: true,
-      opacity: 0.18,
+      opacity: 0.10,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       polygonOffset: true,
-      polygonOffsetFactor: -2,
+      polygonOffsetFactor: -3,
     })
   );
   const colonyLightmapMesh = new THREE.Mesh(colonyLightmapGeo, colonyLightmapMat);
-  colonyLightmapMesh.position.set(0, 0.08, -8);
-  colonyLightmapMesh.renderOrder = 1;
+  colonyLightmapMesh.position.set(0, 0.06, -8);
+  colonyLightmapMesh.renderOrder = 0;
   worldRoot.add(colonyLightmapMesh);
 
   // Single-draw-call InstancedMesh cylindrical billboard impostors framing distant lunar horizon (340m–1180m)

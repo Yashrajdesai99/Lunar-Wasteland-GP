@@ -772,7 +772,7 @@ export class LunarGameEngine {
       this.handle.isIntegratedGpu,
       this.isAndroid
     );
-    const sunScale = isLunarInit ? 0.78 : 1.0;
+    const sunScale = isLunarInit ? 0.78 : mapCfg.environment === 'europa' ? 0.84 : 1.0;
     this.sunLight = new THREE.DirectionalLight(mapPal.sunColorHex, mapPal.sunIntensity * sunScale);
     this.sunLight.position.copy(this.sunOffset);
     this.sunLight.castShadow = !this.handle.isSoftwareGl && !this.handle.isIntegratedGpu;
@@ -798,9 +798,9 @@ export class LunarGameEngine {
     // Cool sapphire Earthshine terminator rim light opposite the low sun for crisp shadow-side separation
     const earthRim = new THREE.DirectionalLight(
       mapPal.earthRimHex,
-      mapPal.earthRimIntensity * (isLunarInit ? 0.58 : 0.85)
+      mapPal.earthRimIntensity * (isLunarInit ? 0.40 : mapCfg.environment === 'europa' ? 0.48 : 0.72)
     );
-    earthRim.position.set(-155, 76, 150);
+    earthRim.position.set(-185, 88, 95);
     this.earthRimLight = earthRim;
     this.scene.add(earthRim);
 
@@ -945,7 +945,7 @@ export class LunarGameEngine {
           parent: this.scene,
           shadowMapSize: initSoftShadows.cascadeMapSize,
           lightDirection: lightDir,
-          lightIntensity: mapPal.sunIntensity,
+          lightIntensity: mapPal.sunIntensity * sunScale,
           camera: this.camera,
           lightMargin: 180,
           shadowBias: -0.00022,
@@ -2056,16 +2056,20 @@ export class LunarGameEngine {
         sunDir: this.sunOffset,
       });
       const isLunarSwap = this.circuit.config.environment === 'lunar';
+      const isEuropaSwap = this.circuit.config.environment === 'europa';
+      const swapSunScale = isLunarSwap ? 0.78 : isEuropaSwap ? 0.84 : 1.0;
       if (this.hemiLight) {
         this.hemiLight.color.setHex(this.circuit.config.hemiSkyHex ?? 0x6496d8);
         this.hemiLight.groundColor.setHex(this.circuit.config.hemiGroundHex ?? 0x16110e);
         this.hemiLight.intensity = isLunarSwap
           ? Math.min(0.36, this.circuit.config.hemiIntensity ?? 0.34)
-          : Math.max(0.46, this.circuit.config.hemiIntensity ?? 0.48);
+          : isEuropaSwap
+            ? Math.min(0.42, this.circuit.config.hemiIntensity ?? 0.42)
+            : Math.max(0.46, this.circuit.config.hemiIntensity ?? 0.48);
       }
       if (this.sunLight) {
         this.sunLight.color.setHex(pal.sunColorHex);
-        if (!this.csm) this.sunLight.intensity = pal.sunIntensity * (isLunarSwap ? 0.78 : 1.0);
+        if (!this.csm) this.sunLight.intensity = pal.sunIntensity * swapSunScale;
         this.sunLight.position.copy(this.sunOffset);
       }
       if (this.particles) {
@@ -2077,7 +2081,7 @@ export class LunarGameEngine {
       }
       if (this.earthRimLight) {
         this.earthRimLight.color.setHex(pal.earthRimHex);
-        this.earthRimLight.intensity = pal.earthRimIntensity * (isLunarSwap ? 0.58 : 0.85);
+        this.earthRimLight.intensity = pal.earthRimIntensity * (isLunarSwap ? 0.40 : isEuropaSwap ? 0.48 : 0.72);
       }
 
       if (oldWorld?.root) this.scene.remove(oldWorld.root);
@@ -2108,7 +2112,7 @@ export class LunarGameEngine {
         this.csm.maxFar = isMdxOrFrontier ? 210 : 360;
         const lightDir = this.sunOffset.clone().negate().normalize();
         this.csm.lightDirection.copy(lightDir);
-        const csmSunScale = isLunarSwap ? 0.78 : 1.0;
+        const csmSunScale = swapSunScale;
         for (let i = 0; i < this.csm.lights.length; i++) {
           this.csm.lights[i].color.setHex(pal.sunColorHex);
           this.csm.lights[i].intensity = pal.sunIntensity * csmSunScale;
@@ -2949,10 +2953,16 @@ export class LunarGameEngine {
         // unshadowed directional-light loop (adding sunIntensity per disabled cascade). Keeping
         // sunLight permanently visible with that exact fill keeps visuals identical AND avoids recompiles.
         const inactiveCascades = Math.max(0, this.csm.lights.length - activeCount);
+        const sunScale =
+          this.circuit.config.environment === 'lunar'
+            ? 0.78
+            : this.circuit.config.environment === 'europa'
+              ? 0.84
+              : 1.0;
         this.sunLight.visible = true;
         this.sunLight.castShadow = false;
         this.sunLight.color.setHex(this.circuit.config.palette.sunColorHex);
-        this.sunLight.intensity = inactiveCascades * this.circuit.config.palette.sunIntensity;
+        this.sunLight.intensity = inactiveCascades * this.circuit.config.palette.sunIntensity * sunScale;
         this.sunLight.position.copy(this.sunOffset);
       }
     } else if (this.sunLight && this.lastSunCastShadow !== shadowsOn) {

@@ -10,8 +10,15 @@ import {
   type CanvasFactory,
   type TextureSuiteId,
 } from './textureSuites';
-import { runTextureJobsInWorkers, supportsTextureWorkers } from './textureWorkerPool';
-import { loadCachedSuiteBitmaps, saveCachedSuiteFromBitmaps } from './indexedDbTextureCache';
+import {
+  rawImagesToCanvases,
+  runTextureJobsInWorkers,
+  supportsTextureWorkers,
+} from './textureWorkerPool';
+import {
+  loadCachedSuiteCanvases,
+  saveCachedSuiteFromCanvases,
+} from './indexedDbTextureCache';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -152,8 +159,8 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
   const regolithBump = createConfiguredTexture(regBumpCanvas, THREE.NoColorSpace, aniso, THREE.RepeatWrapping, THREE.RepeatWrapping, 1, 1, disposables, bitmaps);
 
   const [trCanvas, trBumpCanvas] = suites.track;
-  const trackMap = createConfiguredTexture(trCanvas, THREE.SRGBColorSpace, aniso, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, 1, 108, disposables, bitmaps);
-  const trackBump = createConfiguredTexture(trBumpCanvas, THREE.NoColorSpace, aniso, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, 1, 108, disposables, bitmaps);
+  const trackMap = createConfiguredTexture(trCanvas, THREE.SRGBColorSpace, aniso, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, 1, 168, disposables, bitmaps);
+  const trackBump = createConfiguredTexture(trBumpCanvas, THREE.NoColorSpace, aniso, THREE.ClampToEdgeWrapping, THREE.RepeatWrapping, 1, 168, disposables, bitmaps);
 
   const [eCanvas, ecCanvas] = suites.earth;
   const earthMap = createConfiguredTexture(eCanvas, THREE.SRGBColorSpace, aniso, THREE.RepeatWrapping, THREE.ClampToEdgeWrapping, 1, 1, disposables, bitmaps);
@@ -990,28 +997,28 @@ function assembleProceduralPack(maxAnisotropy: number, suites: SuiteSources): Pr
   lmCtx.fillStyle = '#000000';
   lmCtx.fillRect(0, 0, LM, LM);
 
-  // Cool sapphire Earthshine grazing outer diagonal corners
+  // Cool sapphire Earthshine grazing outer diagonal corners (subtle, zero glare blowout)
   for (const [ex, ey] of [
     [92, 92],
     [420, 420],
   ]) {
-    const eg = lmCtx.createRadialGradient(ex, ey, 16, ex, ey, 220);
-    eg.addColorStop(0.0, 'rgba(46, 98, 178, 0.56)');
-    eg.addColorStop(0.5, 'rgba(26, 56, 112, 0.24)');
+    const eg = lmCtx.createRadialGradient(ex, ey, 16, ex, ey, 210);
+    eg.addColorStop(0.0, 'rgba(46, 98, 178, 0.12)');
+    eg.addColorStop(0.5, 'rgba(26, 56, 112, 0.05)');
     eg.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
     lmCtx.fillStyle = eg;
     lmCtx.fillRect(0, 0, LM, LM);
   }
 
-  // Additive warm sodium/amber gantry floodlight pools across launch lanes
+  // Additive warm sodium/amber gantry floodlight pools across launch lanes (grounded & rich)
   lmCtx.save();
   lmCtx.globalCompositeOperation = 'lighter';
   const pools: Array<[number, number, number, string]> = [
-    [138, 226, 165, 'rgba(255, 186, 92, 0.72)'],
-    [374, 226, 165, 'rgba(255, 186, 92, 0.72)'],
-    [164, 336, 132, 'rgba(224, 132, 42, 0.48)'],
-    [348, 336, 132, 'rgba(224, 132, 42, 0.48)'],
-    [256, 256, 196, 'rgba(182, 98, 34, 0.40)'],
+    [138, 226, 150, 'rgba(255, 176, 82, 0.30)'],
+    [374, 226, 150, 'rgba(255, 176, 82, 0.30)'],
+    [164, 336, 120, 'rgba(224, 126, 40, 0.18)'],
+    [348, 336, 120, 'rgba(224, 126, 40, 0.18)'],
+    [256, 256, 170, 'rgba(182, 96, 32, 0.14)'],
   ];
   for (const [px, py, rad, col] of pools) {
     const pg = lmCtx.createRadialGradient(px, py, 10, px, py, rad);
@@ -1172,14 +1179,14 @@ export async function createProceduralTexturesAsync(
     return createProceduralTextures(maxAnisotropy);
   }
   try {
-    const bySuite = new Map<TextureSuiteId, ImageBitmap[]>();
+    const bySuite = new Map<TextureSuiteId, HTMLCanvasElement[]>();
     const missing: TextureSuiteId[] = [];
     let completed = 0;
 
     // 1. Check versioned IndexedDB cache first (skips worker CPU baking on repeat visits!)
     await Promise.all(
       WORKER_SUITES.map(async (suite) => {
-        const hit = await loadCachedSuiteBitmaps(suite, SUITE_COUNTS[suite]);
+        const hit = await loadCachedSuiteCanvases(suite, SUITE_COUNTS[suite]);
         if (hit) {
           bySuite.set(suite, hit);
           completed++;
@@ -1190,23 +1197,25 @@ export async function createProceduralTexturesAsync(
       })
     );
 
-    // 2. Bake only uncached suites in parallel Web Workers
+    // 2. Bake only uncached suites in parallel Web Workers (raw RGBA -> HTMLCanvasElement, zero flipY bug!)
     if (missing.length > 0) {
       const baseDone = completed;
       const raw = await runTextureJobsInWorkers(
         missing.map((suite) => ({ suite })),
         (done) => onProgress?.(baseDone + done, WORKER_SUITES.length)
       );
+      const newlyBaked: Array<[TextureSuiteId, HTMLCanvasElement[]]> = [];
       for (let i = 0; i < missing.length; i++) {
-        bySuite.set(missing[i], raw[i]);
+        const canvases = rawImagesToCanvases(raw[i]);
+        bySuite.set(missing[i], canvases);
+        newlyBaked.push([missing[i], canvases]);
       }
       // Persist newly baked suites in background after boot settles (never stalls boot/countdown)
       if (typeof window !== 'undefined') {
-        const entries = missing.map((suite, i) => [suite, raw[i]] as const);
         window.setTimeout(() => {
           void (async () => {
-            for (const [suite, bitmaps] of entries) {
-              await saveCachedSuiteFromBitmaps(suite, bitmaps);
+            for (const [suite, canvases] of newlyBaked) {
+              await saveCachedSuiteFromCanvases(suite, canvases);
             }
           })();
         }, 2000);
