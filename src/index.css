@@ -132,6 +132,13 @@
     caret-color: var(--cadmium);
   }
 
+  /* Keep WebGL canvas locked to 100% viewport across portrait<->landscape & fullscreen transitions */
+  [data-testid="game-canvas-mount"] > canvas {
+    display: block;
+    width: 100% !important;
+    height: 100% !important;
+  }
+
   ::selection {
     background: var(--cadmium);
     color: var(--obsidian);

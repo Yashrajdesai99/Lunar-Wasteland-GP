@@ -143,7 +143,10 @@ export async function createAdaptiveRenderer(
         ? 0.7
         : Math.min(window.devicePixelRatio || 1, 2);
   webgl.setPixelRatio(resolvedInitialPr);
-  webgl.setSize(width, height);
+  canvas.style.display = 'block';
+  canvas.style.width = '100%';
+  canvas.style.height = '100%';
+  webgl.setSize(width, height, false);
   webgl.shadowMap.enabled = !isSoftwareGl && !isIntegratedGpu;
   webgl.shadowMap.autoUpdate = !isSoftwareGl && !isIntegratedGpu;
   // PCFShadowMap is the active r188 shadow filter (PCFSoftShadowMap was deprecated in r186)

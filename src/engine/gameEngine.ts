@@ -574,6 +574,8 @@ export class LunarGameEngine {
   private onBlurBound: () => void;
   private onVisibilityChangeBound: () => void;
   private onResizeBound: () => void;
+  private onForcedResizeBound: () => void;
+  private resizeObserver: ResizeObserver | null = null;
   private onPointerDownBound: (e: PointerEvent) => void;
   private onPointerMoveBound: (e: PointerEvent) => void;
   private onPointerUpBound: (e: PointerEvent) => void;
@@ -594,7 +596,14 @@ export class LunarGameEngine {
     this.onKeyUpBound = this.handleKeyUp.bind(this);
     this.onBlurBound = this.handleBlur.bind(this);
     this.onVisibilityChangeBound = this.handleVisibilityChange.bind(this);
-    this.onResizeBound = this.handleResize.bind(this);
+    this.onResizeBound = () => this.handleResize(false);
+    this.onForcedResizeBound = () => {
+      this.handleResize(true);
+      // Re-sample shortly after orientationchange/fullscreen animations finish settling
+      window.setTimeout(() => {
+        if (!this.destroyed) this.handleResize(true);
+      }, 180);
+    };
     this.onPointerDownBound = this.handlePointerDown.bind(this);
     this.onPointerMoveBound = this.handlePointerMove.bind(this);
     this.onPointerUpBound = this.handlePointerUp.bind(this);
@@ -1103,7 +1112,16 @@ export class LunarGameEngine {
     window.addEventListener('blur', this.onBlurBound);
     document.addEventListener('visibilitychange', this.onVisibilityChangeBound);
     window.addEventListener('resize', this.onResizeBound);
+    window.addEventListener('orientationchange', this.onForcedResizeBound);
+    document.addEventListener('fullscreenchange', this.onForcedResizeBound);
+    window.visualViewport?.addEventListener('resize', this.onResizeBound);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize(false));
+      this.resizeObserver.observe(this.container);
+    }
 
+    // Catch any resize/rotation that occurred during the async loading phase
+    this.handleResize(true);
     this.applyQualityTier(this.activeQuality);
     this.installBenchHook();
     this.initialized = true;
@@ -3512,13 +3530,19 @@ export class LunarGameEngine {
     this.resetFrameClock();
   }
 
-  private handleResize(): void {
-    if (!this.handle || !this.camera || this.resizeRaf) return;
+  private handleResize(force = false): void {
+    if (!this.handle || !this.camera) return;
+    if (force) {
+      this.lastResizeW = 0;
+      this.lastResizeH = 0;
+    }
+    if (this.resizeRaf) return;
     this.resizeRaf = requestAnimationFrame(() => {
       this.resizeRaf = 0;
       if (this.destroyed || !this.handle || !this.camera) return;
-      const w = Math.max(1, this.container.clientWidth || window.innerWidth);
-      const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+      const rect = this.container.getBoundingClientRect();
+      const w = Math.max(1, Math.round(rect.width || this.container.clientWidth || window.innerWidth));
+      const h = Math.max(1, Math.round(rect.height || this.container.clientHeight || window.innerHeight));
       if (w === this.lastResizeW && h === this.lastResizeH) return;
       this.lastResizeW = w;
       this.lastResizeH = h;
@@ -3527,7 +3551,7 @@ export class LunarGameEngine {
       if (this.csm && this.graphicsSettings.shadows && this.graphicsSettings.shadowQuality !== 'off') {
         this.csm.updateFrustums();
       }
-      this.handle.renderer.setSize(w, h);
+      this.handle.renderer.setSize(w, h, false);
       this.postPipeline?.setSize(w, h);
     });
   }
@@ -4039,6 +4063,17 @@ export class LunarGameEngine {
       wr.info.autoReset = false;
       wr.info.reset();
     }
+    // Self-heal if container dimensions shifted without firing a window resize event
+    const curW = this.container.clientWidth;
+    const curH = this.container.clientHeight;
+    if (
+      curW > 0 &&
+      curH > 0 &&
+      (Math.abs(curW - this.lastResizeW) > 1 || Math.abs(curH - this.lastResizeH) > 1)
+    ) {
+      this.handleResize(false);
+    }
+
     if (pipeline && needsPostPipeline) {
       // Zero-GC projection of active afterburner/exhaust heat-haze emitters & world horizon band
       let heatCount = 0;
@@ -5724,6 +5759,11 @@ export class LunarGameEngine {
     window.removeEventListener('blur', this.onBlurBound);
     document.removeEventListener('visibilitychange', this.onVisibilityChangeBound);
     window.removeEventListener('resize', this.onResizeBound);
+    window.removeEventListener('orientationchange', this.onForcedResizeBound);
+    document.removeEventListener('fullscreenchange', this.onForcedResizeBound);
+    window.visualViewport?.removeEventListener('resize', this.onResizeBound);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     if (this.motionMediaQuery && this.onMotionPrefChangeBound) {
       this.motionMediaQuery.removeEventListener('change', this.onMotionPrefChangeBound);
       this.motionMediaQuery = null;
